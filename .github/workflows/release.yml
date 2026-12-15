@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (Release, Static CRT)
+        run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFG_STATIC_CRT=ON -S . -B build
+
+      - name: Build Release targets
+        run: cmake --build build -- -j 4
+
+      - name: Run CTest suite (WARP & core)
+        env:
+          OFG_FORCE_WARP: "1"
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package portable ZIP, Inno Setup installer, and SHA256 checksums
+        shell: pwsh
+        run: ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.exe
+            dist/*-SHA256.txt
+          generate_release_notes: true

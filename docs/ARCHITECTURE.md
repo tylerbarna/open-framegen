@@ -1,0 +1,89 @@
+# Architecture & Technical Design
+
+This document details the internal GPU pipeline, continuous-phase scheduling math, and safety invariants behind `open-framegen`.
+
+---
+
+## 1. Core Design Invariants
+
+Every change in `open-framegen` preserves three strict invariants:
+
+1. **Zero Process Touch (Anti-Cheat Safe by Construction):**
+   - Never opens a handle to the target game process (`OpenProcess`), reads/writes target memory, injects DLLs (`dxgi.dll`, `d3d11.dll`, `Detours`, `SetWindowsHookEx`), or loads kernel drivers.
+   - Runs strictly as an unprivileged standard user process.
+   - Captures frames externally through Windows Desktop Window Manager (`WGC` or `IDXGIOutputDuplication`) and presents to an independent click-through overlay `HWND`.
+
+2. **100% Open-Source Repository (MIT, Zero Proprietary Binaries):**
+   - All baseline motion estimation, scene-cut detection, forward-backward disocclusion masking, 3-frame static-HUD preservation, and warping live in open-source HLSL Compute Shaders (`cs_5_0`).
+   - Runs on any Direct3D 11 GPU (AMD Radeon/APU, Intel Arc/Iris/UHD, NVIDIA) as well as Microsoft `WARP` (`D3D_DRIVER_TYPE_WARP`).
+   - Optional NVIDIA hardware acceleration dynamically loads driver-resident `C:\Windows\System32\nvofapi64.dll` via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` using NVIDIA's MIT-licensed headers (`third_party/nvof/`).
+
+3. **Strict VRAM Residency:**
+   - Captured frames, luma pyramids, motion vectors, occlusion confidence masks, HUD masks, and swapchain backbuffers remain in GPU VRAM as `ID3D11Texture2D` resources.
+   - Zero full-frame `D3D11_USAGE_STAGING` CPU readbacks occur during real-time playback (only a non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` 4-byte scalar cut-flag read is used when `NVOFA` is active to reset temporal hints across scene cuts).
+
+---
+
+## 2. Pure Direct3D 11 Pipeline
+
+Every required Windows subsystem operates natively on `ID3D11Texture2D`:
+
+| Subsystem | Native Interface | Shared Resource |
+| :--- | :--- | :--- |
+| **Window Capture** | `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool`) | `ID3D11Texture2D` |
+| **Fallback Capture** | `IDXGIOutputDuplication` (`CreateSharedHandle` / `OpenSharedResource1` for cross-adapter laptops) | `ID3D11Texture2D` |
+| **Compute Shaders** | D3D11 Compute (`cs_5_0`, offline `.cso` + `d3dcompiler_47.dll` fallback) | `ID3D11Texture2D` (`SRV` / `UAV`) |
+| **Optional Hardware Flow** | `nvofapi64.dll` (`NvOFAPICreateInstanceD3D11`) | `ID3D11Texture2D` (`R8_UNORM` -> `R16G16_SINT`) |
+| **Overlay Presentation** | `DirectComposition` or `CreateSwapChainForHwnd` (`ALLOW_TEARING`) + Waitable Flip | `ID3D11Texture2D` |
+
+### VRAM Dataflow
+
+```mermaid
+flowchart LR
+    WGC["WGC FreeThreaded Pool /<br/>DXGI Dup (ID3D11Texture2D)"] --> RING["3-Frame VRAM Ring Buffer<br/>(F_{t-2}, F_{t-1}, F_t)"]
+    RING --> P0["Pass 0: Luma Pyramid &<br/>Scene-Cut Reduction<br/>(pyramid_cut.hlsl)"]
+    P0 --> P1A["Pass 1A: HLSL Pyramid Flow<br/>(flow_pyramid.hlsl, Universal)"]
+    P0 --> P1B["Pass 1B: NvOFD3D11 NVOFA<br/>(nvof_backend.cpp, Optional)"]
+    P1A --> P2["Pass 2: Fwd-Bwd<br/>Disocclusion Check<br/>(disocclusion.hlsl)"]
+    P1B --> P2
+    RING --> P3["Pass 3: 3-Frame<br/>Static-HUD Mask<br/>(hud_mask.hlsl)"]
+    P2 --> P4["Pass 4: Occlusion-Aware<br/>Warp & HUD Composite<br/>(warp_composite.hlsl)"]
+    P3 --> P4
+    P0 --> P4
+    P4 --> PACER["Dual-Deadline Frame Pacer<br/>(WaitableTimerExW + QPC)"]
+    RING --> PACER
+    PACER --> SC["Waitable Flip SwapChain /<br/>DirectComposition Overlay"]
+```
+
+---
+
+## 3. Shader Passes & Quality Presets
+
+All passes share texture contracts so `NVOFA` and the three `HLSL` quality presets are hot-swappable:
+
+- **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level Rec.709 luma pyramid (`1/2`, `1/4`, `1/8`, `1/16`) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
+- **Pass 1A (`shaders/flow_pyramid.hlsl`):**
+  - `Quality`: Coarse-to-fine `1/16 -> 1/8 -> 1/4` block matching (`5x5` dense patch, `5x5` search window, 8-neighbor half-texel + parabolic sub-pixel refinement) + `3x3` vector median filter.
+  - `Balanced` (default for UMA/iGPUs such as AMD Radeon 780M / ROG Ally & Intel Iris Xe): Full `5x5` search at `1/16` and `1/8`, followed by `CSFlowLevelBalanced` at `1/4` using a `13`-tap checkerboard `5x5` patch and `3x3` local search (~3-4x lower texture bandwidth at level 1 while preserving large-motion tracking).
+  - `Performance`: Terminates motion search at `1/8` resolution (`4x` fewer flow/disocclusion threads) and switches `Pass 4` to bilinear warping and `5x5` HUD dilation for low-TDP handhelds.
+- **Pass 1B (`src/gpu/nvof_backend.cpp`, `shaders/nvof_convert.hlsl`):** Uses `NV_OF_MODE_OPTICALFLOW` on a `4x4` grid (`S10.5` fixed-point) on supported NVIDIA GPUs (Turing `TU10x` and newer, excluding `TU117`). Probes `nvCreateOpticalFlowD3D11` and `NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES` directly so GTX 10-series and GTX 1650 GPUs fall back cleanly to HLSL.
+- **Pass 2 (`shaders/disocclusion.hlsl`):** Multi-span flow divergence and warp-asymmetry check producing directional occlusion weights `(c_prev, c_curr)`.
+- **Pass 3 (`shaders/hud_mask.hlsl`):** 3-frame temporal stationarity + Sobel/ridge edge detector + neighborhood motion check + morphological dilation with seed early-out.
+- **Pass 4 (`shaders/warp_composite.hlsl`):** Phase-`alpha` Catmull-Rom 5-tap bicubic (or bilinear in `Performance`) warp with occlusion weighting and nearest-in-time static HUD compositing, plus optional VRAM-resident `fps_overlay.hlsl` telemetry pill.
+
+---
+
+## 4. Causality & Continuous-Phase Pacing (`src/pacing/`)
+
+You cannot interpolate between `Frame N-1` and `Frame N` at phase `alpha in (0, 1)` before `Frame N` arrives from the game.
+
+Given rolling robust input period `T_in` and target output period `T_out = 1 / F_target` (`Delta_alpha = T_out / T_in`), a continuous virtual clock generates phases `alpha_k in (0, 1]` inside each input window:
+
+| Mode | Multiplier | `T_out` | Phase Step `Delta_alpha` | Emitted Phases Per Input Window |
+| :--- | :--- | :--- | :--- | :--- |
+| `60 -> 120 Hz` | `2.00x` | `8.33 ms` | `1 / 2` | `0.50, 1.00` (exact 2x half-frame holdback optimization) |
+| `60 -> 144 Hz` | `2.40x` | `6.94 ms` | `5 / 12` | `5/12, 10/12 \| 3/12, 8/12 \| 1/12, 6/12, 11/12 \| ...` |
+| `60 -> 165 Hz` | `2.75x` | `6.06 ms` | `4 / 11` | `4/11, 8/11 \| 1/11, 5/11, 9/11 \| 2/11, 6/11, 10/11 \| ...` |
+| `40 -> 120 Hz` | `3.00x` | `8.33 ms` | `1 / 3` | `1/3, 2/3, 1.00` |
+
+Two-stage timing uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `~200 us` before each deadline and bridges the final interval via `QueryPerformanceCounter` + `_mm_pause()`, interrupting immediately if a new frame or stop signal arrives.

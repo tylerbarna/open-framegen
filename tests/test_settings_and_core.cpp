@@ -39,6 +39,14 @@ int main() {
         ASSERT_TRUE(!ofg::parse_target_fps_mode("144abc", r), "144abc");
         ASSERT_TRUE(!ofg::parse_target_fps_mode("NaNx", r), "NaNx");
         ASSERT_TRUE(!ofg::parse_target_fps_mode("my_auto_game", r), "my_auto_game");
+
+        ofg::QualityPreset qp = ofg::QualityPreset::Auto;
+        ASSERT_TRUE(ofg::parse_quality_preset("auto", qp) && qp == ofg::QualityPreset::Auto, "quality auto");
+        ASSERT_TRUE(ofg::parse_quality_preset("Auto (GPU-Matched)", qp) && qp == ofg::QualityPreset::Auto, "quality auto label");
+        ASSERT_TRUE(ofg::parse_quality_preset("quality", qp) && qp == ofg::QualityPreset::Quality, "quality high");
+        ASSERT_TRUE(ofg::parse_quality_preset("balanced", qp) && qp == ofg::QualityPreset::Balanced, "quality balanced");
+        ASSERT_TRUE(ofg::parse_quality_preset("performance", qp) && qp == ofg::QualityPreset::Performance, "quality performance");
+        ASSERT_TRUE(!ofg::parse_quality_preset("ultra_bogus", qp), "quality bogus");
     }
 
     // 2. UserSettings JSON round-trip with escaped characters & profiles
@@ -53,6 +61,8 @@ int main() {
         s.window_filter = "Game \"Alpha\" \\ Test";
         s.target_fps_mode = "2.5x";
         s.backend = "hlsl";
+        s.quality = "balanced";
+        s.adapter = "NVIDIA GeForce RTX 2080";
         s.hud_strength = "strong";
         s.vrr_clamp = true;
         s.allow_tearing = true;
@@ -72,6 +82,7 @@ int main() {
         p2.window_filter = "Genshin Impact";
         p2.target_fps_mode = "165";
         p2.backend = "auto";
+        p2.quality = "performance";
         p2.show_fps_overlay = true;
         ofg::upsert_profile(s, p2);
 
@@ -81,12 +92,14 @@ int main() {
 
         ASSERT_TRUE(loaded.window_filter == s.window_filter, "escaped window_filter roundtrip");
         ASSERT_TRUE(loaded.target_fps_mode == "2.5x", "target_fps_mode roundtrip");
+        ASSERT_TRUE(loaded.quality == "balanced", "quality roundtrip");
+        ASSERT_TRUE(loaded.adapter == "NVIDIA GeForce RTX 2080", "adapter roundtrip");
         ASSERT_TRUE(loaded.vrr_clamp && loaded.allow_tearing && loaded.auto_attach, "bool flags roundtrip");
         ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized, "hud/minimized flags roundtrip");
         ASSERT_TRUE(loaded.profiles.size() == 2, "profiles count");
 
         const auto* matched = ofg::find_matching_profile(loaded, "Genshin Impact - Luna");
-        ASSERT_TRUE(matched != nullptr && matched->name == "Specific", "longest-match profile");
+        ASSERT_TRUE(matched != nullptr && matched->name == "Specific" && matched->quality == "performance", "longest-match profile");
 
         ASSERT_TRUE(ofg::remove_profile(loaded, "Specific"), "remove_profile");
         ASSERT_TRUE(loaded.profiles.size() == 1, "profiles count after remove");
@@ -227,6 +240,33 @@ int main() {
         const uint8_t b1 = p[0], g1 = p[1], r1 = p[2], a1 = p[3];
         ctx.context()->Unmap(stg_tex.Get(), 0);
         ASSERT_TRUE(b1 <= 2 && g1 >= 124 && g1 <= 132 && r1 >= 253 && a1 == 255, "R10G10B10A2_UNORM converted pixel values");
+    }
+
+    // 7. Hardware adapter enumeration, vendor classification & explicit adapter error handling
+    {
+        auto adapters = ofg::enumerate_hardware_adapters();
+        ASSERT_TRUE(std::string(ofg::vendor_name_from_id(0x10DEu)) == "NVIDIA", "NVIDIA vendor name");
+        ASSERT_TRUE(std::string(ofg::vendor_name_from_id(0x1002u)) == "AMD", "AMD vendor name");
+        ASSERT_TRUE(std::string(ofg::vendor_name_from_id(0x8086u)) == "Intel", "Intel vendor name");
+        for (const auto& ad : adapters) {
+            ASSERT_TRUE(!ad.description.empty(), "adapter description non-empty");
+        }
+
+        bool idx_threw = false;
+        try {
+            ofg::D3D11Context bad_idx(false, 999, {});
+        } catch (const std::runtime_error&) {
+            idx_threw = true;
+        }
+        ASSERT_TRUE(idx_threw, "explicit invalid adapter_index throws");
+
+        bool filter_threw = false;
+        try {
+            ofg::D3D11Context bad_filter(false, -1, "__nonexistent_adapter_name__");
+        } catch (const std::runtime_error&) {
+            filter_threw = true;
+        }
+        ASSERT_TRUE(filter_threw, "explicit unmatched adapter_filter throws");
     }
 
     std::cout << "test_settings_and_core passed\n";

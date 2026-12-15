@@ -97,10 +97,17 @@ void CSHudDilate(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    float best = 0.0f;
-    for (int oy = -3; oy <= 3; ++oy)
+    if (HudSeedTex.Load(int3(px, 0)) > 0.5f)
     {
-        for (int ox = -3; ox <= 3; ++ox)
+        OutHudMask[dtid.xy] = 1.0f;
+        return;
+    }
+
+    int radius = (quality_mode >= 2u) ? 2 : 3;
+    float best = 0.0f;
+    for (int oy = -radius; oy <= radius; ++oy)
+    {
+        for (int ox = -radius; ox <= radius; ++ox)
         {
             int2 p = ClampCoord(px + int2(ox, oy), full_size);
             float s = HudSeedTex.Load(int3(p, 0));

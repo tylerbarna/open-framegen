@@ -13,6 +13,7 @@ struct WindowProfile {
     std::string window_filter;
     std::string target_fps_mode = "144";
     std::string backend = "auto";
+    std::string quality = "auto";
     std::string hud_strength = "standard";
     bool vrr_clamp = false;
     bool allow_tearing = false;
@@ -20,9 +21,11 @@ struct WindowProfile {
 };
 
 struct UserSettings {
-    std::string window_filter = "Genshin Impact";
+    std::string window_filter;
     std::string target_fps_mode = "144";
     std::string backend = "auto";
+    std::string quality = "auto";
+    std::string adapter = "auto";
     std::string hud_strength = "standard";
     bool vrr_clamp = false;
     bool allow_tearing = false;
@@ -44,5 +47,8 @@ WindowProfile profile_from_settings(const UserSettings& s, const std::string& na
 
 // Parses "auto", "144", "2x", "2.5x (Input)", etc. into TargetRateConfig.
 bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate);
+
+// Parses "auto", "quality", "balanced", "performance" into QualityPreset.
+bool parse_quality_preset(const std::string& mode, QualityPreset& out_quality);
 
 } // namespace ofg

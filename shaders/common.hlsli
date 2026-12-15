@@ -13,8 +13,8 @@ cbuffer FrameParams : register(b0)
     float hud_diff_thresh;
     float hud_edge_thresh;
     float cut_hist_thresh;
-    float _pad0;
-    float _pad1;
+    uint  quality_mode;
+    float flow_to_luma_scale;
     float _pad2;
 };
 

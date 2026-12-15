@@ -205,6 +205,8 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.window_filter = extract_json_string(raw, "window_filter", s.window_filter);
     s.target_fps_mode = extract_json_string(raw, "target_fps_mode", s.target_fps_mode);
     s.backend = extract_json_string(raw, "backend", s.backend);
+    s.quality = extract_json_string(raw, "quality", s.quality);
+    s.adapter = extract_json_string(raw, "adapter", s.adapter);
     s.hud_strength = extract_json_string(raw, "hud_strength", s.hud_strength);
     s.vrr_clamp = extract_json_bool(raw, "vrr_clamp", s.vrr_clamp);
     s.allow_tearing = extract_json_bool(raw, "allow_tearing", s.allow_tearing);
@@ -218,6 +220,7 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
         p.window_filter = extract_json_string(obj, "window_filter", "");
         p.target_fps_mode = extract_json_string(obj, "target_fps_mode", "144");
         p.backend = extract_json_string(obj, "backend", "auto");
+        p.quality = extract_json_string(obj, "quality", "auto");
         p.hud_strength = extract_json_string(obj, "hud_strength", "standard");
         p.vrr_clamp = extract_json_bool(obj, "vrr_clamp", false);
         p.allow_tearing = extract_json_bool(obj, "allow_tearing", false);
@@ -244,6 +247,8 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"window_filter\": \"" << json_escape(s.window_filter) << "\",\n"
         << "  \"target_fps_mode\": \"" << json_escape(s.target_fps_mode) << "\",\n"
         << "  \"backend\": \"" << json_escape(s.backend) << "\",\n"
+        << "  \"quality\": \"" << json_escape(s.quality) << "\",\n"
+        << "  \"adapter\": \"" << json_escape(s.adapter) << "\",\n"
         << "  \"hud_strength\": \"" << json_escape(s.hud_strength) << "\",\n"
         << "  \"vrr_clamp\": " << (s.vrr_clamp ? "true" : "false") << ",\n"
         << "  \"allow_tearing\": " << (s.allow_tearing ? "true" : "false") << ",\n"
@@ -261,6 +266,7 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
                 << "      \"window_filter\": \"" << json_escape(p.window_filter) << "\",\n"
                 << "      \"target_fps_mode\": \"" << json_escape(p.target_fps_mode) << "\",\n"
                 << "      \"backend\": \"" << json_escape(p.backend) << "\",\n"
+                << "      \"quality\": \"" << json_escape(p.quality) << "\",\n"
                 << "      \"hud_strength\": \"" << json_escape(p.hud_strength) << "\",\n"
                 << "      \"vrr_clamp\": " << (p.vrr_clamp ? "true" : "false") << ",\n"
                 << "      \"allow_tearing\": " << (p.allow_tearing ? "true" : "false") << ",\n"
@@ -327,6 +333,7 @@ void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof) {
     s.window_filter = prof.window_filter;
     s.target_fps_mode = prof.target_fps_mode;
     s.backend = prof.backend;
+    s.quality = prof.quality;
     s.hud_strength = prof.hud_strength;
     s.vrr_clamp = prof.vrr_clamp;
     s.allow_tearing = prof.allow_tearing;
@@ -339,6 +346,7 @@ WindowProfile profile_from_settings(const UserSettings& s, const std::string& na
     p.window_filter = s.window_filter;
     p.target_fps_mode = s.target_fps_mode;
     p.backend = s.backend;
+    p.quality = s.quality;
     p.hud_strength = s.hud_strength;
     p.vrr_clamp = s.vrr_clamp;
     p.allow_tearing = s.allow_tearing;
@@ -390,6 +398,27 @@ bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate) 
         }
     } catch (...) {
         return false;
+    }
+    return false;
+}
+
+bool parse_quality_preset(const std::string& mode, QualityPreset& out_quality) {
+    const std::string lower = to_lower_ascii(trim_ascii(mode));
+    if (lower == "auto" || lower.find("auto (") == 0) {
+        out_quality = QualityPreset::Auto;
+        return true;
+    }
+    if (lower == "quality" || lower == "high") {
+        out_quality = QualityPreset::Quality;
+        return true;
+    }
+    if (lower == "balanced" || lower == "medium") {
+        out_quality = QualityPreset::Balanced;
+        return true;
+    }
+    if (lower == "performance" || lower == "fast" || lower == "handheld") {
+        out_quality = QualityPreset::Performance;
+        return true;
     }
     return false;
 }

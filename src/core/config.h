@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace ofg {
 
@@ -8,6 +9,13 @@ enum class BackendKind {
     Auto = 0,
     Hlsl = 1,
     NvOf = 2
+};
+
+enum class QualityPreset {
+    Auto = 0,
+    Quality = 1,
+    Balanced = 2,
+    Performance = 3
 };
 
 struct TargetRateConfig {
@@ -30,6 +38,9 @@ struct AppConfig {
     TargetRateConfig rate;
     ShaderParamsConfig shader;
     BackendKind backend = BackendKind::Auto;
+    QualityPreset quality = QualityPreset::Auto;
+    int adapter_index = -1;        // -1 = Auto (High-Performance DXGI GPU)
+    std::string adapter_filter;    // Optional case-insensitive adapter name substring
     bool force_warp = false;
 };
 

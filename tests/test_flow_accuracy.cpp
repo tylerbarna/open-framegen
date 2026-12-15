@@ -120,6 +120,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Verify Balanced and Performance HLSL presets also maintain solid flow accuracy
+    for (ofg::QualityPreset qp : {ofg::QualityPreset::Balanced, ofg::QualityPreset::Performance}) {
+        ofg::FrameInterpolator qinterp(ctx.device(), ctx.context(), {}, {}, ofg::BackendKind::Hlsl, qp);
+        qinterp.initialize(W, H);
+        qinterp.upload_rgba8(t0.Get(), f0, W, H);
+        qinterp.upload_rgba8(t1.Get(), f1, W, H);
+        qinterp.upload_rgba8(t2.Get(), f2, W, H);
+        qinterp.push_frame(t0.Get());
+        qinterp.push_frame(t1.Get());
+        qinterp.push_frame(t2.Get());
+        qinterp.render_phase(0.5f, out_tex.Get());
+        auto qout = qinterp.download_rgba8(out_tex.Get(), W, H);
+        auto qgt = make_textured_scene(W, H, 1.5f * kVx, 1.5f * kVy);
+        double qpsnr = compute_interior_psnr(qout, qgt, W, H, 32);
+        std::cout << "preset=" << (qp == ofg::QualityPreset::Balanced ? "Balanced" : "Performance")
+                  << " alpha=0.5 PSNR=" << qpsnr << " dB\n";
+        if (qpsnr < 33.0) {
+            std::cerr << "FAIL: Preset PSNR below 33 dB (" << qpsnr << " dB)\n";
+            return 1;
+        }
+    }
+
     std::cout << "test_flow_accuracy passed (" << (ctx.adapter_info().is_warp ? "WARP" : "GPU") << ")\n";
     return 0;
 }

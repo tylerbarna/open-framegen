@@ -197,6 +197,10 @@ std::string wide_to_utf8(const std::wstring& w) {
 
 } // namespace
 
+#ifndef OFG_VERSION_STRING
+#define OFG_VERSION_STRING "0.2.0"
+#endif
+
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     uint32_t width = 2560;
@@ -206,16 +210,23 @@ int wmain(int argc, wchar_t** argv) {
     int iters = 30;
     bool force_warp = false;
     ofg::BackendKind backend = ofg::BackendKind::Auto;
+    ofg::QualityPreset quality = ofg::QualityPreset::Auto;
+    int adapter_index = -1;
+    std::string adapter_filter;
     std::filesystem::path frames_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
         if (arg == L"--help" || arg == L"-h") {
             std::cout
-                << "ofg-bench - Offline frame-generation GPU pass profiler & sequence evaluator\n"
+                << "ofg-bench v" << OFG_VERSION_STRING << " - Offline frame-generation GPU pass profiler & sequence evaluator\n"
                 << "Usage:\n"
-                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --backend auto|nvof|hlsl --warp]\n"
-                << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --warp]\n";
+                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --adapter auto|idx|name --warp]\n"
+                << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
+            return 0;
+        }
+        else if (arg == L"--version" || arg == L"-v") {
+            std::cout << "ofg-bench " << OFG_VERSION_STRING << "\n";
             return 0;
         }
         else if (arg == L"--width" && i + 1 < argc) width = static_cast<uint32_t>(std::stoul(argv[++i]));
@@ -231,10 +242,34 @@ int wmain(int argc, wchar_t** argv) {
             else if (b == "nvof") backend = ofg::BackendKind::NvOf;
             else backend = ofg::BackendKind::Auto;
         }
+        else if (arg == L"--quality" && i + 1 < argc) {
+            std::string q = wide_to_utf8(argv[++i]);
+            if (q == "quality" || q == "high") quality = ofg::QualityPreset::Quality;
+            else if (q == "balanced" || q == "medium") quality = ofg::QualityPreset::Balanced;
+            else if (q == "performance" || q == "fast") quality = ofg::QualityPreset::Performance;
+            else quality = ofg::QualityPreset::Auto;
+        }
+        else if (arg == L"--adapter" && i + 1 < argc) {
+            std::string a = wide_to_utf8(argv[++i]);
+            if (!a.empty() && a != "auto" && a != "Auto") {
+                bool digits = std::all_of(a.begin(), a.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+                if (digits) adapter_index = std::stoi(a);
+                else adapter_filter = a;
+            }
+        }
     }
 
+    auto qlabel = [](ofg::QualityPreset q) -> const char* {
+        switch (q) {
+        case ofg::QualityPreset::Quality: return "Quality";
+        case ofg::QualityPreset::Balanced: return "Balanced";
+        case ofg::QualityPreset::Performance: return "Performance";
+        default: return "Auto";
+        }
+    };
+
     try {
-        ofg::D3D11Context ctx(force_warp);
+        ofg::D3D11Context ctx(force_warp, adapter_index, adapter_filter);
 
         if (!frames_dir.empty()) {
             ofg::throw_if_failed(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx failed");
@@ -262,7 +297,7 @@ int wmain(int argc, wchar_t** argv) {
             LoadedImage first_img = load_image_rgba_wic(wic.Get(), files[0]);
             width = first_img.width;
             height = first_img.height;
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
             interp.initialize(width, height);
             interp.set_profiling_enabled(true);
 
@@ -321,7 +356,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
 
-        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
+        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
         interp.initialize(width, height);
         interp.set_profiling_enabled(true);
 
@@ -329,7 +364,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "ofg-bench adapter: " << wide_to_utf8(ctx.adapter_info().description)
                   << " (" << width << "x" << height << ", "
                   << input_fps << " -> " << target_fps << " Hz, " << iters << " cycles, backend="
-                  << active_name << ")\n";
+                  << active_name << ", quality=" << qlabel(interp.active_quality()) << ")\n";
 
         auto tex0 = interp.create_input_texture(width, height);
         auto tex1 = interp.create_input_texture(width, height);

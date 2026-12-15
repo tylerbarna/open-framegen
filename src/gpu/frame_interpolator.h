@@ -32,7 +32,8 @@ public:
         ID3D11DeviceContext* context,
         const ShaderParamsConfig& shader_cfg = {},
         const std::wstring& shader_dir = {},
-        BackendKind requested_backend = BackendKind::Auto);
+        BackendKind requested_backend = BackendKind::Auto,
+        QualityPreset requested_quality = QualityPreset::Auto);
 
     void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
     void reset_temporal_state();
@@ -58,6 +59,7 @@ public:
 
     const PassTimingsMs& last_timings() const { return last_timings_; }
     BackendKind active_backend() const { return active_backend_; }
+    QualityPreset active_quality() const { return active_quality_; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     uint64_t frame_count() const { return frame_count_; }
@@ -74,8 +76,8 @@ private:
         float hud_diff_thresh;
         float hud_edge_thresh;
         float cut_hist_thresh;
-        float pad0;
-        float pad1;
+        uint32_t quality_mode;
+        float flow_to_luma_scale;
         float pad2;
     };
     static_assert(sizeof(FrameParamsCB) == 64, "FrameParamsCB must be 16-byte aligned (64 bytes)");
@@ -111,6 +113,8 @@ private:
     std::wstring shader_dir_;
     BackendKind requested_backend_ = BackendKind::Auto;
     BackendKind active_backend_ = BackendKind::Hlsl;
+    QualityPreset requested_quality_ = QualityPreset::Auto;
+    QualityPreset active_quality_ = QualityPreset::Quality;
     NvOfBackend nvof_;
 
     uint32_t width_ = 0;
@@ -128,6 +132,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_downsample_2x_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_scene_cut_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_balanced_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_median_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_disocclusion_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
@@ -145,6 +150,8 @@ private:
     TexView flow_l1_;     // 1/4 raw
     TexView flow_final_;  // 1/4 median-filtered
     TexView occ_conf_;    // 1/4 (c_prev, c_curr)
+    TexView flow_final_8_; // 1/8 median-filtered (Performance preset)
+    TexView occ_conf_8_;   // 1/8 (c_prev, c_curr) (Performance preset)
     TexView hud_seed_;    // full res
     TexView hud_mask_;    // full res dilated
 

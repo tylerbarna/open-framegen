@@ -45,7 +45,8 @@ void CSDisocclusion(uint3 dtid : SV_DispatchThreadID)
 
     float2 inv_q = 1.0f / float2(dst_level_size);
     float2 pos = float2(px) + 0.5f;
-    float2 v_q = v_c * 0.25f;
+    float scale_f = (flow_to_luma_scale > 0.0f) ? flow_to_luma_scale : 0.25f;
+    float2 v_q = v_c * scale_f;
 
     float p_warp = PrevLumaQtr.SampleLevel(LinearClamp, (pos - 0.5f * v_q) * inv_q, 0.0f);
     float c_warp = CurrLumaQtr.SampleLevel(LinearClamp, (pos + 0.5f * v_q) * inv_q, 0.0f);
