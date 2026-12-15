@@ -69,19 +69,19 @@ try {
             [void]$Contributors.Add($author)
         }
 
-        $changedFiles = Invoke-Git @("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", $sha)
-        $hasProfiles = @($changedFiles | Where-Object { $_ -like "profiles/community/*" }).Count -gt 0
+        $changedFiles = @(Invoke-Git @("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", $sha) | Where-Object { $_ })
+        $onlyProfiles = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notlike "profiles/community/*" }).Count -eq 0)
         $onlyDocs = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notmatch '(\.md$|^docs/)' }).Count -eq 0)
         $onlyInfra = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notmatch '^(\.github/|packaging/|scripts/|CMakeLists\.txt$)' }).Count -eq 0)
 
         $entry = "- $subj ($shortSha)"
-        if ($hasProfiles) {
+        if ($onlyProfiles) {
             $Profiles += $entry
         } elseif ($onlyDocs) {
             $Docs += $entry
         } elseif ($onlyInfra) {
             $PackagingCi += $entry
-        } elseif ($subj -match '^(Fix|Harden|Guard|Prevent|Resolve|Repair)\b') {
+        } elseif ($subj -match '^(Fix|Harden|Guard|Prevent|Resolve|Repair|Correct|Avoid)\b') {
             $Fixes += $entry
         } else {
             $Features += $entry

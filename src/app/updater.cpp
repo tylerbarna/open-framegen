@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cwctype>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -354,22 +355,6 @@ bool http_get_to_string_or_file(
     return true;
 }
 
-bool is_inno_setup_installed() {
-    const wchar_t* keys[] = {
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1",
-    };
-    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-        for (const wchar_t* sub : keys) {
-            HKEY hk = nullptr;
-            if (RegOpenKeyExW(root, sub, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
-                RegCloseKey(hk);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 std::filesystem::path current_exe_dir() {
     wchar_t buf[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -377,6 +362,74 @@ std::filesystem::path current_exe_dir() {
         return std::filesystem::current_path();
     }
     return std::filesystem::path(std::wstring(buf, len)).parent_path();
+}
+
+std::wstring normalize_dir_for_compare(const std::filesystem::path& p) {
+    if (p.empty()) {
+        return {};
+    }
+    std::wstring s = p.lexically_normal().wstring();
+    for (wchar_t& ch : s) {
+        if (ch == L'/') {
+            ch = L'\\';
+        } else {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+    }
+    while (s.size() > 1 && s.back() == L'\\') {
+        if (s.size() == 3 && s[1] == L':') {
+            break;
+        }
+        s.pop_back();
+    }
+    return s;
+}
+
+bool query_reg_string(HKEY hk, const wchar_t* value_name, std::wstring& out_value) {
+    out_value.clear();
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(hk, value_name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes < sizeof(wchar_t)) {
+        return false;
+    }
+    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(hk, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &bytes) != ERROR_SUCCESS) {
+        return false;
+    }
+    while (!buf.empty() && buf.back() == L'\0') {
+        buf.pop_back();
+    }
+    out_value = std::move(buf);
+    return !out_value.empty();
+}
+
+bool is_inno_setup_installed_at(const std::filesystem::path& exe_dir) {
+    const wchar_t* keys[] = {
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1",
+    };
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        for (const wchar_t* sub : keys) {
+            HKEY hk = nullptr;
+            if (RegOpenKeyExW(root, sub, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                std::wstring reg_loc;
+                bool matched = false;
+                if (query_reg_string(hk, L"InstallLocation", reg_loc) &&
+                    is_inno_install_dir_match(reg_loc, exe_dir)) {
+                    matched = true;
+                } else if (query_reg_string(hk, L"Inno Setup: App Path", reg_loc) &&
+                           is_inno_install_dir_match(reg_loc, exe_dir)) {
+                    matched = true;
+                }
+                RegCloseKey(hk);
+                if (matched) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 std::string ps_escape_single(const std::string& in) {
@@ -456,6 +509,133 @@ bool is_trusted_github_asset_url(const std::string& url) {
            host == "github.com" ||
            host == "objects.githubusercontent.com" ||
            host == "release-assets.githubusercontent.com";
+}
+
+bool paths_match_normalized(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    std::error_code ec1;
+    std::error_code ec2;
+    std::error_code ec3;
+    if (std::filesystem::exists(a, ec1) && std::filesystem::exists(b, ec2) &&
+        std::filesystem::equivalent(a, b, ec3) && !ec3) {
+        return true;
+    }
+    const std::wstring na = normalize_dir_for_compare(a);
+    const std::wstring nb = normalize_dir_for_compare(b);
+    return !na.empty() && na == nb;
+}
+
+bool is_inno_install_dir_match(const std::wstring& reg_install_location, const std::filesystem::path& exe_dir) {
+    size_t a = 0;
+    while (a < reg_install_location.size() &&
+           (std::iswspace(reg_install_location[a]) || reg_install_location[a] == L'"')) {
+        ++a;
+    }
+    size_t b = reg_install_location.size();
+    while (b > a &&
+           (std::iswspace(reg_install_location[b - 1]) || reg_install_location[b - 1] == L'"')) {
+        --b;
+    }
+    if (a >= b) {
+        return false;
+    }
+    return paths_match_normalized(std::filesystem::path(reg_install_location.substr(a, b - a)), exe_dir);
+}
+
+std::string build_update_helper_script(
+    unsigned long caller_pid,
+    const std::filesystem::path& asset_path,
+    const std::filesystem::path& install_dir,
+    const std::filesystem::path& stage_dir,
+    bool using_installer,
+    bool relaunch_gui) {
+    const std::string asset_u8 = wide_to_utf8(asset_path.wstring());
+    const std::string install_u8 = wide_to_utf8(install_dir.wstring());
+    const std::string log_u8 = wide_to_utf8((stage_dir / L"update.log").wstring());
+
+    std::ostringstream ps;
+    ps << "$ErrorActionPreference = 'Stop'\n"
+       << "$logFile = '" << ps_escape_single(log_u8) << "'\n"
+       << "function Write-UpdateLog([string]$msg) {\n"
+       << "  try { Add-Content -Path $logFile -Value (\"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg\") -Encoding UTF8 } catch {}\n"
+       << "}\n"
+       << "try {\n"
+       << "  try { Wait-Process -Id " << caller_pid << " -Timeout 15 -ErrorAction SilentlyContinue } catch {}\n"
+       << "  Start-Sleep -Milliseconds 300\n";
+
+    if (using_installer) {
+        ps << "  $pkg = '" << ps_escape_single(asset_u8) << "'\n"
+           << "  $dst = '" << ps_escape_single(install_u8) << "'\n"
+           << "  Write-UpdateLog \"Running installer: $pkg\"\n"
+           << "  $proc = Start-Process -FilePath $pkg -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS') -Wait -PassThru\n"
+           << "  if ($null -eq $proc -or $proc.ExitCode -ne 0) {\n"
+           << "    $code = if ($proc) { $proc.ExitCode } else { -1 }\n"
+           << "    throw \"Installer exited with code $code.\"\n"
+           << "  }\n"
+           << "  Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n"
+           << "  Write-UpdateLog 'Installer completed successfully.'\n";
+        if (relaunch_gui) {
+            ps << "  $appDir = $dst\n"
+               << "  foreach ($rk in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1')) {\n"
+               << "    if (Test-Path $rk) {\n"
+               << "      $loc = (Get-ItemProperty $rk -ErrorAction SilentlyContinue).InstallLocation\n"
+               << "      if ($loc) { $appDir = $loc.TrimEnd('\\'); break }\n"
+               << "    }\n"
+               << "  }\n"
+               << "  $gui = Join-Path $appDir 'OpenFrameGen.exe'\n"
+               << "  if ((Test-Path $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
+               << "    Start-Process -FilePath $gui -WorkingDirectory $appDir\n"
+               << "  }\n";
+        }
+    } else {
+        const std::string extract_u8 = wide_to_utf8((stage_dir / L"extracted").wstring());
+        ps << "  $pkg = '" << ps_escape_single(asset_u8) << "'\n"
+           << "  $ext = '" << ps_escape_single(extract_u8) << "'\n"
+           << "  $dst = '" << ps_escape_single(install_u8) << "'\n"
+           << "  Write-UpdateLog \"Applying portable ZIP update to $dst\"\n"
+           << "  foreach ($pn in @('OpenFrameGen', 'open-framegen', 'ofg-bench')) {\n"
+           << "    $procs = @(Get-Process -Name $pn -ErrorAction SilentlyContinue)\n"
+           << "    if ($procs.Count -gt 0) {\n"
+           << "      $procs | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+           << "      $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue\n"
+           << "    }\n"
+           << "  }\n"
+           << "  Start-Sleep -Milliseconds 300\n"
+           << "  if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }\n"
+           << "  Expand-Archive -Path $pkg -DestinationPath $ext -Force\n"
+           << "  Copy-Item -Path (Join-Path $ext '*') -Destination $dst -Recurse -Force\n"
+           << "  Remove-Item -Path $ext -Recurse -Force -ErrorAction SilentlyContinue\n"
+           << "  Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n"
+           << "  Write-UpdateLog 'Portable update completed successfully.'\n";
+        if (relaunch_gui) {
+            const std::string gui_u8 = wide_to_utf8((install_dir / L"OpenFrameGen.exe").wstring());
+            ps << "  if (Test-Path '" << ps_escape_single(gui_u8) << "') {\n"
+               << "    Start-Process -FilePath '" << ps_escape_single(gui_u8) << "' -WorkingDirectory $dst\n"
+               << "  }\n";
+        }
+    }
+
+    ps << "} catch {\n"
+       << "  $errMsg = $_.Exception.Message\n"
+       << "  Write-UpdateLog \"Update failed: $errMsg\"\n"
+       << "  [Console]::Error.WriteLine(\"OpenFrameGen update failed: $errMsg\")\n";
+    if (relaunch_gui) {
+        ps << "  try {\n"
+           << "    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop\n"
+           << "    [void][System.Windows.Forms.MessageBox]::Show(\n"
+           << "      \"OpenFrameGen could not complete the update:`n`n$errMsg`n`nDetails logged to: $logFile\",\n"
+           << "      'OpenFrameGen Update Failed',\n"
+           << "      [System.Windows.Forms.MessageBoxButtons]::OK,\n"
+           << "      [System.Windows.Forms.MessageBoxIcon]::Error\n"
+           << "    )\n"
+           << "  } catch {}\n";
+    }
+    ps << "  exit 1\n"
+       << "}\n";
+
+    return ps.str();
 }
 
 bool parse_github_release_json(
@@ -648,7 +828,8 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         return out;
     }
 
-    const bool prefer_installer = is_inno_setup_installed() && !info.installer_url.empty();
+    const std::filesystem::path install_dir = current_exe_dir();
+    const bool prefer_installer = is_inno_setup_installed_at(install_dir) && !info.installer_url.empty();
     const std::string asset_url = prefer_installer
         ? info.installer_url
         : (!info.zip_url.empty() ? info.zip_url : info.installer_url);
@@ -710,7 +891,6 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
 
     const std::filesystem::path script_path = stage_dir / L"apply_update.ps1";
     const DWORD pid = GetCurrentProcessId();
-    const std::filesystem::path install_dir = current_exe_dir();
     {
         std::ofstream ps(script_path, std::ios::binary | std::ios::trunc);
         if (!ps.is_open()) {
@@ -720,46 +900,17 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         // Write UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII user paths accurately.
         static constexpr char kUtf8Bom[3] = {'\xEF', '\xBB', '\xBF'};
         ps.write(kUtf8Bom, 3);
-        const std::string asset_u8 = wide_to_utf8(asset_path.wstring());
-        const std::string install_u8 = wide_to_utf8(install_dir.wstring());
-        ps << "$ErrorActionPreference = 'Stop'\n"
-           << "try { Wait-Process -Id " << pid << " -Timeout 15 -ErrorAction SilentlyContinue } catch {}\n"
-           << "Start-Sleep -Milliseconds 300\n";
-        if (using_installer) {
-            ps << "$pkg = '" << ps_escape_single(asset_u8) << "'\n"
-               << "$dst = '" << ps_escape_single(install_u8) << "'\n"
-               << "Start-Process -FilePath $pkg"
-               << " -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS') -Wait\n"
-               << "Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n";
-            if (relaunch_gui) {
-                ps << "$appDir = $dst\n"
-                   << "foreach ($rk in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1')) {\n"
-                   << "  if (Test-Path $rk) {\n"
-                   << "    $loc = (Get-ItemProperty $rk -ErrorAction SilentlyContinue).InstallLocation\n"
-                   << "    if ($loc) { $appDir = $loc.TrimEnd('\\'); break }\n"
-                   << "  }\n"
-                   << "}\n"
-                   << "$gui = Join-Path $appDir 'OpenFrameGen.exe'\n"
-                   << "if ((Test-Path $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
-                   << "  Start-Process -FilePath $gui -WorkingDirectory $appDir\n"
-                   << "}\n";
-            }
-        } else {
-            const std::string extract_u8 = wide_to_utf8((stage_dir / L"extracted").wstring());
-            ps << "$pkg = '" << ps_escape_single(asset_u8) << "'\n"
-               << "$ext = '" << ps_escape_single(extract_u8) << "'\n"
-               << "if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }\n"
-               << "Expand-Archive -Path $pkg -DestinationPath $ext -Force\n"
-               << "$dst = '" << ps_escape_single(install_u8) << "'\n"
-               << "Copy-Item -Path (Join-Path $ext '*') -Destination $dst -Recurse -Force\n"
-               << "Remove-Item -Path $ext -Recurse -Force -ErrorAction SilentlyContinue\n"
-               << "Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n";
-            if (relaunch_gui) {
-                const std::string gui_u8 = wide_to_utf8((install_dir / L"OpenFrameGen.exe").wstring());
-                ps << "if (Test-Path '" << ps_escape_single(gui_u8) << "') {\n"
-                   << "  Start-Process -FilePath '" << ps_escape_single(gui_u8) << "' -WorkingDirectory $dst\n"
-                   << "}\n";
-            }
+        const std::string script = build_update_helper_script(
+            static_cast<unsigned long>(pid),
+            asset_path,
+            install_dir,
+            stage_dir,
+            using_installer,
+            relaunch_gui);
+        ps.write(script.data(), static_cast<std::streamsize>(script.size()));
+        if (!ps.good()) {
+            out.error = "Failed to write update helper script.";
+            return out;
         }
     }
 

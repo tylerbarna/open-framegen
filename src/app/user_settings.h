@@ -50,11 +50,19 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
 
 std::vector<WindowProfile> load_community_profiles(const std::filesystem::path& dir);
 bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof);
-std::string export_profile_json(const WindowProfile& prof, const std::string& tested_gpu = {});
+std::string export_profile_json(
+    const WindowProfile& prof,
+    const std::string& tested_gpu = {},
+    const std::string& tested_resolution = {},
+    int tested_source_fps = 0);
 
 std::vector<WindowProfile> merged_profiles(
     const UserSettings& s,
     const std::vector<WindowProfile>& community_profiles);
+
+const WindowProfile* find_profile_by_query(
+    const std::vector<WindowProfile>& profiles,
+    const std::string& query);
 
 const WindowProfile* find_matching_profile(
     const UserSettings& s,

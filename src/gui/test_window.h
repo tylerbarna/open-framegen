@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace ofg_gui {
 
@@ -37,6 +38,7 @@ public:
     bool is_test_running() const;
     bool is_advanced_mode() const;
     void set_advanced_mode(bool adv);
+    std::string selected_target_fps_mode() const;
     bool verify_self_test_state() const;
     HWND hwnd() const;
 

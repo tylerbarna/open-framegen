@@ -113,10 +113,31 @@ int main() {
         ASSERT_TRUE(matched_exe != nullptr && matched_exe->name == "Specific", "exe_name priority match");
 
         // Export & re-parse community JSON
-        const std::string exported = ofg::export_profile_json(*matched_exe, "Reference GPU");
+        const std::string exported = ofg::export_profile_json(*matched_exe, "Reference GPU", "2560x1440", 60);
         ofg::WindowProfile reparsed{};
         ASSERT_TRUE(ofg::parse_profile_json(exported, reparsed), "parse exported profile");
         ASSERT_TRUE(reparsed.name == "Specific" && reparsed.exe_name == "sample_game.exe", "exported profile roundtrip");
+        ASSERT_TRUE(exported.find("\"resolution\": \"2560x1440\"") != std::string::npos, "explicit resolution exported");
+        ASSERT_TRUE(exported.find("\"source_fps\": 60") != std::string::npos, "explicit source_fps exported");
+
+        const std::string exported_default = ofg::export_profile_json(*matched_exe, "Reference GPU");
+        ASSERT_TRUE(exported_default.find("\"resolution\": \"1920x1080\"") == std::string::npos, "no misleading hardcoded 1920x1080");
+        ASSERT_TRUE(exported_default.find("\"source_fps\": 0") != std::string::npos, "unset source_fps defaults to 0");
+
+        ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "SAMPLE_GAME.EXE") != nullptr, "find_profile_by_query matches exe_name");
+        ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "specific") != nullptr, "find_profile_by_query matches name");
+
+        // Invalid target_fps_mode on disk falls back safely to auto
+        {
+            std::filesystem::path bad_p = std::filesystem::path(tmp) / L"ofg_test_bad_fps.json";
+            {
+                std::ofstream ofs(bad_p, std::ios::trunc);
+                ofs << R"({"target_fps_mode":"not_a_rate","window_filter":"MyGame"})";
+            }
+            const ofg::UserSettings sanitized = ofg::load_user_settings(bad_p);
+            std::filesystem::remove(bad_p, ec);
+            ASSERT_TRUE(sanitized.target_fps_mode == "auto", "invalid target_fps_mode on disk resets to auto");
+        }
 
         ASSERT_TRUE(ofg::remove_profile(loaded, "Specific"), "remove_profile");
         ASSERT_TRUE(loaded.profiles.size() == 1, "profiles count after remove");
@@ -326,6 +347,30 @@ int main() {
         ASSERT_TRUE(!ofg::is_excluded_non_game_window(nullptr, L"ofg-test-target.exe"), "test target not excluded");
         const auto wins = ofg::enumerate_capturable_windows();
         (void)wins;
+
+        // Candidate filtering & ranking: exclude desktop/overlay/browser windows and avoid blind index-0 selection
+        std::vector<ofg::WindowEntry> raw_cands;
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 1, L"explorer.exe", L"Program Manager", {0, 0, 1920, 1080}, true});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 2, L"NVIDIA Overlay.exe", L"NVIDIA GeForce Overlay", {0, 0, 1920, 1080}, true});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 3, L"OpenFrameGen.exe", L"OpenFrameGen", {0, 0, 580, 564}, false});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 4, L"chrome.exe", L"Browser Tab", {0, 0, 1280, 720}, false});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 5, L"notepad.exe", L"Untitled - Notepad", {0, 0, 800, 600}, false});
+
+        const auto no_game_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"});
+        ASSERT_TRUE(no_game_sel.candidates.size() == 1 && no_game_sel.candidates[0].exe_name == L"notepad.exe",
+                    "excluded desktop/overlay/self/browser windows filtered out");
+        ASSERT_TRUE(no_game_sel.recommended_index == -1,
+                    "unregistered non-game window is not blindly auto-selected");
+
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 6, L"eldenring.exe", L"ELDEN RING", {0, 0, 2560, 1440}, true});
+        const auto game_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"});
+        ASSERT_TRUE(game_sel.candidates.size() == 2, "both non-excluded candidates retained");
+        ASSERT_TRUE(game_sel.recommended_index == 0 && game_sel.candidates[0].exe_name == L"eldenring.exe",
+                    "registered/borderless game ranked first and recommended");
+
+        const auto pref_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"}, {}, L"Notepad");
+        ASSERT_TRUE(pref_sel.recommended_index == 0 && pref_sel.candidates[0].exe_name == L"notepad.exe",
+                    "explicit preferred_filter promotes matching candidate");
     }
 
     // 9. Updater SemVer, release JSON parsing, trusted URL validation, and CNG SHA-256 verification
@@ -425,6 +470,45 @@ int main() {
         ASSERT_TRUE(
             computed_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "SHA-256 of 'abc' matches NIST vector");
+
+        // Inno Setup directory matching & portable/installer helper script generation
+        ASSERT_TRUE(
+            ofg::is_inno_install_dir_match(
+                L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen\\",
+                std::filesystem::path(L"c:/users/demo/appdata/local/programs/openframegen")),
+            "Inno InstallLocation matches current exe dir ignoring case, slash, trailing backslash");
+        ASSERT_TRUE(
+            !ofg::is_inno_install_dir_match(
+                L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen\\",
+                std::filesystem::path(L"D:\\Portable\\OpenFrameGen")),
+            "Portable install dir does not match separate Inno Setup InstallLocation");
+        ASSERT_TRUE(
+            !ofg::is_inno_install_dir_match(L"", std::filesystem::path(L"C:\\OpenFrameGen")),
+            "Empty Inno InstallLocation rejected");
+
+        const std::string zip_ps = ofg::build_update_helper_script(
+            1234,
+            std::filesystem::path(L"C:\\Temp\\pkg.zip"),
+            std::filesystem::path(L"D:\\Portable\\OpenFrameGen"),
+            std::filesystem::path(L"C:\\Temp\\stage"),
+            false,
+            true);
+        ASSERT_TRUE(zip_ps.find("Stop-Process -Force") != std::string::npos, "portable script stops sibling processes");
+        ASSERT_TRUE(zip_ps.find("'ofg-bench'") != std::string::npos, "portable script includes ofg-bench");
+        ASSERT_TRUE(zip_ps.find("Copy-Item -Path (Join-Path $ext '*') -Destination $dst -Recurse -Force\n") != std::string::npos,
+                    "portable script keeps Copy-Item terminating on error");
+        ASSERT_TRUE(zip_ps.find("MessageBox]::Show") != std::string::npos && zip_ps.find("exit 1") != std::string::npos,
+                    "portable script surfaces error and exits non-zero on failure");
+
+        const std::string setup_ps = ofg::build_update_helper_script(
+            1234,
+            std::filesystem::path(L"C:\\Temp\\setup.exe"),
+            std::filesystem::path(L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen"),
+            std::filesystem::path(L"C:\\Temp\\stage"),
+            true,
+            false);
+        ASSERT_TRUE(setup_ps.find("$proc.ExitCode -ne 0") != std::string::npos, "installer script checks exit code");
+        ASSERT_TRUE(setup_ps.find("MessageBox]::Show") == std::string::npos, "non-GUI CLI update skips MessageBox");
     }
 
     std::cout << "test_settings_and_core passed\n";

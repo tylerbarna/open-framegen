@@ -46,6 +46,15 @@ bool parse_github_release_json(
 std::string parse_sha256_manifest(const std::string& manifest_text, const std::string& filename);
 bool compute_file_sha256_hex(const std::filesystem::path& file_path, std::string& out_hex, std::string& out_error);
 bool is_trusted_github_asset_url(const std::string& url);
+bool paths_match_normalized(const std::filesystem::path& a, const std::filesystem::path& b);
+bool is_inno_install_dir_match(const std::wstring& reg_install_location, const std::filesystem::path& exe_dir);
+std::string build_update_helper_script(
+    unsigned long caller_pid,
+    const std::filesystem::path& asset_path,
+    const std::filesystem::path& install_dir,
+    const std::filesystem::path& stage_dir,
+    bool using_installer,
+    bool relaunch_gui);
 
 UpdateCheckResult check_for_updates(const std::string& current_version);
 UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool relaunch_gui);

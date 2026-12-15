@@ -73,6 +73,7 @@ constexpr UINT kTrayCmdShow = 2001;
 constexpr UINT kTrayCmdToggle = 2002;
 constexpr UINT kTrayCmdCheckUpdates = 2003;
 constexpr UINT kTrayCmdExit = 2004;
+constexpr UINT kTrayCmdAutoUpdateCheck = 2005;
 
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -447,9 +448,35 @@ void rebuild_fonts_and_relayout(GuiState* st, UINT dpi) {
     InvalidateRect(st->hwnd, nullptr, TRUE);
 }
 
+std::string trim_ascii_gui(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
 void populate_window_list(GuiState* st) {
     SendMessageW(st->cmb_windows, CB_RESETCONTENT, 0, 0);
-    st->listed_windows = ofg::enumerate_capturable_windows();
+    const auto raw_windows = ofg::enumerate_capturable_windows();
+    const auto ranked = ofg::filter_and_rank_window_candidates(
+        raw_windows,
+        st->registered_game_exes,
+        [st](const ofg::WindowEntry& w) {
+            return ofg::find_matching_profile_in_list(
+                       st->displayed_profiles,
+                       wide_to_utf8(w.title),
+                       wide_to_utf8(w.exe_name)) != nullptr;
+        },
+        utf8_to_wide(st->settings.window_filter));
+
+    st->listed_windows = std::move(ranked.candidates);
+    SendMessageW(
+        st->cmb_windows,
+        CB_ADDSTRING,
+        0,
+        reinterpret_cast<LPARAM>(L"(Select a game window, or enter Title Match)"));
+
     for (const auto& w : st->listed_windows) {
         LONG width = w.bounds.right - w.bounds.left;
         LONG height = w.bounds.bottom - w.bounds.top;
@@ -461,9 +488,9 @@ void populate_window_list(GuiState* st) {
         oss << width << L"x" << height << L"]";
         SendMessageW(st->cmb_windows, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oss.str().c_str()));
     }
-    if (!st->listed_windows.empty()) {
-        SendMessageW(st->cmb_windows, CB_SETCURSEL, 0, 0);
-    }
+
+    const int sel_idx = (ranked.recommended_index >= 0) ? (ranked.recommended_index + 1) : 0;
+    SendMessageW(st->cmb_windows, CB_SETCURSEL, static_cast<WPARAM>(sel_idx), 0);
 }
 
 void populate_adapter_list(GuiState* st, const std::string& selected_adapter) {
@@ -511,15 +538,7 @@ void populate_profile_list(GuiState* st, const std::string& select_name = {}) {
     SendMessageW(st->cmb_profiles, CB_SETCURSEL, static_cast<WPARAM>(sel_idx), 0);
 }
 
-ofg::UserSettings read_settings_from_ui(GuiState* st) {
-    ofg::UserSettings s = st->settings;
-    s.window_filter = wide_to_utf8(get_control_text(st->edt_filter));
-    s.auto_attach = get_toggle(st, kIdAutoAttachChk);
-    s.vrr_clamp = get_toggle(st, kIdVrrClampChk);
-    s.allow_tearing = get_toggle(st, kIdTearingChk);
-    s.show_fps_overlay = get_toggle(st, kIdFpsOverlayChk);
-    s.start_minimized = get_toggle(st, kIdStartMinChk);
-
+bool read_validated_target_fps(const GuiState* st, std::string& out_normalized, std::wstring& out_raw_text) {
     std::wstring fps_txt;
     LRESULT fps_sel = SendMessageW(st->cmb_fps, CB_GETCURSEL, 0, 0);
     if (fps_sel != CB_ERR) {
@@ -534,17 +553,39 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
     if (fps_txt.empty()) {
         fps_txt = get_control_text(st->cmb_fps);
     }
-    std::string fps_u8 = wide_to_utf8(fps_txt);
+    out_raw_text = utf8_to_wide(trim_ascii_gui(wide_to_utf8(fps_txt)));
+    std::string fps_u8 = trim_ascii_gui(wide_to_utf8(fps_txt));
     std::string fps_lower = fps_u8;
     for (char& ch : fps_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (fps_lower == "auto" || fps_lower.find("auto (") == 0) {
-        s.target_fps_mode = "auto";
-    } else if (!fps_u8.empty()) {
-        const size_t paren = fps_u8.find(" (");
-        if (paren != std::string::npos) {
-            fps_u8 = fps_u8.substr(0, paren);
-        }
-        s.target_fps_mode = fps_u8;
+        out_normalized = "auto";
+        return true;
+    }
+    const size_t paren = fps_u8.find(" (");
+    if (paren != std::string::npos) {
+        fps_u8 = trim_ascii_gui(fps_u8.substr(0, paren));
+    }
+    ofg::TargetRateConfig rate_chk{};
+    if (!ofg::parse_target_fps_mode(fps_u8, rate_chk)) {
+        return false;
+    }
+    out_normalized = fps_u8;
+    return true;
+}
+
+ofg::UserSettings read_settings_from_ui(GuiState* st) {
+    ofg::UserSettings s = st->settings;
+    s.window_filter = wide_to_utf8(get_control_text(st->edt_filter));
+    s.auto_attach = get_toggle(st, kIdAutoAttachChk);
+    s.vrr_clamp = get_toggle(st, kIdVrrClampChk);
+    s.allow_tearing = get_toggle(st, kIdTearingChk);
+    s.show_fps_overlay = get_toggle(st, kIdFpsOverlayChk);
+    s.start_minimized = get_toggle(st, kIdStartMinChk);
+
+    std::string validated_fps;
+    std::wstring raw_fps;
+    if (read_validated_target_fps(st, validated_fps, raw_fps)) {
+        s.target_fps_mode = validated_fps;
     }
 
     LRESULT b_idx = SendMessageW(st->cmb_backend, CB_GETCURSEL, 0, 0);
@@ -880,6 +921,11 @@ void show_tray_menu(GuiState* st) {
         menu, MF_STRING, kTrayCmdToggle,
         st->session_running.load() ? L"Stop Frame Generation" : L"Start Frame Generation");
     AppendMenuW(menu, MF_STRING, kTrayCmdCheckUpdates, L"Check for Updates...");
+    AppendMenuW(
+        menu,
+        MF_STRING | (st->settings.check_updates_on_startup ? MF_CHECKED : MF_UNCHECKED),
+        kTrayCmdAutoUpdateCheck,
+        L"Check for Updates on Startup");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
     SetForegroundWindow(st->hwnd);
@@ -890,6 +936,14 @@ void show_tray_menu(GuiState* st) {
 void handle_start_click(GuiState* st) {
     if (st->session_running.load()) {
         stop_active_session(st, true);
+        return;
+    }
+
+    std::string valid_fps;
+    std::wstring raw_fps;
+    if (!read_validated_target_fps(st, valid_fps, raw_fps)) {
+        st->last_error = L"Invalid Target Rate. Use Auto, 24-500 Hz, or 1.1x-8.0x.";
+        update_status_text(st);
         return;
     }
 
@@ -908,14 +962,18 @@ void handle_start_click(GuiState* st) {
             }
         }
     }
+    LRESULT wsel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
     if (!target) {
-        LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
-        if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
-            target = st->listed_windows[static_cast<size_t>(sel)].hwnd;
+        if (wsel > 0 && static_cast<size_t>(wsel - 1) < st->listed_windows.size()) {
+            target = st->listed_windows[static_cast<size_t>(wsel - 1)].hwnd;
         }
     }
     if (!target || !IsWindow(target)) {
-        st->last_error = L"No matching visible window found. Open the app or click Refresh.";
+        if (st->settings.window_filter.empty() && wsel <= 0) {
+            st->last_error = L"Select a game window, enter Title Match, or enable Auto-attach first.";
+        } else {
+            st->last_error = L"No matching visible window found. Open the app or click Refresh.";
+        }
         update_status_text(st);
         return;
     }
@@ -1530,18 +1588,20 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         compute_header_metrics(st);
         apply_theme_to_window_and_children(st);
-        populate_window_list(st);
+        if (!st->self_test_mode) {
+            st->registered_game_exes = ofg::query_registered_game_exes();
+        }
         populate_adapter_list(st, st->settings.adapter);
         apply_settings_to_ui(st, st->settings);
         const auto merged_init = ofg::merged_profiles(st->settings, st->community_profiles);
         const auto* init_prof = ofg::find_matching_profile_in_list(merged_init, st->settings.window_filter);
         populate_profile_list(st, init_prof ? init_prof->name : std::string{});
+        populate_window_list(st);
         init_hardware_header(st);
         update_controls_enabled(st);
         update_status_text(st);
 
         if (!st->self_test_mode) {
-            st->registered_game_exes = ofg::query_registered_game_exes();
             RegisterHotKey(hwnd, kPanicHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
             add_tray_icon(st);
             SetTimer(hwnd, kTimerPoll, 500, nullptr);
@@ -1634,14 +1694,18 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
         if (id == kIdRefreshBtn && code == BN_CLICKED) {
-            populate_window_list(st);
             if (!st->self_test_mode) {
                 st->registered_game_exes = ofg::query_registered_game_exes();
             }
+            populate_window_list(st);
         } else if (id == kIdWindowCombo && code == CBN_SELCHANGE) {
             LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
-            if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
-                const auto& win = st->listed_windows[static_cast<size_t>(sel)];
+            if (sel == 0) {
+                st->info_notice.clear();
+                st->last_error.clear();
+                update_status_text(st);
+            } else if (sel > 0 && static_cast<size_t>(sel - 1) < st->listed_windows.size()) {
+                const auto& win = st->listed_windows[static_cast<size_t>(sel - 1)];
                 const std::string title_u8 = wide_to_utf8(win.title);
                 const std::string exe_u8 = wide_to_utf8(win.exe_name);
                 if (const auto* prof = ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8)) {
@@ -1676,6 +1740,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_status_text(st);
             }
         } else if (id == kIdSaveProfileBtn && code == BN_CLICKED) {
+            std::string valid_fps;
+            std::wstring raw_fps;
+            if (!read_validated_target_fps(st, valid_fps, raw_fps)) {
+                st->last_error = L"Invalid Target Rate. Use Auto, 24-500 Hz, or 1.1x-8.0x before saving.";
+                update_status_text(st);
+                return 0;
+            }
             st->settings = read_settings_from_ui(st);
             if (st->settings.window_filter.empty()) {
                 st->last_error = L"Enter a Title Match string before saving a profile.";
@@ -1690,8 +1761,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        to_lower_w_gui(w.title).find(filt_l) != std::wstring::npos;
             };
             LRESULT wsel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
-            if (wsel != CB_ERR && static_cast<size_t>(wsel) < st->listed_windows.size()) {
-                const auto& w = st->listed_windows[static_cast<size_t>(wsel)];
+            if (wsel > 0 && static_cast<size_t>(wsel - 1) < st->listed_windows.size()) {
+                const auto& w = st->listed_windows[static_cast<size_t>(wsel - 1)];
                 if (matches_window(w)) {
                     matched_exe = wide_to_utf8(w.exe_name);
                 }
@@ -1763,6 +1834,16 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->last_error.clear();
             }
             st->info_notice.clear();
+            if (id == kIdTargetFpsCombo) {
+                std::string valid_fps;
+                std::wstring raw_fps;
+                if (!read_validated_target_fps(st, valid_fps, raw_fps)) {
+                    st->last_error = L"Invalid Target Rate \"" + raw_fps + L"\" (use Auto, 24-500, or 1.1x-8.0x).";
+                    update_status_text(st);
+                    return 0;
+                }
+                st->last_error.clear();
+            }
             st->settings = read_settings_from_ui(st);
             if (id == kIdAdapterCombo && !st->self_test_mode) {
                 init_hardware_header(st);
@@ -1775,6 +1856,14 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             handle_start_click(st);
         } else if (id == kIdTestModeBtn && code == BN_CLICKED) {
             if (!st->session_running.load() && st->test_window) {
+                std::string valid_fps;
+                std::wstring raw_fps;
+                if (!read_validated_target_fps(st, valid_fps, raw_fps)) {
+                    st->last_error = L"Invalid Target Rate. Use Auto, 24-500 Hz, or 1.1x-8.0x.";
+                    update_status_text(st);
+                    return 0;
+                }
+                st->last_error.clear();
                 st->settings = read_settings_from_ui(st);
                 st->test_window->open(
                     hwnd,
@@ -1807,6 +1896,16 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             start_update_check(st, true);
+        } else if (id == kTrayCmdAutoUpdateCheck) {
+            st->settings.check_updates_on_startup = !st->settings.check_updates_on_startup;
+            if (!st->self_test_mode) {
+                ofg::save_user_settings(st->settings_path, st->settings);
+            }
+            st->last_error.clear();
+            st->info_notice = st->settings.check_updates_on_startup
+                ? L"Enabled automatic update check on startup."
+                : L"Disabled automatic update check on startup.";
+            update_status_text(st);
         } else if (id == kTrayCmdExit) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
         }
@@ -1895,12 +1994,30 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->test_window->set_advanced_mode(true);
                     const bool adv_ok = st->test_window->is_advanced_mode();
                     st->test_window->set_advanced_mode(false);
-                    test_wnd_ok = adv_ok && st->test_window->verify_self_test_state();
+
+                    ofg::UserSettings custom_s = st->settings;
+                    custom_s.target_fps_mode = "2.5x";
+                    st->test_window->sync_settings(custom_s);
+                    const bool custom_mult_ok = (st->test_window->selected_target_fps_mode() == "2.5x");
+                    custom_s.target_fps_mode = "180";
+                    st->test_window->sync_settings(custom_s);
+                    const bool custom_hz_ok = (st->test_window->selected_target_fps_mode() == "180");
+                    st->test_window->sync_settings(st->settings);
+
+                    test_wnd_ok = adv_ok && custom_mult_ok && custom_hz_ok && st->test_window->verify_self_test_state();
                     st->test_window->close();
                 }
             }
+            // Verify invalid custom Target Rate text does not overwrite persisted target_fps_mode.
+            const std::string saved_fps = st->settings.target_fps_mode;
+            SetWindowTextW(st->cmb_fps, L"invalid-rate");
+            const auto checked_invalid = read_settings_from_ui(st);
+            const bool invalid_fps_rejected = (checked_invalid.target_fps_mode == saved_fps);
+            apply_settings_to_ui(st, st->settings);
+
             st->self_test_ok = test_wnd_ok &&
-                               (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 0) &&
+                               invalid_fps_rejected &&
+                               (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 1) &&
                                (SendMessageW(st->cmb_profiles, CB_GETCOUNT, 0, 0) >= 2) &&
                                (SendMessageW(st->cmb_fps, CB_GETCOUNT, 0, 0) >= 8) &&
                                (SendMessageW(st->cmb_quality, CB_GETCOUNT, 0, 0) >= 4) &&

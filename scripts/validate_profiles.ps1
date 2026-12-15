@@ -105,11 +105,31 @@ foreach ($f in $Files) {
         $Errors += "$($f.Name): tested_hardware must contain at least one tested GPU entry"
     } else {
         foreach ($hw in $obj.tested_hardware) {
-            if (-not $hw.gpu -or [string]::IsNullOrWhiteSpace([string]$hw.gpu)) {
+            $gpuStr = [string]$hw.gpu
+            $resStr = [string]$hw.resolution
+            if (-not $hw.gpu -or [string]::IsNullOrWhiteSpace($gpuStr)) {
                 $Errors += "$($f.Name): tested_hardware entry missing 'gpu'"
+            } elseif (-not $f.Name.StartsWith("_") -and $gpuStr -match 'Your GPU|<.*>') {
+                $Errors += "$($f.Name): replace placeholder tested_hardware.gpu with your actual GPU model"
             }
-            if (-not $hw.resolution -or [string]::IsNullOrWhiteSpace([string]$hw.resolution)) {
+            if (-not $hw.resolution -or [string]::IsNullOrWhiteSpace($resStr)) {
                 $Errors += "$($f.Name): tested_hardware entry missing 'resolution'"
+            } elseif (-not $f.Name.StartsWith("_") -and $resStr -match 'Your Resolution|e\.g\.|<.*>') {
+                $Errors += "$($f.Name): replace placeholder tested_hardware.resolution with your tested resolution (e.g. 1920x1080)"
+            }
+            if (-not $f.Name.StartsWith("_")) {
+                if ($null -eq $hw.source_fps) {
+                    $Errors += "$($f.Name): tested_hardware entry missing 'source_fps'"
+                } else {
+                    try {
+                        $srcFps = [double]$hw.source_fps
+                        if ($srcFps -le 0) {
+                            $Errors += "$($f.Name): tested_hardware.source_fps must be > 0 (replace placeholder with tested baseline FPS)"
+                        }
+                    } catch {
+                        $Errors += "$($f.Name): tested_hardware.source_fps must be numeric"
+                    }
+                }
             }
         }
     }

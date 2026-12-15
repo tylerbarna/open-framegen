@@ -28,11 +28,15 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BUMP_KIND: ${{ inputs.bump }}
-      GH_TOKEN: ${{ github.token }}
+      # Optional RELEASE_PAT (Contents + Pull Requests write) lets PRs opened by this job trigger
+      # `on: pull_request` required CI checks under branch protection. Falls back to GITHUB_TOKEN.
+      GH_TOKEN: ${{ secrets.RELEASE_PAT || github.token }}
+      HAS_RELEASE_PAT: ${{ secrets.RELEASE_PAT != '' }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.RELEASE_PAT || github.token }}
           fetch-depth: 0
 
       - name: Compute next version and open bump PR
@@ -73,11 +77,19 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b $branch
+          git checkout -B $branch
           git add CMakeLists.txt CHANGELOG.md
           git commit -m "Prepare release $nextTag"
           git push -u origin $branch
-          gh pr create --base main --head $branch --title "Prepare release $nextTag" --body "Automated version bump for $nextTag.`n`nMerging this PR triggers automatic tagging and GitHub Release packaging."
+
+          $ciNote = if ($env:HAS_RELEASE_PAT -eq 'true') {
+            "Opened with ``RELEASE_PAT`` so required ``Windows CI`` checks trigger automatically."
+          } else {
+            "**Branch Protection Note:** Opened with ``GITHUB_TOKEN``, which does not trigger ``on: pull_request`` CI checks. Either configure a ``RELEASE_PAT`` secret, push an empty commit to ``$branch`` (``git commit --allow-empty -m 'Trigger CI' && git push``), or merge a normal version-bump PR and dispatch this workflow with ``tag_current``."
+          }
+          $prBody = "Automated version bump for $nextTag.`n`n$ciNote`n`nMerging this PR triggers automatic tagging and GitHub Release packaging."
+          gh pr create --base main --head $branch --title "Prepare release $nextTag" --body $prBody
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Release Bump PR ($nextTag)`n$ciNote"
 
   tag:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.bump == 'tag_current')

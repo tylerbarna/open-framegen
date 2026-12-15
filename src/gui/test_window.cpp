@@ -428,18 +428,28 @@ struct TestWindow::Impl {
     }
 
     std::string read_target_fps_str() const {
-        LRESULT sel = SendMessageW(cmb_tgt_fps, CB_GETCURSEL, 0, 0);
-        switch (sel) {
-        case 0: return "auto";
-        case 1: return "120";
-        case 2: return "144";
-        case 3: return "165";
-        case 4: return "240";
-        case 5: return "2x";
-        case 6: return "3x";
-        case 7: return "4x";
-        default: return "auto";
+        if (!cmb_tgt_fps) {
+            return base_settings.target_fps_mode.empty() ? std::string("auto") : base_settings.target_fps_mode;
         }
+        LRESULT sel = SendMessageW(cmb_tgt_fps, CB_GETCURSEL, 0, 0);
+        if (sel == CB_ERR) {
+            return base_settings.target_fps_mode.empty() ? std::string("auto") : base_settings.target_fps_mode;
+        }
+        LRESULT len = SendMessageW(cmb_tgt_fps, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+        if (len <= 0) {
+            return "auto";
+        }
+        std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+        LRESULT got = SendMessageW(cmb_tgt_fps, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(text.data()));
+        if (got <= 0) {
+            return "auto";
+        }
+        text.resize(static_cast<size_t>(got));
+        const std::string val = wide_to_utf8(text);
+        if (_stricmp(val.c_str(), "auto") == 0) {
+            return "auto";
+        }
+        return val;
     }
 
     std::string read_quality_str() const {
@@ -1422,14 +1432,30 @@ void TestWindow::sync_settings(const ofg::UserSettings& s) {
     impl_->set_toggle(kIdTestTearingChk, impl_->chk_tearing, s.allow_tearing);
     impl_->set_toggle(kIdTestFpsHudChk, impl_->chk_fps_hud, s.show_fps_overlay);
 
+    SendMessageW(impl_->cmb_tgt_fps, CB_RESETCONTENT, 0, 0);
+    for (const wchar_t* t : {L"Auto", L"120", L"144", L"165", L"240", L"2x", L"3x", L"4x"}) {
+        SendMessageW(impl_->cmb_tgt_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    }
+
     int tgt_idx = 0;
-    if (s.target_fps_mode == "120") tgt_idx = 1;
+    if (_stricmp(s.target_fps_mode.c_str(), "auto") == 0) tgt_idx = 0;
+    else if (s.target_fps_mode == "120") tgt_idx = 1;
     else if (s.target_fps_mode == "144") tgt_idx = 2;
     else if (s.target_fps_mode == "165") tgt_idx = 3;
     else if (s.target_fps_mode == "240") tgt_idx = 4;
-    else if (s.target_fps_mode == "2x") tgt_idx = 5;
-    else if (s.target_fps_mode == "3x") tgt_idx = 6;
-    else if (s.target_fps_mode == "4x") tgt_idx = 7;
+    else if (_stricmp(s.target_fps_mode.c_str(), "2x") == 0) tgt_idx = 5;
+    else if (_stricmp(s.target_fps_mode.c_str(), "3x") == 0) tgt_idx = 6;
+    else if (_stricmp(s.target_fps_mode.c_str(), "4x") == 0) tgt_idx = 7;
+    else {
+        ofg::TargetRateConfig rate_chk{};
+        if (ofg::parse_target_fps_mode(s.target_fps_mode, rate_chk)) {
+            const std::wstring custom_w = utf8_to_wide(s.target_fps_mode);
+            LRESULT added = SendMessageW(impl_->cmb_tgt_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(custom_w.c_str()));
+            if (added != CB_ERR) {
+                tgt_idx = static_cast<int>(added);
+            }
+        }
+    }
     SendMessageW(impl_->cmb_tgt_fps, CB_SETCURSEL, static_cast<WPARAM>(tgt_idx), 0);
 
     int q_idx = 0;
@@ -1477,6 +1503,10 @@ void TestWindow::set_advanced_mode(bool adv) {
     if (!impl_->hwnd || !IsWindow(impl_->hwnd)) return;
     impl_->advanced_mode = adv;
     impl_->apply_mode_layout();
+}
+
+std::string TestWindow::selected_target_fps_mode() const {
+    return impl_->read_target_fps_str();
 }
 
 bool TestWindow::verify_self_test_state() const {

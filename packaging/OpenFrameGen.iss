@@ -11,6 +11,7 @@
 [Setup]
 AppId={{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}
 AppName=OpenFrameGen
+AppMutex=Local\OpenFrameGenGuiMutex
 AppVersion={#MyAppVersion}
 AppVerName=OpenFrameGen v{#MyAppVersion}
 AppPublisher=OpenFrameGen Contributors

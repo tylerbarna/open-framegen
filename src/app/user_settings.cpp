@@ -328,9 +328,17 @@ std::vector<WindowProfile> load_community_profiles(const std::filesystem::path& 
     return out;
 }
 
-std::string export_profile_json(const WindowProfile& prof, const std::string& tested_gpu) {
+std::string export_profile_json(
+    const WindowProfile& prof,
+    const std::string& tested_gpu,
+    const std::string& tested_resolution,
+    int tested_source_fps) {
     const ShaderParamsConfig pp = clamp_shader_params(prof.shader_params);
     const std::string gpu_entry = tested_gpu.empty() ? std::string("Your GPU Model Here") : tested_gpu;
+    const std::string res_entry = tested_resolution.empty()
+        ? std::string("Your Resolution Here (e.g. 1920x1080)")
+        : tested_resolution;
+    const int src_fps_entry = (tested_source_fps > 0) ? tested_source_fps : 0;
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(4)
         << "{\n"
@@ -354,8 +362,8 @@ std::string export_profile_json(const WindowProfile& prof, const std::string& te
         << "  \"tested_hardware\": [\n"
         << "    {\n"
         << "      \"gpu\": \"" << json_escape(gpu_entry) << "\",\n"
-        << "      \"resolution\": \"1920x1080\",\n"
-        << "      \"source_fps\": 60\n"
+        << "      \"resolution\": \"" << json_escape(res_entry) << "\",\n"
+        << "      \"source_fps\": " << src_fps_entry << "\n"
         << "    }\n"
         << "  ]\n"
         << "}\n";
@@ -374,6 +382,12 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
 
     s.window_filter = extract_json_string(raw, "window_filter", s.window_filter);
     s.target_fps_mode = extract_json_string(raw, "target_fps_mode", s.target_fps_mode);
+    {
+        TargetRateConfig rate_chk{};
+        if (!parse_target_fps_mode(s.target_fps_mode, rate_chk)) {
+            s.target_fps_mode = "auto";
+        }
+    }
     s.backend = extract_json_string(raw, "backend", s.backend);
     s.quality = extract_json_string(raw, "quality", s.quality);
     s.adapter = extract_json_string(raw, "adapter", s.adapter);
@@ -494,6 +508,23 @@ std::vector<WindowProfile> merged_profiles(
         }
     }
     return merged;
+}
+
+const WindowProfile* find_profile_by_query(
+    const std::vector<WindowProfile>& profiles,
+    const std::string& query) {
+    const std::string q_l = to_lower_ascii(trim_ascii(query));
+    if (q_l.empty()) {
+        return nullptr;
+    }
+    for (const auto& p : profiles) {
+        if (to_lower_ascii(trim_ascii(p.name)) == q_l ||
+            (!p.window_filter.empty() && to_lower_ascii(trim_ascii(p.window_filter)) == q_l) ||
+            (!p.exe_name.empty() && to_lower_ascii(trim_ascii(p.exe_name)) == q_l)) {
+            return &p;
+        }
+    }
+    return find_matching_profile_in_list(profiles, query, query);
 }
 
 const WindowProfile* find_matching_profile_in_list(

@@ -155,18 +155,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (!profile_name.empty()) {
-            const ofg::WindowProfile* matched = nullptr;
-            for (const auto& p : all_profiles) {
-                if (_stricmp(p.name.c_str(), profile_name.c_str()) == 0 ||
-                    _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0 ||
-                    (!p.exe_name.empty() && _stricmp(p.exe_name.c_str(), profile_name.c_str()) == 0)) {
-                    matched = &p;
-                    break;
-                }
-            }
-            if (!matched) {
-                matched = ofg::find_matching_profile_in_list(all_profiles, profile_name, profile_name);
-            }
+            const ofg::WindowProfile* matched = ofg::find_profile_by_query(all_profiles, profile_name);
             if (!matched) {
                 std::cerr << "Saved or community profile \"" << profile_name << "\" not found.\n";
                 RoUninitialize();
@@ -332,14 +321,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         if (!export_profile_name.empty()) {
-            const ofg::WindowProfile* matched = nullptr;
-            for (const auto& p : all_profiles) {
-                if (_stricmp(p.name.c_str(), export_profile_name.c_str()) == 0 ||
-                    _stricmp(p.window_filter.c_str(), export_profile_name.c_str()) == 0) {
-                    matched = &p;
-                    break;
-                }
-            }
+            const ofg::WindowProfile* matched = ofg::find_profile_by_query(all_profiles, export_profile_name);
             if (!matched) {
                 std::cerr << "Profile \"" << export_profile_name << "\" not found.\n";
                 RoUninitialize();

@@ -41,6 +41,13 @@ All CTest suites (including hardware GPU and Microsoft `WARP` software adapter r
 
 If you tuned settings for a specific game, you can contribute a profile under [`profiles/community/`](profiles/community/) using the **Community Profile** PR template. See [`profiles/README.md`](profiles/README.md) for the JSON schema and `open-framegen.exe --export-profile` helper.
 
+## Releasing & Branch Protection
+
+Releases are automated via `.github/workflows/auto-tag-release.yml` and `.github/workflows/release.yml`:
+
+- **Manual PR + `tag_current` (works with default `GITHUB_TOKEN`):** Bump `project(open_framegen VERSION X.Y.Z)` in `CMakeLists.txt` and update `CHANGELOG.md` in a normal PR (which triggers required `Windows CI` checks). Merging to `main` automatically creates tag `vX.Y.Z`, generates patch notes via `scripts/generate_release_notes.ps1`, and builds/publishes the release ZIP, Inno Setup installer, and SHA-256 manifest. You can also dispatch `Auto Tag & Release` with `tag_current` on `main`.
+- **Automated `bump-pr` (`patch` / `minor` / `major` dispatch):** Because PRs created with `GITHUB_TOKEN` do not trigger `on: pull_request` CI checks under branch protection, add an optional `RELEASE_PAT` repository secret (`Contents` + `Pull requests` write) if you want `bump-pr` to trigger `Windows CI` automatically; otherwise push an empty commit to the generated `release/vX.Y.Z` branch to trigger CI before merging.
+
 ## Pull Request Checklist
 
 - Verify `ctest --output-on-failure` passes (`15/15`).

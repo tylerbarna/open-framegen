@@ -309,6 +309,13 @@ bool is_excluded_non_game_window(HWND hwnd, const std::wstring& exe_name) {
             cls_l == L"openframegentestviewportclass") {
             return true;
         }
+        wchar_t title[128]{};
+        if (GetWindowTextW(hwnd, title, static_cast<int>(std::size(title))) > 0) {
+            const std::wstring title_l = to_lower_w(title);
+            if (title_l == L"program manager" || title_l == L"nvidia geforce overlay") {
+                return true;
+            }
+        }
     }
 
     const std::wstring exe_l = to_lower_w(exe_name);
@@ -423,6 +430,80 @@ bool is_d3d_fullscreen_active() {
         return state == QUNS_RUNNING_D3D_FULL_SCREEN;
     }
     return false;
+}
+
+WindowCandidateSelection filter_and_rank_window_candidates(
+    const std::vector<WindowEntry>& raw_windows,
+    const std::vector<std::wstring>& registered_game_exes,
+    const std::function<bool(const WindowEntry&)>& has_profile_match,
+    const std::wstring& preferred_filter) {
+    WindowCandidateSelection out{};
+    const std::wstring pref_l = to_lower_w(preferred_filter);
+
+    std::vector<std::wstring> reg_lower;
+    reg_lower.reserve(registered_game_exes.size());
+    for (const auto& ex : registered_game_exes) {
+        if (!ex.empty()) {
+            reg_lower.push_back(to_lower_w(ex));
+        }
+    }
+    std::sort(reg_lower.begin(), reg_lower.end());
+
+    struct RankedEntry {
+        WindowEntry entry;
+        int tier = 0;
+        size_t original_idx = 0;
+    };
+    std::vector<RankedEntry> ranked;
+    ranked.reserve(raw_windows.size());
+
+    for (size_t i = 0; i < raw_windows.size(); ++i) {
+        const auto& w = raw_windows[i];
+        if (is_excluded_non_game_window(w.hwnd, w.exe_name)) {
+            continue;
+        }
+        const std::wstring exe_l = to_lower_w(w.exe_name);
+        const std::wstring title_l = to_lower_w(w.title);
+        if (title_l == L"program manager" || title_l == L"nvidia geforce overlay") {
+            continue;
+        }
+
+        const bool matches_pref = !pref_l.empty() &&
+            ((!exe_l.empty() && exe_l == pref_l) || title_l.find(pref_l) != std::wstring::npos);
+        const bool matches_prof = has_profile_match && has_profile_match(w);
+        const bool is_reg_game = !exe_l.empty() && std::binary_search(reg_lower.begin(), reg_lower.end(), exe_l);
+        const LONG ww = w.bounds.right - w.bounds.left;
+        const LONG wh = w.bounds.bottom - w.bounds.top;
+        const bool sizable = (ww >= 320 && wh >= 240);
+
+        int tier = 0;
+        if (matches_pref) {
+            tier = 4;
+        } else if (matches_prof) {
+            tier = 3;
+        } else if (is_reg_game || w.is_borderless_fullscreen) {
+            tier = 2;
+        } else if (sizable) {
+            tier = 1;
+        }
+        ranked.push_back(RankedEntry{w, tier, i});
+    }
+
+    std::stable_sort(ranked.begin(), ranked.end(), [](const RankedEntry& a, const RankedEntry& b) {
+        if (a.tier != b.tier) {
+            return a.tier > b.tier;
+        }
+        return a.original_idx < b.original_idx;
+    });
+
+    out.candidates.reserve(ranked.size());
+    for (auto& r : ranked) {
+        out.candidates.push_back(std::move(r.entry));
+    }
+    if (!ranked.empty() && ranked[0].tier >= 2) {
+        out.recommended_index = 0;
+    }
+    return out;
 }
 
 } // namespace ofg
