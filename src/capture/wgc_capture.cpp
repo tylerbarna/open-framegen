@@ -10,6 +10,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <algorithm>
 #include <mutex>
 
 namespace ofg {
@@ -35,41 +36,128 @@ void close_winrt_object(IUnknown* obj) {
     }
 }
 
+uint64_t query_qpc_us(uint64_t freq_hz) {
+    LARGE_INTEGER cnt{};
+    QueryPerformanceCounter(&cnt);
+    if (cnt.QuadPart <= 0 || freq_hz == 0) return 0ULL;
+    const uint64_t q = static_cast<uint64_t>(cnt.QuadPart);
+    return (q / freq_hz) * 1000000ULL + ((q % freq_hz) * 1000000ULL) / freq_hz;
+}
+
 } // namespace
 
 struct WgcCapture::Impl {
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> winrt_device;
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> item;
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> frame_pool;
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> session;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> crop_tex;
+    uint32_t crop_w = 0;
+    uint32_t crop_h = 0;
+    DXGI_FORMAT crop_fmt = DXGI_FORMAT_UNKNOWN;
     ABI::Windows::Graphics::SizeInt32 pool_size{};
     EventRegistrationToken frame_arrived_token{};
     bool has_token = false;
+    bool active = false;
+    uint64_t qpc_freq = 10000000ULL;
     HANDLE frame_event = nullptr;
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> pending_frame;
+    uint64_t pending_arrival_qpc_us = 0;
     FrameCallback callback;
     std::mutex mu;
+
+    ID3D11Texture2D* prepare_texture(
+        ID3D11Device* device,
+        ID3D11Texture2D* tex,
+        const ABI::Windows::Graphics::SizeInt32& content_size,
+        uint32_t& out_w,
+        uint32_t& out_h) {
+        if (!device || !tex || content_size.Width <= 0 || content_size.Height <= 0) {
+            return nullptr;
+        }
+
+        D3D11_TEXTURE2D_DESC tdesc{};
+        tex->GetDesc(&tdesc);
+        const uint32_t valid_w = std::min<uint32_t>(static_cast<uint32_t>(content_size.Width), tdesc.Width);
+        const uint32_t valid_h = std::min<uint32_t>(static_cast<uint32_t>(content_size.Height), tdesc.Height);
+        if (valid_w < 16 || valid_h < 16) {
+            return nullptr;
+        }
+        if (tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            return nullptr;
+        }
+
+        if (tdesc.Width == valid_w && tdesc.Height == valid_h) {
+            out_w = valid_w;
+            out_h = valid_h;
+            return tex;
+        }
+
+        if (!context) {
+            return nullptr;
+        }
+
+        if (!crop_tex || crop_w != valid_w || crop_h != valid_h || crop_fmt != tdesc.Format) {
+            D3D11_TEXTURE2D_DESC cdesc{};
+            cdesc.Width = valid_w;
+            cdesc.Height = valid_h;
+            cdesc.MipLevels = 1;
+            cdesc.ArraySize = 1;
+            cdesc.Format = tdesc.Format;
+            cdesc.SampleDesc.Count = 1;
+            cdesc.Usage = D3D11_USAGE_DEFAULT;
+            cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&cdesc, nullptr, &crop_tex))) {
+                crop_tex.Reset();
+                return nullptr;
+            }
+            crop_w = valid_w;
+            crop_h = valid_h;
+            crop_fmt = tdesc.Format;
+        }
+
+        D3D11_BOX src_box{0, 0, 0, valid_w, valid_h, 1};
+        context->CopySubresourceRegion(crop_tex.Get(), 0, 0, 0, 0, tex, 0, &src_box);
+        out_w = valid_w;
+        out_h = valid_h;
+        return crop_tex.Get();
+    }
 };
 
 WgcCapture::WgcCapture(ID3D11Device* device)
-    : device_(device), impl_(std::make_unique<Impl>()) {
+    : device_(device), impl_(std::make_shared<Impl>()) {
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    impl_->qpc_freq = freq.QuadPart > 0 ? static_cast<uint64_t>(freq.QuadPart) : 10000000ULL;
     impl_->frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 }
 
 WgcCapture::~WgcCapture() {
     stop();
-    if (impl_ && impl_->frame_event) {
-        CloseHandle(impl_->frame_event);
-        impl_->frame_event = nullptr;
+    if (impl_) {
+        HANDLE ev = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            ev = impl_->frame_event;
+            impl_->frame_event = nullptr;
+        }
+        if (ev) {
+            CloseHandle(ev);
+        }
     }
 }
 
 HANDLE WgcCapture::frame_event() const {
-    return impl_ ? impl_->frame_event : nullptr;
+    if (!impl_) return nullptr;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->frame_event;
 }
 
 void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     stop();
+
+    device_->GetImmediateContext(&impl_->context);
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
     throw_if_failed(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
@@ -117,40 +205,65 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->callback = std::move(on_frame);
-        impl_->pending_frame.Reset();
-    }
-    if (impl_->frame_event) {
-        ResetEvent(impl_->frame_event);
+        if (impl_->pending_frame) {
+            close_winrt_object(impl_->pending_frame.Get());
+            impl_->pending_frame.Reset();
+        }
+        impl_->pending_arrival_qpc_us = 0;
+        impl_->active = true;
+        if (impl_->frame_event) {
+            ResetEvent(impl_->frame_event);
+        }
     }
 
+    ID3D11Device* dev_raw = device_;
+    std::weak_ptr<Impl> weak_impl = impl_;
     auto handler = Microsoft::WRL::Callback<
         Microsoft::WRL::Implements<
             Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
             __FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable,
             Microsoft::WRL::FtmBase>>(
-        [this](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* pool, IInspectable*) -> HRESULT {
-            if (!pool) return S_OK;
+        [weak_impl, dev_raw](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* pool, IInspectable*) -> HRESULT {
+            auto impl = weak_impl.lock();
+            if (!impl || !pool) return S_OK;
+
             Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> frame;
-            if (FAILED(pool->TryGetNextFrame(&frame)) || !frame) {
-                return S_OK;
-            }
-
-            FrameCallback direct_cb;
-            {
-                std::lock_guard<std::mutex> lk(impl_->mu);
-                if (impl_->callback) {
-                    direct_cb = impl_->callback;
-                } else {
-                    std::swap(impl_->pending_frame, frame);
+            while (true) {
+                Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> next;
+                if (FAILED(pool->TryGetNextFrame(&next)) || !next) {
+                    break;
                 }
-            }
-
-            if (!direct_cb) {
                 if (frame) {
                     close_winrt_object(frame.Get());
                 }
-                if (impl_->frame_event) {
-                    SetEvent(impl_->frame_event);
+                frame = std::move(next);
+            }
+            if (!frame) {
+                return S_OK;
+            }
+            const uint64_t arrival_qpc_us = query_qpc_us(impl->qpc_freq);
+
+            FrameCallback direct_cb;
+            bool is_active = false;
+            {
+                std::lock_guard<std::mutex> lk(impl->mu);
+                is_active = impl->active;
+                if (is_active) {
+                    if (impl->callback) {
+                        direct_cb = impl->callback;
+                    } else {
+                        std::swap(impl->pending_frame, frame);
+                        impl->pending_arrival_qpc_us = arrival_qpc_us;
+                        if (impl->frame_event) {
+                            SetEvent(impl->frame_event);
+                        }
+                    }
+                }
+            }
+
+            if (!is_active || !direct_cb) {
+                if (frame) {
+                    close_winrt_object(frame.Get());
                 }
                 return S_OK;
             }
@@ -165,14 +278,19 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                         ABI::Windows::Foundation::TimeSpan ts{};
                         frame->get_ContentSize(&sz);
                         frame->get_SystemRelativeTime(&ts);
-                        uint64_t rel_us = ts.Duration > 0 ? static_cast<uint64_t>(ts.Duration / 10) : 0ULL;
-                        CapturedFrame cf{
-                            tex.Get(),
-                            rel_us,
-                            static_cast<uint32_t>(sz.Width),
-                            static_cast<uint32_t>(sz.Height)
-                        };
-                        direct_cb(cf);
+                        uint32_t out_w = 0;
+                        uint32_t out_h = 0;
+                        if (ID3D11Texture2D* ready_tex = impl->prepare_texture(dev_raw, tex.Get(), sz, out_w, out_h)) {
+                            uint64_t rel_us = ts.Duration > 0 ? static_cast<uint64_t>(ts.Duration / 10) : 0ULL;
+                            CapturedFrame cf{
+                                ready_tex,
+                                rel_us,
+                                arrival_qpc_us,
+                                out_w,
+                                out_h
+                            };
+                            direct_cb(cf);
+                        }
                     }
                 }
             }
@@ -209,9 +327,13 @@ bool WgcCapture::consume_latest_frame(const std::function<void(const CapturedFra
     if (!impl_ || !consumer) return false;
 
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> frame;
+    uint64_t arrival_qpc_us = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        if (!impl_->active) return false;
         frame = std::move(impl_->pending_frame);
+        arrival_qpc_us = impl_->pending_arrival_qpc_us;
+        impl_->pending_arrival_qpc_us = 0;
     }
     if (!frame) return false;
 
@@ -231,15 +353,28 @@ bool WgcCapture::consume_latest_frame(const std::function<void(const CapturedFra
                 frame->get_SystemRelativeTime(&ts);
                 if (sz.Width > 0 && sz.Height > 0) {
                     if (sz.Width != impl_->pool_size.Width || sz.Height != impl_->pool_size.Height) {
-                        needs_recreate = true;
-                        new_size = sz;
-                    } else {
+                        ABI::Windows::Graphics::SizeInt32 item_size{};
+                        if (impl_->item && SUCCEEDED(impl_->item->get_Size(&item_size)) &&
+                            item_size.Width > 0 && item_size.Height > 0) {
+                            if (item_size.Width != impl_->pool_size.Width || item_size.Height != impl_->pool_size.Height) {
+                                needs_recreate = true;
+                                new_size = item_size;
+                            }
+                        } else {
+                            needs_recreate = true;
+                            new_size = sz;
+                        }
+                    }
+                    uint32_t out_w = 0;
+                    uint32_t out_h = 0;
+                    if (ID3D11Texture2D* ready_tex = impl_->prepare_texture(device_, tex.Get(), sz, out_w, out_h)) {
                         uint64_t rel_us = ts.Duration > 0 ? static_cast<uint64_t>(ts.Duration / 10) : 0ULL;
                         CapturedFrame cf{
-                            tex.Get(),
+                            ready_tex,
                             rel_us,
-                            static_cast<uint32_t>(sz.Width),
-                            static_cast<uint32_t>(sz.Height)
+                            arrival_qpc_us,
+                            out_w,
+                            out_h
                         };
                         consumer(cf);
                         consumed = true;
@@ -269,8 +404,13 @@ void WgcCapture::stop() {
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> leftover;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->active = false;
         impl_->callback = nullptr;
+        impl_->pending_arrival_qpc_us = 0;
         leftover = std::move(impl_->pending_frame);
+        if (impl_->frame_event) {
+            ResetEvent(impl_->frame_event);
+        }
     }
     if (leftover) {
         close_winrt_object(leftover.Get());
@@ -287,6 +427,11 @@ void WgcCapture::stop() {
     impl_->frame_pool.Reset();
     impl_->item.Reset();
     impl_->winrt_device.Reset();
+    impl_->crop_tex.Reset();
+    impl_->crop_w = 0;
+    impl_->crop_h = 0;
+    impl_->crop_fmt = DXGI_FORMAT_UNKNOWN;
+    impl_->context.Reset();
     border_suppressed_ = false;
 }
 

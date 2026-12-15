@@ -96,6 +96,108 @@ int main() {
         return 1;
     }
 
-    std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall guard)\n";
+    // Verify exact_2x hysteresis holds steady under +/-0.02 Hz jitter around 60 -> 120 Hz
+    {
+        ofg::TargetRateConfig cfg120{};
+        cfg120.target_fps = 120.0;
+        ofg::FramePacer p120(cfg120);
+        uint64_t t_us = 0;
+        for (int i = 0; i < 30; ++i) {
+            p120.on_input_frame(t_us);
+            t_us += 16667ULL;
+        }
+        if (!p120.exact_2x_active()) {
+            std::cerr << "Expected exact_2x_active at steady 60 -> 120 Hz\n";
+            return 1;
+        }
+        // Inject +/-0.025 Hz jitter (~+/-7 us per frame)
+        for (int i = 0; i < 60; ++i) {
+            const int64_t jitter = (i % 2 == 0) ? 7 : -7;
+            auto jobs = p120.on_input_frame(t_us);
+            if (!p120.exact_2x_active()) {
+                std::cerr << "exact_2x hysteresis oscillated under +/-0.025 Hz jitter at iter " << i << "\n";
+                return 1;
+            }
+            if (jobs.size() != 2) {
+                std::cerr << "Expected 2 jobs per frame in exact_2x mode, got " << jobs.size() << "\n";
+                return 1;
+            }
+            t_us += static_cast<uint64_t>(16667LL + jitter);
+        }
+    }
+
+    // Verify GPU overload cooldown drops synthetic frames and recovers
+    {
+        ofg::TargetRateConfig cfg_ov{};
+        cfg_ov.target_fps = 144.0;
+        ofg::FramePacer pov(cfg_ov);
+        uint64_t t_us = 0;
+        for (int i = 0; i < 10; ++i) {
+            pov.on_input_frame(t_us);
+            t_us += 16667ULL;
+        }
+        pov.report_gpu_overload(true);
+        for (int i = 0; i < 4; ++i) {
+            auto jobs = pov.on_input_frame(t_us);
+            if (jobs.size() != 1 || !jobs[0].is_passthrough_only) {
+                std::cerr << "GPU overload cooldown failed to enforce passthrough at step " << i << "\n";
+                return 1;
+            }
+            t_us += 16667ULL;
+        }
+        auto recovered = pov.on_input_frame(t_us);
+        if (recovered.size() < 2) {
+            std::cerr << "GPU overload cooldown failed to recover synthesis\n";
+            return 1;
+        }
+    }
+
+    // Verify false -> true transition into exact_2x does not emit a dt=0 duplicate frame
+    {
+        ofg::TargetRateConfig cfg120{};
+        cfg120.target_fps = 120.0;
+        ofg::FramePacer p_trans(cfg120);
+        uint64_t t_us = 0;
+        uint64_t prev_deadline = 0;
+        bool has_prev_deadline = false;
+        // Start slightly off 60 Hz (16500 us = 60.6 Hz -> exact_2x = false)
+        for (int i = 0; i < 12; ++i) {
+            auto jobs = p_trans.on_input_frame(t_us);
+            for (const auto& j : jobs) {
+                if (has_prev_deadline && (j.present_deadline_us - prev_deadline) < 4000ULL) {
+                    std::cerr << "Unexpected duplicate/short dt during non-2x warmup: "
+                              << (j.present_deadline_us - prev_deadline) << " us\n";
+                    return 1;
+                }
+                prev_deadline = j.present_deadline_us;
+                has_prev_deadline = true;
+            }
+            t_us += 16500ULL;
+        }
+        // Shift smoothly to 60.0 Hz (16667 us) until exact_2x activates
+        bool entered_2x = false;
+        for (int i = 0; i < 30; ++i) {
+            auto jobs = p_trans.on_input_frame(t_us);
+            for (const auto& j : jobs) {
+                if (has_prev_deadline && (j.present_deadline_us - prev_deadline) < 4000ULL) {
+                    std::cerr << "Duplicate/short dt on exact_2x transition at iter " << i
+                              << ": dt=" << (j.present_deadline_us - prev_deadline) << " us\n";
+                    return 1;
+                }
+                prev_deadline = j.present_deadline_us;
+                has_prev_deadline = true;
+            }
+            if (p_trans.exact_2x_active()) {
+                entered_2x = true;
+            }
+            t_us += 16667ULL;
+        }
+        if (!entered_2x) {
+            std::cerr << "Failed to enter exact_2x after stabilizing at 60.0 Hz\n";
+            return 1;
+        }
+    }
+
+    std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall/overload guard, 2x hysteresis)\n";
     return 0;
 }

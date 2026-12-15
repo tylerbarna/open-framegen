@@ -28,7 +28,22 @@ void FramePacer::reset() {
     t_in_us_ = 1000000.0 / 60.0;
     next_present_us_ = 0.0;
     clock_initialized_ = false;
+    exact_2x_active_ = false;
+    overload_cooldown_frames_ = 0;
     recent_dt_us_.clear();
+}
+
+void FramePacer::report_gpu_overload(bool overloaded) {
+    if (overloaded) {
+        overload_cooldown_frames_ = std::max<uint32_t>(overload_cooldown_frames_, 4u);
+        clock_initialized_ = false;
+    }
+}
+
+double FramePacer::current_output_period_us() const {
+    const double in_fps = estimated_input_fps();
+    const double out_fps = effective_target_fps(cfg_, in_fps);
+    return 1000000.0 / std::max(out_fps, 1.0);
 }
 
 std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us, uint64_t capture_ts_us) {
@@ -51,6 +66,7 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     if (dt_us > 2.5 * t_in_us_ || dt_us < 0.25 * t_in_us_) {
         recent_dt_us_.clear();
         clock_initialized_ = false;
+        exact_2x_active_ = false;
         if (dt_us >= 2000.0 && dt_us <= 100000.0) {
             t_in_us_ = dt_us;
         }
@@ -79,17 +95,47 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
 
     if (delta_alpha >= 0.999) {
         clock_initialized_ = false;
+        exact_2x_active_ = false;
         out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
         return out;
     }
 
-    // Exact 2.0x optimization: since phases stay in {0.5, 1.0}, 0.5*T_in holdback keeps all deadlines causal.
-    const bool exact_2x = std::abs(delta_alpha - 0.5) < 1e-4;
+    if (overload_cooldown_frames_ > 0) {
+        --overload_cooldown_frames_;
+        clock_initialized_ = false;
+        out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
+        return out;
+    }
+
+    // Exact 2.0x optimization with hysteresis: since phases stay in {0.5, 1.0}, 0.5*T_in holdback keeps all deadlines causal
+    // without oscillating on +/- 0.015 Hz capture jitter.
+    const bool prev_exact_2x = exact_2x_active_;
+    const double dist_half = std::abs(delta_alpha - 0.5);
+    if (exact_2x_active_) {
+        if (dist_half > 1e-3) {
+            exact_2x_active_ = false;
+        }
+    } else {
+        if (dist_half < 2e-4) {
+            exact_2x_active_ = true;
+        }
+    }
+    const bool was_initialized = clock_initialized_;
+    if (exact_2x_active_ != prev_exact_2x) {
+        clock_initialized_ = false;
+    }
+
+    const bool exact_2x = exact_2x_active_;
     const double holdback_us = exact_2x ? (0.5 * t_in_us_) : t_in_us_;
     const double arr_d = static_cast<double>(arrival_us);
 
     if (!clock_initialized_) {
-        next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        if (exact_2x && !prev_exact_2x && was_initialized) {
+            // Previous non-2x window already scheduled up to arr_d; continue smoothly at arr_d + t_out_us.
+            next_present_us_ = arr_d + t_out_us;
+        } else {
+            next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        }
         clock_initialized_ = true;
     } else {
         // Only pull forward if capture slipped > 0.25 output periods behind

@@ -40,6 +40,8 @@ void CSDownsample2x(uint3 dtid : SV_DispatchThreadID)
 }
 
 groupshared float s_abs_sum[256];
+groupshared uint  s_hist_prev[64];
+groupshared uint  s_hist_curr[64];
 
 [numthreads(256, 1, 1)]
 void CSSceneCut(uint3 gtid : SV_GroupThreadID)
@@ -48,6 +50,13 @@ void CSSceneCut(uint3 gtid : SV_GroupThreadID)
     uint h = max(src_level_size.y, 1u);
     uint total = w * h;
 
+    if (gtid.x < 64u)
+    {
+        s_hist_prev[gtid.x] = 0u;
+        s_hist_curr[gtid.x] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     float local_sum = 0.0f;
     for (uint idx = gtid.x; idx < total; idx += 256u)
     {
@@ -55,6 +64,11 @@ void CSSceneCut(uint3 gtid : SV_GroupThreadID)
         float a = PrevCoarseTex.Load(int3(p, 0));
         float b = CurrCoarseTex.Load(int3(p, 0));
         local_sum += abs(a - b);
+
+        uint bin_a = min(uint(saturate(a) * 63.99f), 63u);
+        uint bin_b = min(uint(saturate(b) * 63.99f), 63u);
+        InterlockedAdd(s_hist_prev[bin_a], 1u);
+        InterlockedAdd(s_hist_curr[bin_b], 1u);
     }
 
     s_abs_sum[gtid.x] = local_sum;
@@ -71,6 +85,19 @@ void CSSceneCut(uint3 gtid : SV_GroupThreadID)
     if (gtid.x == 0u)
     {
         float mad = s_abs_sum[0] / float(total);
-        CutFlagOut[0] = (mad > cut_mad_thresh) ? 1u : 0u;
+
+        uint hist_abs = 0u;
+        [unroll]
+        for (uint b = 0u; b < 64u; ++b)
+        {
+            uint pa = s_hist_prev[b];
+            uint pb = s_hist_curr[b];
+            hist_abs += (pa > pb) ? (pa - pb) : (pb - pa);
+        }
+        float hist_l1 = float(hist_abs) / float(2u * total);
+
+        bool mad_cut = (mad > cut_mad_thresh);
+        bool hist_cut = (hist_l1 > cut_hist_thresh) && (mad > 0.12f);
+        CutFlagOut[0] = (mad_cut || hist_cut) ? 1u : 0u;
     }
 }

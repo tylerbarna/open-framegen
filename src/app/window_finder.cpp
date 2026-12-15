@@ -66,6 +66,11 @@ bool get_window_capture_bounds(HWND hwnd, RECT& out_bounds) {
         return false;
     }
 
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+        return false;
+    }
+
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out_bounds, sizeof(out_bounds)))) {
         if (!GetWindowRect(hwnd, &out_bounds)) {
             return false;

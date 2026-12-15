@@ -36,6 +36,8 @@ set(OFG_SHADER_FILES
     "${OFG_SHADER_SRC_DIR}/disocclusion.hlsl"
     "${OFG_SHADER_SRC_DIR}/hud_mask.hlsl"
     "${OFG_SHADER_SRC_DIR}/warp_composite.hlsl"
+    "${OFG_SHADER_SRC_DIR}/nvof_convert.hlsl"
+    "${OFG_SHADER_SRC_DIR}/fps_overlay.hlsl"
 )
 
 set(OFG_SHADER_COPIES "")
@@ -72,6 +74,9 @@ ofg_validate_cs("disocclusion.hlsl" "CSDisocclusion")
 ofg_validate_cs("hud_mask.hlsl" "CSHudMask")
 ofg_validate_cs("hud_mask.hlsl" "CSHudDilate")
 ofg_validate_cs("warp_composite.hlsl" "CSWarpComposite")
+ofg_validate_cs("nvof_convert.hlsl" "CSPackLumaR8")
+ofg_validate_cs("nvof_convert.hlsl" "CSConvertNvOfFlow")
+ofg_validate_cs("fps_overlay.hlsl" "CSFpsOverlay")
 
 add_custom_target(ofg_validate_shaders ALL
     DEPENDS ${OFG_SHADER_COPIES} ${OFG_CSO_OUTPUTS}
@@ -82,13 +87,18 @@ add_library(ofg_core STATIC
     src/gpu/d3d11_context.cpp
     src/gpu/shader_compiler.cpp
     src/gpu/nvof_probe.cpp
+    src/gpu/nvof_backend.cpp
     src/gpu/frame_interpolator.cpp
     src/pacing/frame_pacer.cpp
     src/capture/wgc_capture.cpp
+    src/capture/dxgi_dup_capture.cpp
     src/overlay/overlay_window.cpp
 )
 add_dependencies(ofg_core ofg_validate_shaders)
-target_include_directories(ofg_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(ofg_core
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvof"
+)
 target_compile_options(ofg_core PRIVATE /W4 /permissive- /EHsc)
 target_compile_definitions(ofg_core PUBLIC
     OFG_SHADER_DIR_STR="${OFG_SHADER_BIN_DIR}"
@@ -108,13 +118,24 @@ add_executable(open-framegen
     src/app/main.cpp
     src/app/window_finder.cpp
     src/app/live_session.cpp
+    src/app/user_settings.cpp
 )
 target_compile_options(open-framegen PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(open-framegen PRIVATE ofg_core)
 
+add_executable(OpenFrameGen WIN32
+    src/gui/gui_main.cpp
+    src/app/window_finder.cpp
+    src/app/live_session.cpp
+    src/app/user_settings.cpp
+    resources/open_framegen.rc
+)
+target_compile_options(OpenFrameGen PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32)
+
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
 target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(ofg-bench PRIVATE ofg_core)
+target_link_libraries(ofg-bench PRIVATE ofg_core windowscodecs)
 
 add_executable(ofg-test-target tools/ofg_test_target/main.cpp)
 target_compile_options(ofg-test-target PRIVATE /W4 /permissive- /EHsc)
@@ -135,6 +156,18 @@ target_compile_options(test_pacer_math PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(test_pacer_math PRIVATE ofg_core)
 add_test(NAME test_pacer_math COMMAND test_pacer_math)
 
+add_executable(test_settings_and_core
+    tests/test_settings_and_core.cpp
+    src/app/user_settings.cpp
+)
+target_compile_options(test_settings_and_core PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(test_settings_and_core PRIVATE ofg_core)
+add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
+
 ofg_add_gpu_test(test_scene_cut tests/test_scene_cut.cpp)
 ofg_add_gpu_test(test_flow_accuracy tests/test_flow_accuracy.cpp)
 ofg_add_gpu_test(test_hud_mask tests/test_hud_mask.cpp)
+ofg_add_gpu_test(test_disocclusion tests/test_disocclusion.cpp)
+ofg_add_gpu_test(test_nvof_backend tests/test_nvof_backend.cpp)
+
+add_test(NAME test_gui_smoke COMMAND OpenFrameGen --self-test-gui)

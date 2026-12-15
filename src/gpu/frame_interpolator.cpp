@@ -21,10 +21,14 @@ FrameInterpolator::FrameInterpolator(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
     const ShaderParamsConfig& shader_cfg,
-    const std::wstring& shader_dir)
-    : device_(device), context_(context), cfg_(shader_cfg) {
-    std::wstring dir = shader_dir.empty() ? default_shader_dir() : shader_dir;
-    std::filesystem::path base(dir);
+    const std::wstring& shader_dir,
+    BackendKind requested_backend)
+    : device_(device),
+      context_(context),
+      cfg_(shader_cfg),
+      shader_dir_(shader_dir.empty() ? default_shader_dir() : shader_dir),
+      requested_backend_(requested_backend) {
+    std::filesystem::path base(shader_dir_);
 
     cs_luma_half_     = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSLumaHalf");
     cs_downsample_2x_ = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSDownsample2x");
@@ -35,6 +39,7 @@ FrameInterpolator::FrameInterpolator(
     cs_hud_mask_      = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudMask");
     cs_hud_dilate_    = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudDilate");
     cs_warp_composite_= compile_compute_shader(device_, (base / L"warp_composite.hlsl").wstring(), "CSWarpComposite");
+    cs_fps_overlay_   = compile_compute_shader(device_, (base / L"fps_overlay.hlsl").wstring(), "CSFpsOverlay");
 
     D3D11_BUFFER_DESC cb_desc{};
     cb_desc.ByteWidth = sizeof(FrameParamsCB);
@@ -42,6 +47,13 @@ FrameInterpolator::FrameInterpolator(
     cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     throw_if_failed(device_->CreateBuffer(&cb_desc, nullptr, &cbuffer_), "CreateBuffer(FrameParamsCB) failed");
+
+    D3D11_BUFFER_DESC fps_cb_desc{};
+    fps_cb_desc.ByteWidth = sizeof(FpsOverlayCB);
+    fps_cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    fps_cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    fps_cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    throw_if_failed(device_->CreateBuffer(&fps_cb_desc, nullptr, &fps_overlay_cbuffer_), "CreateBuffer(FpsOverlayCB) failed");
 
     D3D11_SAMPLER_DESC samp_desc{};
     samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -70,6 +82,14 @@ FrameInterpolator::FrameInterpolator(
     srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
     srv_desc.Buffer.NumElements = 1;
     throw_if_failed(device_->CreateShaderResourceView(cut_flag_buf_.Get(), &srv_desc, &cut_flag_srv_), "CreateSRV(cut_flag) failed");
+
+    D3D11_BUFFER_DESC cut_stg_desc{};
+    cut_stg_desc.ByteWidth = sizeof(uint32_t);
+    cut_stg_desc.Usage = D3D11_USAGE_STAGING;
+    cut_stg_desc.BindFlags = 0;
+    cut_stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    cut_stg_desc.MiscFlags = 0;
+    throw_if_failed(device_->CreateBuffer(&cut_stg_desc, nullptr, &cut_flag_staging_), "CreateBuffer(cut_flag_staging) failed");
 
     D3D11_QUERY_DESC qd_disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
     throw_if_failed(device_->CreateQuery(&qd_disjoint, &ts_disjoint_), "CreateQuery(disjoint) failed");
@@ -110,6 +130,8 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     height_ = height;
     input_format_ = input_format;
     frame_count_ = 0;
+    cut_staging_pending_ = false;
+    last_timings_ = {};
 
     for (auto& r : ring_) {
         r = create_tex2d(width, height, input_format_, D3D11_BIND_SHADER_RESOURCE);
@@ -131,6 +153,21 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     occ_conf_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+
+    nvof_.shutdown();
+    active_backend_ = BackendKind::Hlsl;
+    if (requested_backend_ != BackendKind::Hlsl) {
+        if (nvof_.initialize(device_, context_, width_, height_, cbuffer_.Get(), shader_dir_)) {
+            active_backend_ = BackendKind::NvOf;
+        }
+    }
+}
+
+void FrameInterpolator::reset_temporal_state() {
+    frame_count_ = 0;
+    cut_staging_pending_ = false;
+    last_timings_ = {};
+    nvof_.reset_temporal_state();
 }
 
 void FrameInterpolator::update_cb(
@@ -150,6 +187,10 @@ void FrameInterpolator::update_cb(
     cb->occ_thresh = cfg_.occ_thresh;
     cb->hud_diff_thresh = cfg_.hud_diff_thresh;
     cb->hud_edge_thresh = cfg_.hud_edge_thresh;
+    cb->cut_hist_thresh = cfg_.cut_hist_thresh;
+    cb->pad0 = 0.0f;
+    cb->pad1 = 0.0f;
+    cb->pad2 = 0.0f;
     context_->Unmap(cbuffer_.Get(), 0);
 }
 
@@ -227,6 +268,12 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         }
     }
 
+    // Pack luma for NVOFA on every frame so prev_r8_ is ready when frame 2 arrives
+    if (active_backend_ == BackendKind::NvOf) {
+        update_cb(width_, height_, width_, height_, 0u, 0.5f);
+        nvof_.pack_frame_luma(ring_[2].srv.Get());
+    }
+
     ++frame_count_;
     if (frame_count_ < 2) {
         if (profiling_enabled_) {
@@ -253,19 +300,49 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     }
     stamp(2);
 
-    // Pass 1A: Hierarchical optical flow (L=3 -> L=2 -> L=1 -> Median)
-    auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow) {
-        update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
-        ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
-        ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
-        context_->CSSetShaderResources(0, 3, srvs);
-        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        dispatch_2d(cs_flow_level_.Get(), out_flow.w, out_flow.h);
-        clear_cs_bindings();
-    };
-    run_flow_lvl(3, nullptr, flow_l3_);
-    run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_);
-    run_flow_lvl(1, flow_l2_.srv.Get(), flow_l1_);
+    // Pass 1: NVOFA hardware optical flow (or universal HLSL pyramid fallback) -> Median
+    bool used_nvof = false;
+    if (active_backend_ == BackendKind::NvOf) {
+        bool prev_frame_was_cut = false;
+        bool can_copy_cut = true;
+        if (cut_staging_pending_ && cut_flag_staging_) {
+            D3D11_MAPPED_SUBRESOURCE cut_map{};
+            HRESULT mhr = context_->Map(cut_flag_staging_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &cut_map);
+            if (SUCCEEDED(mhr)) {
+                prev_frame_was_cut = (*static_cast<const uint32_t*>(cut_map.pData) != 0u);
+                context_->Unmap(cut_flag_staging_.Get(), 0);
+                cut_staging_pending_ = false;
+            } else {
+                can_copy_cut = false;
+            }
+        }
+        if (can_copy_cut && cut_flag_staging_) {
+            context_->CopyResource(cut_flag_staging_.Get(), cut_flag_buf_.Get());
+            cut_staging_pending_ = true;
+        }
+
+        update_cb(flow_l1_.w, flow_l1_.h, flow_l1_.w, flow_l1_.h, 1u, 0.5f);
+        used_nvof = nvof_.execute(frame_count_ == 2 || prev_frame_was_cut, flow_l1_.uav.Get());
+        if (!used_nvof) {
+            active_backend_ = BackendKind::Hlsl;
+        }
+    }
+
+    if (!used_nvof) {
+        auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow) {
+            update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
+            ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
+            ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
+            context_->CSSetShaderResources(0, 3, srvs);
+            context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            dispatch_2d(cs_flow_level_.Get(), out_flow.w, out_flow.h);
+            clear_cs_bindings();
+        };
+        run_flow_lvl(3, nullptr, flow_l3_);
+        run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_);
+        run_flow_lvl(1, flow_l2_.srv.Get(), flow_l1_);
+    }
+
     {
         update_cb(flow_l1_.w, flow_l1_.h, flow_final_.w, flow_final_.h, 1u, 0.5f);
         ID3D11ShaderResourceView* srvs[] = {flow_l1_.srv.Get()};
@@ -380,6 +457,53 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
             last_timings_.pass4_warp_ms = elapsed_ms(5, 6, disj.Frequency);
         }
     }
+}
+
+void FrameInterpolator::render_fps_overlay(ID3D11Texture2D* out_rgba8, const std::string& text) {
+    if (!out_rgba8 || text.empty() || width_ < 64 || height_ < 32 || !cs_fps_overlay_) {
+        return;
+    }
+
+    const uint32_t scale = (height_ >= 900) ? 2u : 1u;
+    const uint32_t origin_x = (width_ >= 400) ? 14u : 6u;
+    const uint32_t origin_y = (height_ >= 400) ? 14u : 6u;
+    const uint32_t max_chars = std::min<uint32_t>(48u, static_cast<uint32_t>(text.size()));
+    const uint32_t avail_w = (width_ > origin_x + 2u) ? (width_ - origin_x - 2u) : 16u;
+    const uint32_t avail_h = (height_ > origin_y + 2u) ? (height_ - origin_y - 2u) : 12u;
+    const uint32_t box_w = std::min<uint32_t>(avail_w, (max_chars * 5u + 9u) * scale);
+    const uint32_t box_h = std::min<uint32_t>(avail_h, 12u * scale);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(
+        context_->Map(fps_overlay_cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped),
+        "Map(fps_overlay_cbuffer) failed");
+    auto* cb = static_cast<FpsOverlayCB*>(mapped.pData);
+    std::memset(cb, 0, sizeof(FpsOverlayCB));
+    cb->target_size[0] = width_;
+    cb->target_size[1] = height_;
+    cb->box_origin[0] = origin_x;
+    cb->box_origin[1] = origin_y;
+    cb->box_size[0] = box_w;
+    cb->box_size[1] = box_h;
+    cb->char_count = max_chars;
+    cb->scale = scale;
+    for (uint32_t i = 0; i < max_chars; ++i) {
+        const uint32_t word_idx = i >> 2u;
+        const uint32_t shift = (i & 3u) * 8u;
+        cb->packed_chars[word_idx] |= (static_cast<uint32_t>(static_cast<uint8_t>(text[i])) << shift);
+    }
+    context_->Unmap(fps_overlay_cbuffer_.Get(), 0);
+
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
+    throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(fps_overlay) failed");
+
+    context_->CSSetShader(cs_fps_overlay_.Get(), nullptr, 0);
+    ID3D11Buffer* cbs[] = {fps_overlay_cbuffer_.Get()};
+    context_->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    context_->Dispatch((box_w + 15u) / 16u, (box_h + 15u) / 16u, 1u);
+    clear_cs_bindings();
 }
 
 Microsoft::WRL::ComPtr<ID3D11Texture2D> FrameInterpolator::create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt) const {

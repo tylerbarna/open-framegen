@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "gpu/nvof_backend.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -30,9 +31,11 @@ public:
         ID3D11Device* device,
         ID3D11DeviceContext* context,
         const ShaderParamsConfig& shader_cfg = {},
-        const std::wstring& shader_dir = {});
+        const std::wstring& shader_dir = {},
+        BackendKind requested_backend = BackendKind::Auto);
 
     void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
+    void reset_temporal_state();
     void set_profiling_enabled(bool enabled) { profiling_enabled_ = enabled; }
 
     // Pushes a new input frame into the 3-frame ring buffer and runs Pass 0..3 once when >= 2 frames exist.
@@ -40,6 +43,9 @@ public:
 
     // Runs Pass 4 for arbitrary continuous phase alpha in [0.0, 1.0] into out_rgba8 (DXGI_FORMAT_R8G8B8A8_UNORM).
     void render_phase(float alpha, ID3D11Texture2D* out_rgba8);
+
+    // Optional compact VRAM-resident FPS / backend HUD pill drawn directly into out_rgba8.
+    void render_fps_overlay(ID3D11Texture2D* out_rgba8, const std::string& text);
 
     // Helper factories & test/benchmark readback helpers (never called in real-time render loop).
     Microsoft::WRL::ComPtr<ID3D11Texture2D> create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) const;
@@ -51,6 +57,7 @@ public:
     uint32_t read_cut_flag() const;
 
     const PassTimingsMs& last_timings() const { return last_timings_; }
+    BackendKind active_backend() const { return active_backend_; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     uint64_t frame_count() const { return frame_count_; }
@@ -66,8 +73,22 @@ private:
         float occ_thresh;
         float hud_diff_thresh;
         float hud_edge_thresh;
+        float cut_hist_thresh;
+        float pad0;
+        float pad1;
+        float pad2;
     };
-    static_assert(sizeof(FrameParamsCB) == 48, "FrameParamsCB must be 16-byte aligned (48 bytes)");
+    static_assert(sizeof(FrameParamsCB) == 64, "FrameParamsCB must be 16-byte aligned (64 bytes)");
+
+    struct alignas(16) FpsOverlayCB {
+        uint32_t target_size[2];
+        uint32_t box_origin[2];
+        uint32_t box_size[2];
+        uint32_t char_count;
+        uint32_t scale;
+        uint32_t packed_chars[12];
+    };
+    static_assert(sizeof(FpsOverlayCB) == 80, "FpsOverlayCB must be 16-byte aligned (80 bytes)");
 
     struct TexView {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
@@ -87,6 +108,10 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     ShaderParamsConfig cfg_{};
+    std::wstring shader_dir_;
+    BackendKind requested_backend_ = BackendKind::Auto;
+    BackendKind active_backend_ = BackendKind::Hlsl;
+    NvOfBackend nvof_;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -96,6 +121,7 @@ private:
     PassTimingsMs last_timings_{};
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> cbuffer_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> fps_overlay_cbuffer_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_luma_half_;
@@ -107,6 +133,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_fps_overlay_;
 
     // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)
     TexView ring_[3];
@@ -122,8 +149,10 @@ private:
     TexView hud_mask_;    // full res dilated
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_buf_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_staging_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cut_flag_uav_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cut_flag_srv_;
+    bool cut_staging_pending_ = false;
 
     // Optional GPU timestamp queries (indices 0..6)
     Microsoft::WRL::ComPtr<ID3D11Query> ts_disjoint_;

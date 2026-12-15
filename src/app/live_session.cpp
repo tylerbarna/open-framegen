@@ -1,6 +1,7 @@
 #include "app/live_session.h"
 
 #include "app/window_finder.h"
+#include "capture/dxgi_dup_capture.h"
 #include "capture/wgc_capture.h"
 #include "core/qpc_clock.h"
 #include "gpu/d3d11_context.h"
@@ -10,6 +11,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -55,9 +58,70 @@ bool rects_equal(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+const char* backend_label(BackendKind b) {
+    switch (b) {
+    case BackendKind::NvOf: return "NVOFA";
+    case BackendKind::Hlsl: return "HLSL";
+    default: return "Auto";
+    }
+}
+
+struct WinEventSyncContext {
+    HWND target_hwnd = nullptr;
+    bool no_foreground_gate = false;
+    std::atomic<bool>* stop_requested = nullptr;
+    std::atomic<bool>* capture_active = nullptr;
+    std::atomic<bool>* resize_pending = nullptr;
+    RECT* cur_bounds = nullptr;
+    OverlayWindow* overlay = nullptr;
+    LiveSessionController* controller = nullptr;
+    HANDLE stop_event = nullptr;
+    std::function<void(const std::string&)> set_exit_reason;
+    std::function<void()> sync_fn;
+};
+
+thread_local WinEventSyncContext* g_winevent_ctx = nullptr;
+
+void CALLBACK live_win_event_proc(
+    HWINEVENTHOOK,
+    DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    LONG id_child,
+    DWORD,
+    DWORD) {
+    auto* ctx = g_winevent_ctx;
+    if (!ctx || !ctx->stop_requested || ctx->stop_requested->load()) {
+        return;
+    }
+
+    if (event == EVENT_OBJECT_DESTROY) {
+        if (hwnd == ctx->target_hwnd && id_object == OBJID_WINDOW && id_child == CHILDID_SELF) {
+            if (ctx->set_exit_reason) ctx->set_exit_reason("target_window_closed");
+            ctx->stop_requested->store(true);
+            if (ctx->stop_event) SetEvent(ctx->stop_event);
+            if (ctx->overlay && ctx->overlay->hwnd()) {
+                ShowWindow(ctx->overlay->hwnd(), SW_HIDE);
+            }
+            PostQuitMessage(0);
+        }
+        return;
+    }
+
+    if (event >= EVENT_OBJECT_CREATE && event <= EVENT_OBJECT_LOCATIONCHANGE) {
+        if (hwnd != ctx->target_hwnd || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+            return;
+        }
+    }
+
+    if (ctx->sync_fn) {
+        ctx->sync_fn();
+    }
+}
+
 } // namespace
 
-LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
+LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
     if (!opts.target_hwnd || !IsWindow(opts.target_hwnd)) {
         throw std::runtime_error("Target HWND is invalid or closed");
     }
@@ -82,24 +146,52 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd && !IsIconic(opts.target_hwnd));
     overlay.set_visible(initial_active);
 
-    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader);
+    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend);
     interp.initialize(overlay.width(), overlay.height(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    interp.set_profiling_enabled(true);
+    interp.set_profiling_enabled(opts.profile_gpu);
     auto out_tex = interp.create_output_texture(overlay.width(), overlay.height());
 
     FramePacer pacer(cfg.rate);
-    WgcCapture capture(d3d.device());
-    capture.start(opts.target_hwnd, nullptr);
+    std::unique_ptr<ICaptureBackend> capture;
+    std::string capture_name = "WGC";
+    if (opts.capture_mode == CaptureMode::DxgiDup) {
+        capture = std::make_unique<DxgiDupCapture>(d3d.device());
+        capture->start(opts.target_hwnd, nullptr);
+        capture_name = "DXGI_Dup";
+    } else {
+        auto wgc = std::make_unique<WgcCapture>(d3d.device());
+        try {
+            wgc->start(opts.target_hwnd, nullptr);
+            capture = std::move(wgc);
+            capture_name = "WGC";
+        } catch (...) {
+            if (opts.capture_mode == CaptureMode::Wgc) {
+                throw;
+            }
+            auto dup = std::make_unique<DxgiDupCapture>(d3d.device());
+            dup->start(opts.target_hwnd, nullptr);
+            capture = std::move(dup);
+            capture_name = "DXGI_Dup";
+        }
+    }
 
     HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE render_done_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> stop_requested{controller && controller->stop_requested()};
     std::atomic<bool> capture_active{initial_active};
+    std::atomic<uint64_t> pause_epoch{0};
     std::atomic<bool> resize_pending{false};
     std::atomic<uint64_t> heartbeat_us{clock.now_us()};
     const uint64_t start_us = clock.now_us();
     const DWORD main_tid = GetCurrentThreadId();
+
+    if (controller) {
+        controller->attach_session(main_tid, stop_event);
+        controller->set_backend_name(backend_label(interp.active_backend()));
+        controller->effective_target_hz.store(FramePacer::effective_target_fps(cfg.rate, 60.0));
+        controller->overlay_paused.store(!initial_active);
+    }
 
     std::mutex exit_mu;
     std::string exit_reason = "completed";
@@ -110,14 +202,20 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         }
     };
 
-    g_ctrl_triggered.store(false);
-    g_ctrl_main_tid.store(main_tid);
-    g_ctrl_stop_event.store(stop_event);
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    const BOOL hotkey_ok = RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
+    if (opts.install_console_handler) {
+        g_ctrl_triggered.store(false);
+        g_ctrl_main_tid.store(main_tid);
+        g_ctrl_stop_event.store(stop_event);
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    }
+    const BOOL hotkey_ok = opts.register_panic_hotkey
+        ? RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12)
+        : FALSE;
 
     LiveSessionStats stats{};
-    stats.border_suppressed = capture.is_borderless_suppressed();
+    stats.border_suppressed = capture->is_borderless_suppressed();
+    stats.active_backend = backend_label(interp.active_backend());
+    stats.active_capture = capture_name;
     std::vector<double> present_dts_ms;
     std::vector<double> analysis_times_ms;
     std::vector<double> warp_times_ms;
@@ -128,6 +226,14 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         while (!stop_requested.load()) {
             DWORD rc = WaitForSingleObject(stop_event, 250);
             if (rc == WAIT_OBJECT_0 || stop_requested.load()) {
+                break;
+            }
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+                PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
                 break;
             }
             uint64_t now = clock.now_us();
@@ -159,26 +265,55 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
     });
 
     std::thread render_thread([&]() {
+        try {
         bool has_prev_present = false;
         uint64_t prev_present_us = 0;
-        HANDLE wait_handles[2] = {stop_event, capture.frame_event()};
+        double last_present_dt_ms = 0.0;
+        bool was_paused = !capture_active.load();
+        uint64_t seen_pause_epoch = pause_epoch.load();
+        bool frame_ready_pending = false;
+        HANDLE wait_handles[2] = {stop_event, capture->frame_event()};
 
         while (!stop_requested.load()) {
             heartbeat_us.store(clock.now_us());
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                break;
+            }
 
             if (!capture_active.load()) {
                 pacer.reset();
+                interp.reset_temporal_state();
                 has_prev_present = false;
+                frame_ready_pending = false;
+                capture->consume_latest_frame([](const CapturedFrame&) {});
+                seen_pause_epoch = pause_epoch.load();
+                was_paused = true;
                 WaitForSingleObject(stop_event, 25);
                 continue;
             }
 
-            DWORD wait_rc = WaitForMultipleObjects(2, wait_handles, FALSE, 20);
-            if (wait_rc == WAIT_OBJECT_0 || stop_requested.load()) {
-                break;
+            if (was_paused || pause_epoch.load() != seen_pause_epoch) {
+                pacer.reset();
+                interp.reset_temporal_state();
+                has_prev_present = false;
+                frame_ready_pending = false;
+                capture->consume_latest_frame([](const CapturedFrame&) {});
+                seen_pause_epoch = pause_epoch.load();
+                was_paused = false;
             }
 
-            capture.consume_latest_frame([&](const CapturedFrame& cf) {
+            if (!frame_ready_pending) {
+                DWORD wait_rc = WaitForMultipleObjects(2, wait_handles, FALSE, 20);
+                if (wait_rc == WAIT_OBJECT_0 || stop_requested.load()) {
+                    break;
+                }
+            }
+            frame_ready_pending = false;
+
+            capture->consume_latest_frame([&](const CapturedFrame& cf) {
                 if (stop_requested.load() || !capture_active.load()) {
                     return;
                 }
@@ -188,16 +323,36 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
                     pacer.reset();
                     has_prev_present = false;
                     resize_pending.store(true);
+                    if (controller) {
+                        controller->set_backend_name(backend_label(interp.active_backend()));
+                    }
                 }
 
                 interp.push_frame(cf.texture);
                 ++stats.captured_frames;
-                if (interp.frame_count() >= 2) {
+                if (controller) {
+                    controller->captured_frames.store(stats.captured_frames);
+                    controller->set_backend_name(backend_label(interp.active_backend()));
+                }
+                if (opts.profile_gpu && interp.frame_count() >= 2) {
                     analysis_times_ms.push_back(interp.last_timings().analysis_total_ms());
                 }
 
-                const uint64_t arrival_us = clock.now_us();
+                const uint64_t arrival_us = (cf.arrival_qpc_us != 0) ? cf.arrival_qpc_us : clock.now_us();
                 auto jobs = pacer.on_input_frame(arrival_us, cf.system_relative_us);
+                if (controller) {
+                    controller->effective_target_hz.store(
+                        FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps()));
+                }
+
+                const double t_out_us = pacer.current_output_period_us();
+                const uint64_t late_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(0.75 * t_out_us));
+                bool cycle_overloaded = false;
+                if (opts.profile_gpu && interp.frame_count() >= 2 &&
+                    interp.last_timings().analysis_total_ms() * 1000.0 > 0.75 * pacer.estimated_input_period_us()) {
+                    cycle_overloaded = true;
+                }
+
                 for (size_t idx = 0; idx < jobs.size(); ++idx) {
                     if (stop_requested.load() || !capture_active.load()) {
                         break;
@@ -205,27 +360,96 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
                     heartbeat_us.store(clock.now_us());
                     const auto& job = jobs[idx];
 
-                    // Drop stale synthetic frames if GPU/capture ran >2 ms past deadline (keeps latency bounded).
-                    if (!job.is_passthrough_only &&
-                        idx + 1 < jobs.size() &&
-                        clock.now_us() > job.present_deadline_us + 2000ULL) {
-                        ++stats.dropped_frames;
-                        continue;
+                    const uint64_t pre_render_now = clock.now_us();
+                    if (!job.is_passthrough_only && pre_render_now > job.present_deadline_us + late_thresh_us) {
+                        const bool has_later_job = (idx + 1 < jobs.size());
+                        const HANDLE fev = capture->frame_event();
+                        const bool newer_waiting = (fev && WaitForSingleObject(fev, 0) == WAIT_OBJECT_0);
+                        if (newer_waiting) {
+                            frame_ready_pending = true;
+                        }
+                        if (has_later_job || newer_waiting || pre_render_now > job.present_deadline_us + 2ULL * late_thresh_us) {
+                            ++stats.dropped_frames;
+                            if (controller) controller->dropped_frames.store(stats.dropped_frames);
+                            cycle_overloaded = true;
+                            if (newer_waiting) {
+                                break;
+                            }
+                            continue;
+                        }
                     }
 
                     interp.render_phase(job.alpha, out_tex.Get());
-                    if (!job.is_passthrough_only && interp.frame_count() >= 2) {
+                    if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         warp_times_ms.push_back(interp.last_timings().pass4_warp_ms);
+                        if (interp.last_timings().pass4_warp_ms * 1000.0 > 0.75 * t_out_us) {
+                            cycle_overloaded = true;
+                        }
+                    }
+                    if (opts.show_fps_overlay) {
+                        const double in_hz = pacer.estimated_input_fps();
+                        const double out_hz = FramePacer::effective_target_fps(cfg.rate, in_hz);
+                        const double dt_ms = has_prev_present
+                            ? last_present_dt_ms
+                            : (1000.0 / std::max(out_hz, 1.0));
+                        char hud_buf[64]{};
+                        std::snprintf(
+                            hud_buf,
+                            sizeof(hud_buf),
+                            "OFG %d->%d FPS | %s | %.1fms%s",
+                            static_cast<int>(std::llround(in_hz)),
+                            static_cast<int>(std::llround(out_hz)),
+                            backend_label(interp.active_backend()),
+                            dt_ms,
+                            overlay.tearing_enabled() ? " VRR" : "");
+                        interp.render_fps_overlay(out_tex.Get(), hud_buf);
                     }
 
-                    clock.sleep_until_us(job.present_deadline_us);
+                    overlay.wait_for_frame_latency(100);
                     if (stop_requested.load() || !capture_active.load()) {
                         break;
                     }
 
-                    HRESULT hr = overlay.present(out_tex.Get(), d3d.context());
+                    const uint64_t early_break_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(t_out_us));
+                    const void* wake_handles[2] = {stop_event, capture->frame_event()};
+                    const SleepResult wake_res = clock.sleep_until_us_interruptible(job.present_deadline_us, wake_handles, 2);
+                    if (stop_requested.load() || !capture_active.load()) {
+                        break;
+                    }
+                    if (wake_res.reason == SleepWakeReason::WakeHandleSignaled) {
+                        if (wake_res.wake_index == 0) {
+                            break;
+                        }
+                        if (wake_res.wake_index == 1) {
+                            frame_ready_pending = true;
+                            const uint64_t wake_now = clock.now_us();
+                            if (job.present_deadline_us > wake_now + early_break_thresh_us) {
+                                if (!job.is_passthrough_only) {
+                                    ++stats.dropped_frames;
+                                    if (controller) controller->dropped_frames.store(stats.dropped_frames);
+                                }
+                                break;
+                            }
+                            const void* stop_only[1] = {stop_event};
+                            clock.sleep_until_us_interruptible(job.present_deadline_us, stop_only, 1);
+                            if (stop_requested.load() || !capture_active.load()) {
+                                break;
+                            }
+                        }
+                    }
+
+                    HRESULT hr = overlay.present(out_tex.Get(), d3d.context(), false);
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
                         set_exit_reason("dxgi_device_lost");
+                        stop_requested.store(true);
+                        SetEvent(stop_event);
+                        PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
+                        break;
+                    }
+                    if (FAILED(hr)) {
+                        char err_buf[64]{};
+                        std::snprintf(err_buf, sizeof(err_buf), "dxgi_present_error_0x%08X", static_cast<unsigned int>(hr));
+                        set_exit_reason(err_buf);
                         stop_requested.store(true);
                         SetEvent(stop_event);
                         PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
@@ -234,7 +458,10 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
 
                     uint64_t present_now = clock.now_us();
                     if (has_prev_present && present_now >= prev_present_us) {
-                        present_dts_ms.push_back(static_cast<double>(present_now - prev_present_us) / 1000.0);
+                        double dt_ms = static_cast<double>(present_now - prev_present_us) / 1000.0;
+                        last_present_dt_ms = dt_ms;
+                        present_dts_ms.push_back(dt_ms);
+                        if (controller) controller->recent_present_dt_ms.store(dt_ms);
                     }
                     prev_present_us = present_now;
                     has_prev_present = true;
@@ -242,14 +469,93 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
                     if (!job.is_passthrough_only) {
                         ++stats.synthesized_frames;
                     }
+                    if (controller) {
+                        controller->presented_frames.store(stats.presented_frames);
+                        controller->synthesized_frames.store(stats.synthesized_frames);
+                    }
+                    if (frame_ready_pending && (idx + 1 < jobs.size())) {
+                        if (jobs[idx + 1].present_deadline_us > present_now + early_break_thresh_us) {
+                            break;
+                        }
+                    }
+                }
+
+                if (cycle_overloaded) {
+                    pacer.report_gpu_overload(true);
                 }
             });
+        }
+        } catch (const std::exception& ex) {
+            set_exit_reason(std::string("render_error: ") + ex.what());
+            stop_requested.store(true);
+            if (stop_event) SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+            PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
+        } catch (...) {
+            set_exit_reason("render_error_unknown");
+            stop_requested.store(true);
+            if (stop_event) SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+            PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
         }
 
         if (render_done_event) {
             SetEvent(render_done_event);
         }
     });
+
+    auto sync_target_state = [&]() {
+        if (stop_requested.load()) return;
+        if (!IsWindow(opts.target_hwnd)) {
+            set_exit_reason("target_window_closed");
+            stop_requested.store(true);
+            SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindow(overlay.hwnd(), SW_HIDE);
+            PostQuitMessage(0);
+            return;
+        }
+        RECT next_bounds{};
+        const bool bounds_ok = get_window_capture_bounds(opts.target_hwnd, next_bounds);
+        const bool fg_ok = opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd);
+        const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
+
+        if (should_active != capture_active.load()) {
+            pause_epoch.fetch_add(1);
+            capture_active.store(should_active);
+            overlay.set_visible(should_active);
+            if (controller) controller->overlay_paused.store(!should_active);
+        }
+        if (should_active && (!rects_equal(cur_bounds, next_bounds) || resize_pending.exchange(false))) {
+            cur_bounds = next_bounds;
+            overlay.update_bounds(cur_bounds);
+        }
+    };
+
+    WinEventSyncContext we_ctx{};
+    we_ctx.target_hwnd = opts.target_hwnd;
+    we_ctx.no_foreground_gate = opts.no_foreground_gate;
+    we_ctx.stop_requested = &stop_requested;
+    we_ctx.capture_active = &capture_active;
+    we_ctx.resize_pending = &resize_pending;
+    we_ctx.cur_bounds = &cur_bounds;
+    we_ctx.overlay = &overlay;
+    we_ctx.controller = controller;
+    we_ctx.stop_event = stop_event;
+    we_ctx.set_exit_reason = set_exit_reason;
+    we_ctx.sync_fn = sync_target_state;
+    g_winevent_ctx = &we_ctx;
+
+    DWORD target_pid = 0;
+    GetWindowThreadProcessId(opts.target_hwnd, &target_pid);
+    HWINEVENTHOOK hook_fg = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, live_win_event_proc,
+        0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK hook_min = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, live_win_event_proc,
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK hook_obj = SetWinEventHook(
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, nullptr, live_win_event_proc,
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     const UINT_PTR timer_id = SetTimer(nullptr, 1, 50, nullptr);
     MSG msg{};
@@ -265,36 +571,28 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
             break;
         }
         if (msg.message == WM_TIMER && msg.wParam == timer_id) {
-            if (g_ctrl_triggered.load()) {
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                break;
+            }
+            if (opts.install_console_handler && g_ctrl_triggered.load()) {
                 set_exit_reason("ctrl_c");
                 stop_requested.store(true);
                 SetEvent(stop_event);
                 break;
             }
-            if (!IsWindow(opts.target_hwnd)) {
-                set_exit_reason("target_window_closed");
-                stop_requested.store(true);
-                SetEvent(stop_event);
-                break;
-            }
-
-            RECT next_bounds{};
-            const bool bounds_ok = get_window_capture_bounds(opts.target_hwnd, next_bounds);
-            const bool fg_ok = opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd);
-            const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
-
-            if (should_active != capture_active.load()) {
-                capture_active.store(should_active);
-                overlay.set_visible(should_active);
-            }
-            if (should_active && (!rects_equal(cur_bounds, next_bounds) || resize_pending.exchange(false))) {
-                cur_bounds = next_bounds;
-                overlay.update_bounds(cur_bounds);
-            }
+            sync_target_state();
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    if (hook_obj) UnhookWinEvent(hook_obj);
+    if (hook_min) UnhookWinEvent(hook_min);
+    if (hook_fg) UnhookWinEvent(hook_fg);
+    g_winevent_ctx = nullptr;
 
     stop_requested.store(true);
     if (stop_event) {
@@ -311,22 +609,28 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         watchdog_thread.join();
     }
 
-    capture.stop();
+    capture->stop();
     overlay.destroy();
 
+    if (controller) {
+        controller->detach_session();
+    }
     if (timer_id != 0) {
         KillTimer(nullptr, timer_id);
     }
     if (hotkey_ok) {
         UnregisterHotKey(nullptr, 1);
     }
-    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-    g_ctrl_main_tid.store(0);
-    g_ctrl_stop_event.store(nullptr);
+    if (opts.install_console_handler) {
+        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        g_ctrl_main_tid.store(0);
+        g_ctrl_stop_event.store(nullptr);
+    }
 
     if (render_done_event) CloseHandle(render_done_event);
     if (stop_event) CloseHandle(stop_event);
 
+    stats.active_backend = backend_label(interp.active_backend());
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());
     stats.p50_present_dt_ms = percentile(present_dts_ms, 0.50);
     stats.p95_present_dt_ms = percentile(present_dts_ms, 0.95);

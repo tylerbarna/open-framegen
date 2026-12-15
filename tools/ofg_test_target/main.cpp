@@ -2,15 +2,55 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <windows.h>
+#include <immintrin.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <string>
-#include <thread>
 
 namespace {
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+uint64_t qpc_now_us(uint64_t freq_hz) {
+    LARGE_INTEGER cnt{};
+    QueryPerformanceCounter(&cnt);
+    if (cnt.QuadPart <= 0 || freq_hz == 0) return 0ULL;
+    const uint64_t q = static_cast<uint64_t>(cnt.QuadPart);
+    return (q / freq_hz) * 1000000ULL + ((q % freq_hz) * 1000000ULL) / freq_hz;
+}
+
+void qpc_sleep_until_us(HANDLE timer, uint64_t freq_hz, uint64_t target_us) {
+    uint64_t now = qpc_now_us(freq_hz);
+    if (now >= target_us) return;
+
+    constexpr uint64_t kSpinMarginUs = 300;
+    while ((now = qpc_now_us(freq_hz)) + kSpinMarginUs < target_us) {
+        const uint64_t wait_us = (target_us - now) - kSpinMarginUs;
+        if (timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(wait_us * 10ULL);
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                const DWORD timeout_ms = static_cast<DWORD>(std::min<uint64_t>(wait_us / 1000ULL + 50ULL, 60000ULL));
+                WaitForSingleObject(timer, timeout_ms);
+                continue;
+            }
+        }
+        const DWORD ms = static_cast<DWORD>(std::min<uint64_t>(wait_us / 1000ULL, 50ULL));
+        if (ms == 0) break;
+        Sleep(ms);
+    }
+
+    const uint64_t spin_start = qpc_now_us(freq_hz);
+    while (qpc_now_us(freq_hz) < target_us) {
+        if (qpc_now_us(freq_hz) - spin_start > 1500ULL) break;
+        _mm_pause();
+    }
+}
 
 LRESULT CALLBACK target_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE || msg == WM_DESTROY) {
@@ -106,14 +146,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto frame_period = std::chrono::microseconds(static_cast<int64_t>(std::llround(1000000.0 / fps)));
-    auto next_frame_tp = t0;
+    LARGE_INTEGER freq_li{};
+    QueryPerformanceFrequency(&freq_li);
+    const uint64_t qpc_freq = freq_li.QuadPart > 0 ? static_cast<uint64_t>(freq_li.QuadPart) : 10000000ULL;
+    HANDLE pace_timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!pace_timer) {
+        pace_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+
+    const uint64_t t0_us = qpc_now_us(qpc_freq);
+    const uint64_t frame_period_us = static_cast<uint64_t>(std::llround(1000000.0 / fps));
+    uint64_t next_frame_us = t0_us;
     int frame = 0;
     MSG msg{};
     while (true) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                if (pace_timer) CloseHandle(pace_timer);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -121,8 +171,8 @@ int main(int argc, char** argv) {
             DispatchMessageW(&msg);
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - t0).count();
+        const uint64_t now_us = qpc_now_us(qpc_freq);
+        double elapsed = static_cast<double>(now_us - t0_us) / 1000000.0;
         if (elapsed >= seconds) {
             break;
         }
@@ -147,16 +197,19 @@ int main(int argc, char** argv) {
         sc->Present(0, 0);
         ++frame;
 
-        next_frame_tp += frame_period;
-        const auto after = std::chrono::steady_clock::now();
-        if (next_frame_tp > after + std::chrono::milliseconds(2)) {
-            std::this_thread::sleep_until(next_frame_tp - std::chrono::milliseconds(1));
+        next_frame_us += frame_period_us;
+        const uint64_t after_us = qpc_now_us(qpc_freq);
+        if (after_us > next_frame_us + frame_period_us) {
+            next_frame_us = after_us;
         }
-        while (std::chrono::steady_clock::now() < next_frame_tp) {
-            std::this_thread::yield();
-        }
+        qpc_sleep_until_us(pace_timer, qpc_freq, next_frame_us);
     }
 
+    const double total_s = static_cast<double>(qpc_now_us(qpc_freq) - t0_us) / 1000000.0;
+    std::cout << "ofg-test-target rendered " << frame << " frames in " << total_s
+              << " s (" << (total_s > 0.0 ? static_cast<double>(frame) / total_s : 0.0) << " FPS)\n";
+
+    if (pace_timer) CloseHandle(pace_timer);
     DestroyWindow(hwnd);
     return 0;
 }
