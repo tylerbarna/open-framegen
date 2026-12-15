@@ -132,9 +132,9 @@ bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay 
 
 ## Documentation & Roadmap
 
-- [**Architecture & Pipeline Design**](docs/ARCHITECTURE.md) — VRAM ring buffer, HLSL/NVOFA contracts, disocclusion, static-HUD masking, and continuous-phase pacer math.
-- [**Linux Porting Roadmap**](docs/LINUX_ROADMAP.md) — Planned PipeWire + Vulkan compute + Wayland/Gamescope architecture (`open-framegen` currently targets Windows 10/11 D3D11).
-- [**Changelog**](CHANGELOG.md) — Versioned release notes.
+- [**Architecture & Pipeline Design**](docs/ARCHITECTURE.md): VRAM ring buffer, HLSL/NVOFA contracts, disocclusion, static-HUD masking, and continuous-phase pacer math.
+- [**Linux Porting Roadmap**](docs/LINUX_ROADMAP.md): Planned PipeWire + Vulkan compute + Wayland/Gamescope architecture (`open-framegen` currently targets Windows 10/11 D3D11).
+- [**Changelog**](CHANGELOG.md): Versioned release notes.
 - [**Contributing**](CONTRIBUTING.md) & [**Security Policy**](SECURITY.md).
 
 ## License

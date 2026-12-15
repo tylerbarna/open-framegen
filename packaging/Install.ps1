@@ -55,14 +55,50 @@ $Shortcut.IconLocation = "$GuiExe,0"
 $Shortcut.Description = "OpenFrameGen - Zero-injection Direct3D 11 frame generation"
 $Shortcut.Save()
 
-if ($AddToPath) {
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Segments = @()
-    if ($UserPath) {
-        $Segments = $UserPath.Split(";") | Where-Object { $_ -and ($_.TrimEnd('\') -ne $InstallDir.TrimEnd('\')) }
+function Broadcast-EnvironmentChange {
+    try {
+        if (-not ("OfgNativeMethods" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class OfgNativeMethods {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+        uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+}
+"@
+        }
+        $result = [UIntPtr]::Zero
+        [void][OfgNativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 1000, [ref]$result)
+    } catch {
     }
-    $NewPath = (@($Segments) + $InstallDir) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+}
+
+if ($AddToPath) {
+    $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $UserPath = $EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $NormInstall = $InstallDir.TrimEnd('\')
+        $RawSegments = @()
+        if ($UserPath) {
+            $RawSegments = @($UserPath.Split(";") | Where-Object { $_ -and ($_.Trim() -ne "") })
+        }
+        $AlreadyPresent = $false
+        foreach ($seg in $RawSegments) {
+            if ($seg.Trim().TrimEnd('\') -ieq $NormInstall) {
+                $AlreadyPresent = $true
+                break
+            }
+        }
+        if (-not $AlreadyPresent) {
+            $NewPath = (@($RawSegments) + $InstallDir) -join ";"
+            $EnvKey.SetValue("Path", $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            Broadcast-EnvironmentChange
+        }
+    } finally {
+        $EnvKey.Close()
+    }
 }
 
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrameGen"
@@ -72,7 +108,7 @@ Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value $Version
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "OpenFrameGen Contributors"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$GuiExe,0"
-Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'Uninstall.ps1')`""
+Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'Uninstall.ps1')`" -InstallDir `"$InstallDir`""
 Set-ItemProperty -Path $UninstallKey -Name "NoModify" -Value 1 -Type DWord
 Set-ItemProperty -Path $UninstallKey -Name "NoRepair" -Value 1 -Type DWord
 

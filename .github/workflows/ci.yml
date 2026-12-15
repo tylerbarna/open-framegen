@@ -29,10 +29,18 @@ jobs:
           OFG_FORCE_WARP: "1"
         run: ctest --test-dir build --output-on-failure
 
-      - name: Verify CLI version and probe on WARP
+      - name: Verify CLI version, probe on WARP, and GUI startup smoke test
+        shell: pwsh
         run: |
           build\open-framegen.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           build\open-framegen.exe --probe --warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Wait on WIN32 GUI subsystem executable and verify exit code 0
+          $guiProc = Start-Process -FilePath "build\OpenFrameGen.exe" -ArgumentList "--self-test-gui" -Wait -PassThru
+          if ($guiProc.ExitCode -ne 0) {
+            throw "build\OpenFrameGen.exe --self-test-gui exited with $($guiProc.ExitCode)"
+          }
 
       - name: Build portable ZIP package
         shell: pwsh
