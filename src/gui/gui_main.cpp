@@ -185,7 +185,9 @@ struct GuiState {
     std::wstring hardware_summary = L"Detecting D3D11 GPU...";
     std::wstring last_error;
     std::wstring info_notice;
+    std::wstring active_session_profile;
     std::wstring last_status_text;
+    uint64_t poll_ticks = 0;
     StatusSeverity status_severity = StatusSeverity::Idle;
 };
 
@@ -702,6 +704,7 @@ void update_status_text(GuiState* st) {
         if (backend.empty()) backend = L"...";
         oss << L"Active \u00B7 " << backend;
         if (!quality.empty()) oss << L" (" << quality << L")";
+        if (!st->active_session_profile.empty()) oss << L" \u00B7 " << st->active_session_profile;
         oss << L" \u00B7 " << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz";
         if (st->controller.overlay_paused.load()) {
             oss << L" \u00B7 Paused (Alt+Tab / Minimized)";
@@ -790,7 +793,11 @@ void init_hardware_header(GuiState* st) {
     }
 }
 
-void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
+void start_session_for_hwnd(
+    GuiState* st,
+    HWND target_hwnd,
+    const ofg::UserSettings* override_settings = nullptr,
+    const std::string& active_profile_name = {}) {
     if (st->session_running.load() || !target_hwnd || !IsWindow(target_hwnd)) {
         return;
     }
@@ -804,6 +811,8 @@ void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
     const uint32_t gen = ++st->session_gen;
     st->settings = read_settings_from_ui(st);
     ofg::save_user_settings(st->settings_path, st->settings);
+    const ofg::UserSettings& effective_settings = override_settings ? *override_settings : st->settings;
+    st->active_session_profile = utf8_to_wide(active_profile_name);
     st->last_error.clear();
     st->info_notice.clear();
     st->controller.reset();
@@ -811,7 +820,7 @@ void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
     update_controls_enabled(st);
     update_status_text(st);
 
-    const ofg::LiveSessionOptions opts = build_session_options(st->settings, target_hwnd);
+    const ofg::LiveSessionOptions opts = build_session_options(effective_settings, target_hwnd);
     HWND gui_hwnd = st->hwnd;
     st->session_thread = std::thread([st, opts, gui_hwnd, gen]() {
         try {
@@ -838,6 +847,7 @@ void stop_active_session(GuiState* st, bool suppress_auto_attach) {
     }
     ++st->session_gen;
     st->session_running.store(false);
+    st->active_session_profile.clear();
     update_controls_enabled(st);
     update_status_text(st);
 }
@@ -1325,18 +1335,14 @@ void try_auto_attach(GuiState* st) {
         return;
     }
 
-    auto attach_with_optional_profile = [&](const ofg::WindowEntry& entry, bool preserve_filter) {
+    auto attach_with_optional_profile = [&](const ofg::WindowEntry& entry) {
         const std::string title_u8 = wide_to_utf8(entry.title);
         const std::string exe_u8 = wide_to_utf8(entry.exe_name);
         if (const auto* prof = ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8)) {
-            ofg::UserSettings next = s;
-            ofg::apply_profile_to_settings(next, *prof);
-            if (preserve_filter) {
-                next.window_filter = s.window_filter;
-            }
-            st->settings = next;
-            apply_settings_to_ui(st, st->settings);
-            populate_profile_list(st, prof->name);
+            ofg::UserSettings session_cfg = s;
+            ofg::apply_profile_to_settings(session_cfg, *prof);
+            start_session_for_hwnd(st, entry.hwnd, &session_cfg, prof->name);
+            return;
         }
         start_session_for_hwnd(st, entry.hwnd);
     };
@@ -1346,7 +1352,7 @@ void try_auto_attach(GuiState* st) {
         if (match) {
             ofg::WindowEntry entry{};
             if (ofg::get_capturable_window_entry(match, entry)) {
-                attach_with_optional_profile(entry, true);
+                attach_with_optional_profile(entry);
             } else {
                 start_session_for_hwnd(st, match);
             }
@@ -1362,7 +1368,7 @@ void try_auto_attach(GuiState* st) {
         const std::string title_u8 = wide_to_utf8(fg_entry.title);
         const std::string exe_u8 = wide_to_utf8(fg_entry.exe_name);
         if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
-            attach_with_optional_profile(fg_entry, true);
+            attach_with_optional_profile(fg_entry);
             return;
         }
         if (s.auto_detect_games) {
@@ -1372,7 +1378,7 @@ void try_auto_attach(GuiState* st) {
                 const bool known_game = is_registered_game_exe(st, fg_entry.exe_name);
                 const bool borderless_or_d3d = fg_entry.is_borderless_fullscreen || ofg::is_d3d_fullscreen_active();
                 if (known_game || borderless_or_d3d) {
-                    attach_with_optional_profile(fg_entry, true);
+                    attach_with_optional_profile(fg_entry);
                     return;
                 }
             }
@@ -1387,7 +1393,7 @@ void try_auto_attach(GuiState* st) {
             const std::string title_u8 = wide_to_utf8(w.title);
             const std::string exe_u8 = wide_to_utf8(w.exe_name);
             if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
-                attach_with_optional_profile(w, true);
+                attach_with_optional_profile(w);
                 return;
             }
         }
@@ -1677,13 +1683,25 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             std::string matched_exe;
+            const std::wstring filt_l = to_lower_w_gui(utf8_to_wide(st->settings.window_filter));
+            auto matches_window = [&](const ofg::WindowEntry& w) {
+                if (filt_l.empty()) return false;
+                return to_lower_w_gui(w.exe_name) == filt_l ||
+                       to_lower_w_gui(w.title).find(filt_l) != std::wstring::npos;
+            };
             LRESULT wsel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
             if (wsel != CB_ERR && static_cast<size_t>(wsel) < st->listed_windows.size()) {
                 const auto& w = st->listed_windows[static_cast<size_t>(wsel)];
-                const std::wstring title_l = to_lower_w_gui(w.title);
-                const std::wstring filt_l = to_lower_w_gui(utf8_to_wide(st->settings.window_filter));
-                if (!filt_l.empty() && title_l.find(filt_l) != std::wstring::npos) {
+                if (matches_window(w)) {
                     matched_exe = wide_to_utf8(w.exe_name);
+                }
+            }
+            if (matched_exe.empty()) {
+                for (const auto& w : st->listed_windows) {
+                    if (matches_window(w) && !w.exe_name.empty()) {
+                        matched_exe = wide_to_utf8(w.exe_name);
+                        break;
+                    }
                 }
             }
             ofg::WindowProfile p = ofg::profile_from_settings(st->settings, {}, matched_exe);
@@ -1830,6 +1848,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->session_thread.join();
             }
             st->session_running.store(false);
+            st->active_session_profile.clear();
             if (!st->last_error.empty()) {
                 st->auto_attach_suppressed.store(true);
             }
@@ -1892,12 +1911,16 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == kTimerPoll) {
+            ++st->poll_ticks;
             if (!st->session_running.load() && !IsWindowEnabled(st->btn_refresh)) {
                 update_controls_enabled(st);
             }
             update_status_text(st);
             const bool test_open = (st->test_window && st->test_window->is_open());
             if (!st->session_running.load() && !test_open) {
+                if ((st->poll_ticks % 20) == 0 && st->settings.auto_attach && st->settings.auto_detect_games) {
+                    st->registered_game_exes = ofg::query_registered_game_exes();
+                }
                 try_auto_attach(st);
             }
             return 0;

@@ -61,6 +61,7 @@ int main() {
         std::filesystem::remove(p, ec);
 
         ofg::UserSettings s{};
+        ASSERT_TRUE(s.target_fps_mode == "auto" && s.window_filter.empty(), "clean first-run defaults");
         s.window_filter = "Game \"Alpha\" \\ Test";
         s.target_fps_mode = "2.5x";
         s.backend = "hlsl";
@@ -317,6 +318,10 @@ int main() {
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"EXPLORER.EXE"), "explorer excluded case-insensitive");
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"mstsc.exe"), "mstsc excluded");
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"NVIDIA Overlay.exe"), "NVIDIA Overlay excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"SteelSeriesGGClient.exe"), "SteelSeriesGGClient excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"Antigravity.exe"), "Antigravity excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"powerpnt.exe"), "powerpnt excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"XboxPcApp.exe"), "XboxPcApp excluded");
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"vlc.exe"), "vlc excluded");
         ASSERT_TRUE(!ofg::is_excluded_non_game_window(nullptr, L"ofg-test-target.exe"), "test target not excluded");
         const auto wins = ofg::enumerate_capturable_windows();
@@ -379,6 +384,19 @@ int main() {
         ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":true})", "0.2.0", draft_res), "draft rejected");
         ofg::UpdateCheckResult pre_res{};
         ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":false,"prerelease":true})", "0.2.0", pre_res), "prerelease rejected");
+
+        const std::string traversal_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "..\\..\\evil-win64.zip",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/evil-win64.zip"
+                }
+            ]
+        })";
+        ofg::UpdateCheckResult trav_res{};
+        ASSERT_TRUE(ofg::parse_github_release_json(traversal_release, "0.2.0", trav_res) && trav_res.zip_url.empty(), "path traversal asset name ignored");
 
         const std::string manifest =
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  open-framegen-v0.3.0-win64.zip\n"

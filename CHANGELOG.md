@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Public documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates) with explicit RTX 2080 hardware testing notice.
 
 ### Changed
-- Cleared hardcoded default game filter (`UserSettings::window_filter`) for clean first-run public experience.
+- Cleared hardcoded default game filter (`UserSettings::window_filter`) and defaulted Target Rate to `Auto (Display Hz)` for clean first-run public experience.
 - Updated `CSHudDilate` with an early-out fast path on seed pixels and radius scaling in `Performance` mode.
 
 ## [0.1.0] - 2026-12-15

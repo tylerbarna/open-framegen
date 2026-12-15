@@ -265,6 +265,21 @@ bool http_get_to_string_or_file(
     if (out_status) {
         *out_status = status_code;
     }
+
+    // Verify any HTTP redirect target stays on trusted GitHub release hosts.
+    wchar_t final_url[4096]{};
+    DWORD final_url_sz = sizeof(final_url);
+    if (WinHttpQueryOption(h_req, WINHTTP_OPTION_URL, final_url, &final_url_sz)) {
+        const std::string final_u8 = wide_to_utf8(final_url);
+        if (!is_trusted_github_asset_url(final_u8)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Redirected to untrusted update host";
+            return false;
+        }
+    }
+
     if (status_code < 200 || status_code >= 300) {
         WinHttpCloseHandle(h_req);
         WinHttpCloseHandle(h_conn);
@@ -291,10 +306,27 @@ bool http_get_to_string_or_file(
 
     std::vector<char> buf(65536);
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(h_req, &avail) && avail > 0) {
+    for (;;) {
+        if (!WinHttpQueryDataAvailable(h_req, &avail)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Network read failed while querying response data";
+            return false;
+        }
+        if (avail == 0) {
+            break;
+        }
         DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
         DWORD read = 0;
-        if (!WinHttpReadData(h_req, buf.data(), to_read, &read) || read == 0) {
+        if (!WinHttpReadData(h_req, buf.data(), to_read, &read)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Network read failed while reading response data";
+            return false;
+        }
+        if (read == 0) {
             break;
         }
         if (out_body) {
@@ -460,9 +492,10 @@ bool parse_github_release_json(
     out_result.update_available = (compare_semver(cur, lat) < 0);
 
     for (const auto& asset : extract_json_object_array(json, "assets")) {
-        const std::string name = extract_json_string(asset, "name");
+        const std::string raw_name = extract_json_string(asset, "name");
+        const std::string name = wide_to_utf8(std::filesystem::path(utf8_to_wide(raw_name)).filename().wstring());
         const std::string dl = extract_json_string(asset, "browser_download_url");
-        if (name.empty() || !is_trusted_github_asset_url(dl)) {
+        if (name.empty() || name != raw_name || !is_trusted_github_asset_url(dl)) {
             continue;
         }
         const std::string low = to_lower_ascii(name);
@@ -652,7 +685,12 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         return out;
     }
 
-    const std::filesystem::path asset_path = stage_dir / utf8_to_wide(asset_name);
+    const std::string safe_name = std::filesystem::path(utf8_to_wide(asset_name)).filename().string();
+    if (safe_name.empty() || safe_name == "." || safe_name == "..") {
+        out.error = "Invalid release asset filename.";
+        return out;
+    }
+    const std::filesystem::path asset_path = stage_dir / utf8_to_wide(safe_name);
     if (!http_get_to_string_or_file(asset_url, "application/octet-stream", ua, nullptr, &asset_path, err)) {
         out.error = "Failed to download " + asset_name + ": " + err;
         return out;
@@ -689,9 +727,23 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
            << "Start-Sleep -Milliseconds 300\n";
         if (using_installer) {
             ps << "$pkg = '" << ps_escape_single(asset_u8) << "'\n"
+               << "$dst = '" << ps_escape_single(install_u8) << "'\n"
                << "Start-Process -FilePath $pkg"
-               << " -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS') -Wait\n"
+               << " -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS') -Wait\n"
                << "Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n";
+            if (relaunch_gui) {
+                ps << "$appDir = $dst\n"
+                   << "foreach ($rk in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1')) {\n"
+                   << "  if (Test-Path $rk) {\n"
+                   << "    $loc = (Get-ItemProperty $rk -ErrorAction SilentlyContinue).InstallLocation\n"
+                   << "    if ($loc) { $appDir = $loc.TrimEnd('\\'); break }\n"
+                   << "  }\n"
+                   << "}\n"
+                   << "$gui = Join-Path $appDir 'OpenFrameGen.exe'\n"
+                   << "if ((Test-Path $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
+                   << "  Start-Process -FilePath $gui -WorkingDirectory $appDir\n"
+                   << "}\n";
+            }
         } else {
             const std::string extract_u8 = wide_to_utf8((stage_dir / L"extracted").wstring());
             ps << "$pkg = '" << ps_escape_single(asset_u8) << "'\n"

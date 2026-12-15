@@ -26,7 +26,7 @@ struct WindowProfile {
 
 struct UserSettings {
     std::string window_filter;
-    std::string target_fps_mode = "144";
+    std::string target_fps_mode = "auto";
     std::string backend = "auto";
     std::string quality = "auto";
     std::string adapter = "auto";
