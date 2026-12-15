@@ -127,7 +127,8 @@ D3D11Context::D3D11Context(
     bool force_warp,
     int adapter_index,
     const std::string& adapter_filter) {
-    if (!force_warp) {
+    const bool explicit_adapter = (adapter_index >= 0) || !adapter_filter.empty();
+    if (!force_warp && !explicit_adapter) {
         char buf[8]{};
         DWORD n = GetEnvironmentVariableA("OFG_FORCE_WARP", buf, static_cast<DWORD>(sizeof(buf)));
         if (n > 0 && buf[0] == '1') {
