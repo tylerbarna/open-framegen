@@ -104,13 +104,21 @@ target_link_libraries(ofg_core PUBLIC
     windowsapp
 )
 
-add_executable(open-framegen src/app/main.cpp)
+add_executable(open-framegen
+    src/app/main.cpp
+    src/app/window_finder.cpp
+    src/app/live_session.cpp
+)
 target_compile_options(open-framegen PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(open-framegen PRIVATE ofg_core)
 
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
 target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(ofg-bench PRIVATE ofg_core)
+
+add_executable(ofg-test-target tools/ofg_test_target/main.cpp)
+target_compile_options(ofg-test-target PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(ofg-test-target PRIVATE d3d11 dxgi user32)
 
 enable_testing()
 

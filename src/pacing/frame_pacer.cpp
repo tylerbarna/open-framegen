@@ -31,25 +31,29 @@ void FramePacer::reset() {
     recent_dt_us_.clear();
 }
 
-std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us) {
+std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us, uint64_t capture_ts_us) {
     std::vector<ScheduledOutputFrame> out;
+    const uint64_t metric_ts = (capture_ts_us != 0) ? capture_ts_us : arrival_us;
 
     if (!has_prev_arrival_) {
         has_prev_arrival_ = true;
-        prev_arrival_us_ = arrival_us;
+        prev_arrival_us_ = metric_ts;
         input_frames_seen_ = 1;
         out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
         return out;
     }
 
-    double dt_us = arrival_us > prev_arrival_us_ ? static_cast<double>(arrival_us - prev_arrival_us_) : t_in_us_;
-    prev_arrival_us_ = arrival_us;
+    double dt_us = metric_ts > prev_arrival_us_ ? static_cast<double>(metric_ts - prev_arrival_us_) : t_in_us_;
+    prev_arrival_us_ = metric_ts;
     ++input_frames_seen_;
 
-    // Stall guard: reset temporal pacing across long loading stalls (> 2.5x T_in)
+    // Stall / regime-shift guard: reseed t_in_us_ on valid FPS transitions (10..500 FPS)
     if (dt_us > 2.5 * t_in_us_ || dt_us < 0.25 * t_in_us_) {
         recent_dt_us_.clear();
         clock_initialized_ = false;
+        if (dt_us >= 2000.0 && dt_us <= 100000.0) {
+            t_in_us_ = dt_us;
+        }
         out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
         return out;
     }

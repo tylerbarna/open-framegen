@@ -50,7 +50,11 @@ void QpcClock::sleep_until_us(uint64_t target_us) const {
         }
     }
 
+    const uint64_t spin_start = now_us();
     while (now_us() < target_us) {
+        if (now_us() - spin_start > 1000ULL) {
+            break;
+        }
         _mm_pause();
     }
 }

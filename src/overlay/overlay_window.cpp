@@ -2,7 +2,13 @@
 
 #include "core/hr_check.h"
 
+#include <algorithm>
+
 namespace ofg {
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
 
 namespace {
 
@@ -26,8 +32,8 @@ void OverlayWindow::create(
     bool allow_tearing) {
     destroy();
 
-    width_ = static_cast<uint32_t>(bounds.right - bounds.left);
-    height_ = static_cast<uint32_t>(bounds.bottom - bounds.top);
+    width_ = static_cast<uint32_t>(std::max<LONG>(1, bounds.right - bounds.left));
+    height_ = static_cast<uint32_t>(std::max<LONG>(1, bounds.bottom - bounds.top));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -53,13 +59,8 @@ void OverlayWindow::create(
         throw std::runtime_error("CreateWindowExW failed for overlay window");
     }
 
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
-    throw_if_failed(device->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
-
-    throw_if_failed(DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(&dcomp_device_)), "DCompositionCreateDevice failed");
-    throw_if_failed(dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_), "CreateTargetForHwnd failed");
-    throw_if_failed(dcomp_device_->CreateVisual(&dcomp_visual_), "CreateVisual failed");
-    throw_if_failed(dcomp_target_->SetRoot(dcomp_visual_.Get()), "SetRoot failed");
+    SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
 
     BOOL tearing_ok = FALSE;
     if (allow_tearing && factory) {
@@ -76,20 +77,68 @@ void OverlayWindow::create(
     sc_desc.BufferCount = 3;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
-    sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    sc_desc.AlphaMode = tearing_enabled_ ? DXGI_ALPHA_MODE_UNSPECIFIED : DXGI_ALPHA_MODE_IGNORE;
     sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                     (tearing_enabled_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
-    throw_if_failed(
-        factory->CreateSwapChainForComposition(device, &sc_desc, nullptr, &sc1),
-        "CreateSwapChainForComposition failed");
+    if (tearing_enabled_) {
+        // ALLOW_TEARING is valid on CreateSwapChainForHwnd (invalid on CreateSwapChainForComposition).
+        throw_if_failed(
+            factory->CreateSwapChainForHwnd(device, hwnd_, &sc_desc, nullptr, nullptr, &sc1),
+            "CreateSwapChainForHwnd failed");
+    } else {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+        throw_if_failed(device->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
+
+        throw_if_failed(DCompositionCreateDevice(dxgi_dev.Get(), IID_PPV_ARGS(&dcomp_device_)), "DCompositionCreateDevice failed");
+        throw_if_failed(dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_), "CreateTargetForHwnd failed");
+        throw_if_failed(dcomp_device_->CreateVisual(&dcomp_visual_), "CreateVisual failed");
+        throw_if_failed(dcomp_target_->SetRoot(dcomp_visual_.Get()), "SetRoot failed");
+
+        throw_if_failed(
+            factory->CreateSwapChainForComposition(device, &sc_desc, nullptr, &sc1),
+            "CreateSwapChainForComposition failed");
+    }
+
     throw_if_failed(sc1.As(&swapchain_), "QueryInterface(IDXGISwapChain2) failed");
     throw_if_failed(swapchain_->SetMaximumFrameLatency(1), "SetMaximumFrameLatency failed");
     frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
 
-    throw_if_failed(dcomp_visual_->SetContent(swapchain_.Get()), "SetContent(swapchain) failed");
-    throw_if_failed(dcomp_device_->Commit(), "DirectComposition Commit failed");
+    if (!tearing_enabled_) {
+        throw_if_failed(dcomp_visual_->SetContent(swapchain_.Get()), "SetContent(swapchain) failed");
+        throw_if_failed(dcomp_device_->Commit(), "DirectComposition Commit failed");
+    }
+}
+
+void OverlayWindow::update_bounds(const RECT& bounds) {
+    if (!hwnd_) return;
+    const LONG raw_w = bounds.right - bounds.left;
+    const LONG raw_h = bounds.bottom - bounds.top;
+    if (raw_w <= 0 || raw_h <= 0) return;
+
+    const uint32_t w = static_cast<uint32_t>(raw_w);
+    const uint32_t h = static_cast<uint32_t>(raw_h);
+    SetWindowPos(
+        hwnd_,
+        HWND_TOPMOST,
+        bounds.left,
+        bounds.top,
+        static_cast<int>(w),
+        static_cast<int>(h),
+        SWP_NOACTIVATE);
+
+    if ((w != width_ || h != height_) && swapchain_) {
+        width_ = w;
+        height_ = h;
+        const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                           (tearing_enabled_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+        if (SUCCEEDED(swapchain_->ResizeBuffers(3, width_, height_, DXGI_FORMAT_R8G8B8A8_UNORM, flags))) {
+            if (dcomp_device_) {
+                dcomp_device_->Commit();
+            }
+        }
+    }
 }
 
 void OverlayWindow::set_visible(bool visible) {
@@ -98,19 +147,41 @@ void OverlayWindow::set_visible(bool visible) {
     }
 }
 
-void OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context) {
-    if (!swapchain_ || !frame_rgba8 || !context) return;
+HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context) {
+    if (!swapchain_ || !frame_rgba8 || !context) return S_OK;
     if (frame_latency_waitable_) {
         WaitForSingleObjectEx(frame_latency_waitable_, 100, TRUE);
     }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backbuffer;
-    if (SUCCEEDED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
-        context->CopyResource(backbuffer.Get(), frame_rgba8);
+    HRESULT hr = swapchain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
+    if (FAILED(hr)) {
+        return hr;
     }
-    const UINT sync_interval = tearing_enabled_ ? 0u : 1u;
+
+    D3D11_TEXTURE2D_DESC bb_desc{};
+    D3D11_TEXTURE2D_DESC src_desc{};
+    backbuffer->GetDesc(&bb_desc);
+    frame_rgba8->GetDesc(&src_desc);
+
+    if (bb_desc.Width == src_desc.Width && bb_desc.Height == src_desc.Height) {
+        context->CopyResource(backbuffer.Get(), frame_rgba8);
+    } else {
+        D3D11_BOX box{
+            0, 0, 0,
+            std::min(bb_desc.Width, src_desc.Width),
+            std::min(bb_desc.Height, src_desc.Height),
+            1
+        };
+        if (box.right > 0 && box.bottom > 0) {
+            context->CopySubresourceRegion(backbuffer.Get(), 0, 0, 0, 0, frame_rgba8, 0, &box);
+        }
+    }
+
+    // CreateSwapChainForComposition is DWM-composited (never tears); sync_interval=0 lets QpcClock pace cleanly.
+    const UINT sync_interval = 0u;
     const UINT flags = tearing_enabled_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-    swapchain_->Present(sync_interval, flags);
+    return swapchain_->Present(sync_interval, flags);
 }
 
 void OverlayWindow::destroy() {

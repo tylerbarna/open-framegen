@@ -19,7 +19,7 @@ public:
     using FrameCallback = std::function<void(const CapturedFrame&)>;
 
     virtual ~ICaptureBackend() = default;
-    virtual void start(HWND target_hwnd, FrameCallback on_frame) = 0;
+    virtual void start(HWND target_hwnd, FrameCallback on_frame = nullptr) = 0;
     virtual void stop() = 0;
     virtual bool is_borderless_suppressed() const = 0;
 };

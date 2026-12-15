@@ -11,9 +11,12 @@ public:
     explicit WgcCapture(ID3D11Device* device);
     ~WgcCapture() override;
 
-    void start(HWND target_hwnd, FrameCallback on_frame) override;
+    void start(HWND target_hwnd, FrameCallback on_frame = nullptr) override;
     void stop() override;
     bool is_borderless_suppressed() const override { return border_suppressed_; }
+
+    HANDLE frame_event() const;
+    bool consume_latest_frame(const std::function<void(const CapturedFrame&)>& consumer);
 
 private:
     struct Impl;

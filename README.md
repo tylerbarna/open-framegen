@@ -6,6 +6,35 @@ An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-g
 
 ---
 
+## Quick Start & Safety Controls
+
+### Build & Test (WSL + Windows SDK / MSVC)
+```bash
+bash scripts/build_and_test.sh       # Compiles Release targets (-j 4) + runs 7/7 CTest GPU & WARP suites
+bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + overlay smoke test
+```
+
+### Live Usage (`%TEMP%\open-framegen-build\open-framegen.exe`)
+```powershell
+# 1. Inspect adapter, ALLOW_TEARING support, and NVOFA readiness
+.\open-framegen.exe --probe
+
+# 2. List capturable windows and sizes
+.\open-framegen.exe --list-windows
+
+# 3. Attach to a borderless/windowed game at 144 Hz (or auto monitor Hz)
+.\open-framegen.exe --window-title "Genshin Impact" --target-fps 144
+.\open-framegen.exe --window-title "Genshin Impact" --target-fps auto --vrr-clamp --allow-tearing
+```
+
+### Built-In Safety Guardrails
+- **Global Panic Hotkey (`Ctrl+Shift+F12`) & `Ctrl+C`:** Immediately hides the overlay, stops capture, and exits cleanly.
+- **Foreground Auto-Hide:** Automatically hides the overlay and pauses GPU synthesis whenever you `Alt+Tab` away from or minimize the target window.
+- **`3.0 s` Dead-Man Watchdog & `--max-seconds`:** Automatically tears down the overlay if the render thread stalls `> 3.0 s`, the target window closes, or an optional `--max-seconds <N>` cap elapses.
+- **Self-Capture Exclusion (`WDA_EXCLUDEFROMCAPTURE`):** Prevents DWM capture feedback loops across both `WGC` and fallback desktop capture.
+
+---
+
 ## 1. Overview & Core Design Invariants
 
 `open-framegen` is designed around three strict architectural invariants. Every pull request and milestone must preserve all three:

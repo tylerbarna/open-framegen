@@ -330,15 +330,26 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
 void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
     if (!out_rgba8 || frame_count_ == 0) return;
 
-    if (frame_count_ < 2) {
-        if (input_format_ == DXGI_FORMAT_R8G8B8A8_UNORM) {
-            context_->CopyResource(out_rgba8, ring_[2].tex.Get());
-        }
-        return;
-    }
-
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
     throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(output) failed");
+
+    if (frame_count_ < 2) {
+        update_cb(width_, height_, width_, height_, 0u, 1.0f);
+        ID3D11ShaderResourceView* srvs[] = {
+            ring_[2].srv.Get(),
+            ring_[2].srv.Get(),
+            flow_final_.srv.Get(),
+            occ_conf_.srv.Get(),
+            hud_mask_.srv.Get(),
+            cut_flag_srv_.Get()
+        };
+        ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+        context_->CSSetShaderResources(0, 6, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_warp_composite_.Get(), width_, height_);
+        clear_cs_bindings();
+        return;
+    }
 
     if (profiling_enabled_) {
         context_->Begin(ts_disjoint_.Get());

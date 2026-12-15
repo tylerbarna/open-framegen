@@ -2,7 +2,7 @@
 
 #include "core/hr_check.h"
 
-#include <cstdlib>
+#include <d3d11_4.h>
 
 namespace ofg {
 
@@ -74,6 +74,11 @@ D3D11Context::D3D11Context(bool force_warp) {
 
     throw_if_failed(hr, "D3D11CreateDevice failed");
     info_.is_warp = (driver_type == D3D_DRIVER_TYPE_WARP);
+
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread)) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
+    }
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
     if (SUCCEEDED(device_.As(&dxgi_device))) {

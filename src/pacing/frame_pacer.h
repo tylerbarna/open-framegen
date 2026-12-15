@@ -21,7 +21,7 @@ public:
     static double effective_target_fps(const TargetRateConfig& cfg, double input_fps);
 
     void reset();
-    std::vector<ScheduledOutputFrame> on_input_frame(uint64_t arrival_us);
+    std::vector<ScheduledOutputFrame> on_input_frame(uint64_t arrival_us, uint64_t capture_ts_us = 0);
 
     double estimated_input_period_us() const { return t_in_us_; }
     double estimated_input_fps() const { return t_in_us_ > 0.0 ? (1000000.0 / t_in_us_) : 60.0; }

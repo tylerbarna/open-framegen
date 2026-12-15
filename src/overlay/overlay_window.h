@@ -22,11 +22,14 @@ public:
         IDXGIFactory5* factory,
         const RECT& bounds,
         bool allow_tearing);
+    void update_bounds(const RECT& bounds);
     void set_visible(bool visible);
-    void present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context);
+    HRESULT present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context);
     void destroy();
 
     HWND hwnd() const { return hwnd_; }
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
     bool tearing_enabled() const { return tearing_enabled_; }
 
 private:
