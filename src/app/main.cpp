@@ -106,6 +106,7 @@ void print_help() {
         << "  --profile-gpu           Collect per-frame GPU timestamp queries (adds minor sync cost)\n"
         << "  --max-seconds <sec>     Automatically stop after <sec> seconds (0 = until closed/hotkey)\n"
         << "  --no-foreground-gate    Keep overlay active even when target window is not foreground\n"
+        << "  --allow-anticheat       Allow attaching to kernel anti-cheat games (use at your own risk)\n"
         << "  --warp                  Force Microsoft WARP D3D11 software adapter\n"
         << "  --version, -v           Print version and exit\n"
         << "  Panic Exit Hotkey:      Ctrl+Shift+F12 or Ctrl+C\n";
@@ -136,6 +137,7 @@ int wmain(int argc, wchar_t** argv) {
     bool allow_tearing = false;
     bool show_fps_overlay = false;
     bool no_fg_gate = false;
+    bool cli_allow_anticheat = false;
     bool profile_gpu = false;
     double max_seconds = 0.0;
     std::string window_title_substr;
@@ -212,6 +214,8 @@ int wmain(int argc, wchar_t** argv) {
                 ++i;
             } else if (arg == "--no-foreground-gate") {
                 no_fg_gate = true;
+            } else if (arg == "--allow-anticheat") {
+                cli_allow_anticheat = true;
             } else if (arg == "--profile-gpu") {
                 profile_gpu = true;
             } else if (arg == "--max-seconds" && i + 1 < argc) {
@@ -288,10 +292,13 @@ int wmain(int argc, wchar_t** argv) {
 
         if (list_windows) {
             auto windows = ofg::enumerate_capturable_windows();
+            const auto running_exes = ofg::snapshot_running_exe_names();
+            const auto game_paths = ofg::query_registered_game_paths();
             std::cout << "Capturable windows (" << windows.size() << "):\n";
             for (const auto& w : windows) {
                 LONG width = w.bounds.right - w.bounds.left;
                 LONG height = w.bounds.bottom - w.bounds.top;
+                const auto ac = ofg::detect_anticheat_game(w, running_exes, game_paths);
                 std::cout << "  HWND=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd)
                           << std::dec << " [" << width << "x" << height;
                 if (!w.exe_name.empty()) {
@@ -299,6 +306,11 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (w.is_borderless_fullscreen) {
                     std::cout << " | BorderlessFS";
+                }
+                if (ac.detected) {
+                    const bool ac_allowed = ofg::is_anticheat_game_allowed(settings, w.exe_name);
+                    std::cout << " | Anti-Cheat: " << ac.anticheat_name
+                              << (ac_allowed ? " (Allowed)" : " (Blocked)");
                 }
                 std::cout << "] " << wide_to_utf8(w.title) << "\n";
             }
@@ -457,6 +469,29 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
 
+        ofg::WindowEntry target_entry{};
+        const bool got_target_entry = ofg::resolve_window_process_entry(target, target_entry);
+        const bool per_game_allowed = got_target_entry && ofg::is_anticheat_game_allowed(settings, target_entry.exe_name);
+        const bool allow_anticheat = cli_allow_anticheat || per_game_allowed;
+        if (!allow_anticheat && got_target_entry) {
+            const auto ac = ofg::detect_anticheat_game(target_entry);
+            if (ac.detected) {
+                const std::string title_label = target_entry.title.empty()
+                    ? std::string("(untitled)")
+                    : wide_to_utf8(target_entry.title);
+                std::cerr
+                    << "Refusing to attach to \"" << title_label << "\""
+                    << (target_entry.exe_name.empty() ? "" : " (" + wide_to_utf8(target_entry.exe_name) + ")")
+                    << ": detected kernel anti-cheat (" << ac.anticheat_name << ").\n"
+                    << "Kernel anti-cheat drivers can flag, block, or penalize topmost transparent overlays "
+                    << "and screen capture, and generated frames add latency.\n"
+                    << "Attaching to protected games is blocked by default. Allow this game in OpenFrameGen Settings "
+                    << "or pass --allow-anticheat at your own risk.\n";
+                RoUninitialize();
+                return 1;
+            }
+        }
+
         ofg::LiveSessionOptions opts{};
         opts.target_hwnd = target;
         opts.app_cfg = cfg;
@@ -464,6 +499,7 @@ int wmain(int argc, wchar_t** argv) {
         opts.allow_tearing = allow_tearing;
         opts.show_fps_overlay = show_fps_overlay;
         opts.no_foreground_gate = no_fg_gate;
+        opts.allow_anticheat = allow_anticheat;
         opts.profile_gpu = profile_gpu;
         opts.max_seconds = max_seconds;
 

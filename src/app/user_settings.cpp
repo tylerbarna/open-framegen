@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -84,14 +85,12 @@ size_t find_key_pos(const std::string& obj, const std::string& key) {
     return std::string::npos;
 }
 
-std::string extract_json_string(const std::string& json, const std::string& key, const std::string& fallback) {
-    size_t pos = find_key_pos(json, key);
-    if (pos == std::string::npos) return fallback;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return fallback;
-
+bool parse_json_string_at(const std::string& json, size_t quote_pos, std::string& out_val, size_t& out_next_pos) {
+    if (quote_pos >= json.size() || json[quote_pos] != '"') {
+        return false;
+    }
     std::string val;
-    for (size_t i = pos + 1; i < json.size(); ++i) {
+    for (size_t i = quote_pos + 1; i < json.size(); ++i) {
         char c = json[i];
         if (c == '\\' && i + 1 < json.size()) {
             char next = json[++i];
@@ -130,12 +129,64 @@ std::string extract_json_string(const std::string& json, const std::string& key,
                 val += next;
             }
         } else if (c == '"') {
-            return val;
+            out_val = std::move(val);
+            out_next_pos = i + 1;
+            return true;
         } else {
             val += c;
         }
     }
+    return false;
+}
+
+std::string extract_json_string(const std::string& json, const std::string& key, const std::string& fallback) {
+    size_t pos = find_key_pos(json, key);
+    if (pos == std::string::npos) return fallback;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    std::string val;
+    size_t next_pos = 0;
+    if (parse_json_string_at(json, pos, val, next_pos)) {
+        return val;
+    }
     return fallback;
+}
+
+std::vector<std::string> extract_json_string_array(const std::string& json, const std::string& key) {
+    std::vector<std::string> items;
+    size_t pos = find_key_pos(json, key);
+    if (pos == std::string::npos) return items;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size() || json[pos] != '[') return items;
+
+    int arr_depth = 1;
+    int obj_depth = 0;
+    size_t i = pos + 1;
+    while (i < json.size() && arr_depth > 0) {
+        char c = json[i];
+        if (c == '"') {
+            std::string val;
+            size_t next_i = i + 1;
+            if (!parse_json_string_at(json, i, val, next_i)) {
+                break;
+            }
+            if (arr_depth == 1 && obj_depth == 0) {
+                items.push_back(std::move(val));
+            }
+            i = next_i;
+            continue;
+        }
+        if (c == '[') {
+            ++arr_depth;
+        } else if (c == ']') {
+            --arr_depth;
+        } else if (c == '{') {
+            ++obj_depth;
+        } else if (c == '}') {
+            if (obj_depth > 0) --obj_depth;
+        }
+        ++i;
+    }
+    return items;
 }
 
 bool extract_json_bool(const std::string& json, const std::string& key, bool fallback) {
@@ -396,6 +447,9 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.allow_tearing = extract_json_bool(raw, "allow_tearing", s.allow_tearing);
     s.auto_attach = extract_json_bool(raw, "auto_attach", s.auto_attach);
     s.auto_detect_games = extract_json_bool(raw, "auto_detect_games", s.auto_detect_games);
+    for (const auto& ac_exe : extract_json_string_array(raw, "allowed_anticheat_games")) {
+        add_allowed_anticheat_game(s, ac_exe);
+    }
     s.show_fps_overlay = extract_json_bool(raw, "show_fps_overlay", s.show_fps_overlay);
     s.start_minimized = extract_json_bool(raw, "start_minimized", s.start_minimized);
     s.check_updates_on_startup = extract_json_bool(raw, "check_updates_on_startup", s.check_updates_on_startup);
@@ -439,7 +493,26 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"allow_tearing\": " << (s.allow_tearing ? "true" : "false") << ",\n"
         << "  \"auto_attach\": " << (s.auto_attach ? "true" : "false") << ",\n"
         << "  \"auto_detect_games\": " << (s.auto_detect_games ? "true" : "false") << ",\n"
-        << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
+        << "  \"allowed_anticheat_games\": [";
+    if (!s.allowed_anticheat_games.empty()) {
+        ofs << "\n";
+        bool first_ac = true;
+        for (const auto& ac_exe : s.allowed_anticheat_games) {
+            const std::string norm = normalize_anticheat_exe(ac_exe);
+            if (norm.empty()) continue;
+            if (!first_ac) ofs << ",\n";
+            ofs << "    \"" << json_escape(norm) << "\"";
+            first_ac = false;
+        }
+        if (!first_ac) {
+            ofs << "\n  ],\n";
+        } else {
+            ofs << "],\n";
+        }
+    } else {
+        ofs << "],\n";
+    }
+    ofs << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
         << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n"
         << "  \"check_updates_on_startup\": " << (s.check_updates_on_startup ? "true" : "false") << ",\n"
         << "  \"cut_mad_thresh\": " << sp.cut_mad_thresh << ",\n"
@@ -733,6 +806,88 @@ void apply_shader_params_to_settings(UserSettings& s, const ShaderParamsConfig& 
     } else {
         s.hud_strength = "custom";
     }
+}
+
+std::string normalize_anticheat_exe(const std::string& exe_name) {
+    std::string s = to_lower_ascii(trim_ascii(exe_name));
+    if (s.empty()) {
+        return {};
+    }
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == '\\' || c == '/' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return {};
+        }
+    }
+    auto ends_with = [&](const char* suf) -> bool {
+        const size_t slen = std::strlen(suf);
+        return s.size() > slen && s.compare(s.size() - slen, slen, suf) == 0;
+    };
+    if (!ends_with(".exe") && !ends_with(".des")) {
+        return {};
+    }
+    const size_t dot = s.rfind('.');
+    const std::string stem = trim_ascii(s.substr(0, dot));
+    if (stem.empty() || stem == "." || stem == "..") {
+        return {};
+    }
+    return s;
+}
+
+bool is_anticheat_game_allowed(const UserSettings& s, const std::string& exe_name) {
+    const std::string norm = normalize_anticheat_exe(exe_name);
+    if (norm.empty()) {
+        return false;
+    }
+    for (const auto& allowed : s.allowed_anticheat_games) {
+        if (normalize_anticheat_exe(allowed) == norm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_anticheat_game_allowed(const UserSettings& s, const std::wstring& exe_name) {
+    if (exe_name.empty()) {
+        return false;
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, exe_name.c_str(), static_cast<int>(exe_name.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return false;
+    }
+    std::string u8(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, exe_name.c_str(), static_cast<int>(exe_name.size()), u8.data(), needed, nullptr, nullptr);
+    return is_anticheat_game_allowed(s, u8);
+}
+
+bool add_allowed_anticheat_game(UserSettings& s, const std::string& exe_name) {
+    const std::string norm = normalize_anticheat_exe(exe_name);
+    if (norm.empty()) {
+        return false;
+    }
+    for (const auto& existing : s.allowed_anticheat_games) {
+        if (normalize_anticheat_exe(existing) == norm) {
+            return true;
+        }
+    }
+    s.allowed_anticheat_games.push_back(norm);
+    return true;
+}
+
+bool remove_allowed_anticheat_game(UserSettings& s, const std::string& exe_name) {
+    const std::string norm = normalize_anticheat_exe(exe_name);
+    if (norm.empty()) {
+        return false;
+    }
+    for (auto it = s.allowed_anticheat_games.begin(); it != s.allowed_anticheat_games.end(); ++it) {
+        if (normalize_anticheat_exe(*it) == norm) {
+            s.allowed_anticheat_games.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace ofg

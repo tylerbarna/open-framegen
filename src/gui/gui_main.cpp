@@ -6,6 +6,7 @@
 #include "gpu/d3d11_context.h"
 #include "gpu/nvof_probe.h"
 #include "gui/gui_theme.h"
+#include "gui/settings_window.h"
 #include "gui/test_window.h"
 
 #include <algorithm>
@@ -68,12 +69,14 @@ constexpr int kIdQualityCombo = 1019;
 constexpr int kIdAdapterCombo = 1020;
 constexpr int kIdTestModeBtn = 1021;
 constexpr int kIdUpdatesBtn = 1022;
+constexpr int kIdSettingsBtn = 1023;
 
 constexpr UINT kTrayCmdShow = 2001;
 constexpr UINT kTrayCmdToggle = 2002;
 constexpr UINT kTrayCmdCheckUpdates = 2003;
 constexpr UINT kTrayCmdExit = 2004;
 constexpr UINT kTrayCmdAutoUpdateCheck = 2005;
+constexpr UINT kTrayCmdSettings = 2006;
 
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -154,11 +157,13 @@ struct GuiState {
     HWND chk_start_minimized = nullptr;
     HWND btn_start_stop = nullptr;
     HWND btn_test_mode = nullptr;
+    HWND btn_settings = nullptr;
     HWND btn_updates = nullptr;
     HWND btn_tray = nullptr;
     HWND lbl_status = nullptr;
     std::vector<LayoutItem> layout_items;
     std::unique_ptr<TestWindow> test_window;
+    std::unique_ptr<SettingsWindow> settings_window;
 
     std::unordered_map<int, bool> toggle_states;
     int hovered_ctrl_id = 0;
@@ -459,6 +464,8 @@ std::string trim_ascii_gui(const std::string& s) {
 void populate_window_list(GuiState* st) {
     SendMessageW(st->cmb_windows, CB_RESETCONTENT, 0, 0);
     const auto raw_windows = ofg::enumerate_capturable_windows();
+    const auto running_exes = st->self_test_mode ? std::vector<std::wstring>{} : ofg::snapshot_running_exe_names();
+    const auto game_paths = st->self_test_mode ? std::vector<std::filesystem::path>{} : ofg::query_registered_game_paths();
     const auto ranked = ofg::filter_and_rank_window_candidates(
         raw_windows,
         st->registered_game_exes,
@@ -468,7 +475,12 @@ void populate_window_list(GuiState* st) {
                        wide_to_utf8(w.title),
                        wide_to_utf8(w.exe_name)) != nullptr;
         },
-        utf8_to_wide(st->settings.window_filter));
+        utf8_to_wide(st->settings.window_filter),
+        [st](const ofg::WindowEntry& w) {
+            return ofg::is_anticheat_game_allowed(st->settings, w.exe_name);
+        },
+        running_exes,
+        game_paths);
 
     st->listed_windows = std::move(ranked.candidates);
     SendMessageW(
@@ -477,7 +489,8 @@ void populate_window_list(GuiState* st) {
         0,
         reinterpret_cast<LPARAM>(L"(Select a game window, or enter Title Match)"));
 
-    for (const auto& w : st->listed_windows) {
+    for (size_t i = 0; i < st->listed_windows.size(); ++i) {
+        const auto& w = st->listed_windows[i];
         LONG width = w.bounds.right - w.bounds.left;
         LONG height = w.bounds.bottom - w.bounds.top;
         std::wostringstream oss;
@@ -485,7 +498,13 @@ void populate_window_list(GuiState* st) {
         if (!w.exe_name.empty()) {
             oss << w.exe_name << L" \u00B7 ";
         }
-        oss << width << L"x" << height << L"]";
+        oss << width << L"x" << height;
+        if (i < ranked.candidate_anticheat.size() && ranked.candidate_anticheat[i].detected) {
+            const bool ac_allowed = ofg::is_anticheat_game_allowed(st->settings, w.exe_name);
+            oss << L" \u00B7 " << utf8_to_wide(ranked.candidate_anticheat[i].anticheat_name)
+                << (ac_allowed ? L" (Allowed)" : L" (Blocked)");
+        }
+        oss << L"]";
         SendMessageW(st->cmb_windows, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oss.str().c_str()));
     }
 
@@ -689,6 +708,10 @@ ofg::LiveSessionOptions build_session_options(const ofg::UserSettings& s, HWND t
     opts.target_hwnd = target_hwnd;
     opts.allow_tearing = s.allow_tearing;
     opts.show_fps_overlay = s.show_fps_overlay;
+    ofg::WindowEntry target_entry{};
+    opts.allow_anticheat = target_hwnd &&
+        ofg::resolve_window_process_entry(target_hwnd, target_entry) &&
+        ofg::is_anticheat_game_allowed(s, target_entry.exe_name);
     opts.install_console_handler = false;
     opts.register_panic_hotkey = false; // GUI owns Ctrl+Shift+F12 globally
 
@@ -734,9 +757,13 @@ void update_controls_enabled(GuiState* st) {
         EnableWindow(st->btn_test_mode, editable);
         InvalidateRect(st->btn_test_mode, nullptr, FALSE);
     }
+    if (st->btn_settings) {
+        EnableWindow(st->btn_settings, editable);
+        InvalidateRect(st->btn_settings, nullptr, FALSE);
+    }
     SetWindowTextW(
         st->btn_start_stop,
-        st->session_running.load() ? L"Stop Frame Gen (Ctrl+Shift+F12)" : L"Start Frame Generation");
+        st->session_running.load() ? L"Stop (Ctrl+Shift+F12)" : L"Start Frame Generation");
     InvalidateRect(st->btn_start_stop, nullptr, FALSE);
 }
 
@@ -918,6 +945,92 @@ void remove_tray_icon(GuiState* st) {
     }
 }
 
+void open_settings_dialog(GuiState* st, const std::string& suggested_anticheat_exe = {}) {
+    if (!st || st->session_running.load() || !st->settings_window) {
+        return;
+    }
+    st->settings = read_settings_from_ui(st);
+    st->settings_window->open(
+        st->hwnd,
+        st->hinst,
+        st->app_icon,
+        st->settings,
+        [st](const ofg::UserSettings& updated) {
+            st->settings = updated;
+            apply_settings_to_ui(st, st->settings);
+            if (!st->self_test_mode) {
+                ofg::save_user_settings(st->settings_path, st->settings);
+                populate_window_list(st);
+            }
+            st->auto_attach_suppressed.store(false);
+            st->last_error.clear();
+            const size_t ac_count = st->settings.allowed_anticheat_games.size();
+            st->info_notice = ac_count == 0
+                ? L"Settings saved (all kernel anti-cheat games blocked)."
+                : (L"Settings saved (" + std::to_wstring(ac_count) + L" anti-cheat game(s) allowed).");
+            update_status_text(st);
+        },
+        st->self_test_mode,
+        suggested_anticheat_exe);
+}
+
+bool confirm_or_block_anticheat_target(GuiState* st, HWND target_hwnd) {
+    if (!st) {
+        return false;
+    }
+    ofg::WindowEntry entry{};
+    if (!ofg::resolve_window_process_entry(target_hwnd, entry)) {
+        return false;
+    }
+    const ofg::AntiCheatDetection ac = ofg::detect_anticheat_game(entry);
+    if (!ac.detected || ofg::is_anticheat_game_allowed(st->settings, entry.exe_name)) {
+        return true;
+    }
+
+    const std::wstring target_label = !entry.title.empty() ? entry.title : entry.exe_name;
+    const std::wstring exe_label = !entry.exe_name.empty() ? entry.exe_name : target_label;
+    const std::wstring ac_name = utf8_to_wide(ac.anticheat_name);
+    st->last_error.clear();
+    st->info_notice = L"Blocked " + target_label + L" (" + ac_name + L") \u00B7 Allow per-game in Settings.";
+    update_status_text(st);
+
+    if (!st->self_test_mode) {
+        constexpr int kBtnOpenSettings = 101;
+        constexpr int kBtnCancel = 102;
+        TASKDIALOG_BUTTON buttons[2]{
+            {kBtnOpenSettings, L"Open Settings..."},
+            {kBtnCancel, L"Cancel"},
+        };
+        std::wstring main_inst = L"Cannot attach to " + target_label + L" (" + ac_name + L")";
+        std::wstring content =
+            L"Attaching to games protected by kernel anti-cheat (" + ac_name +
+            L") is blocked by default.\n\n"
+            L"Although OpenFrameGen uses out-of-process capture with no DLL injection or OpenProcess, "
+            L"kernel drivers can still flag, block, or penalize topmost overlays and screen capture, "
+            L"and generated frames add latency.\n\n"
+            L"To allow attaching to " + exe_label +
+            L" at your own risk, open Settings and add this game to the per-game allowlist.";
+        TASKDIALOGCONFIG tdc{};
+        tdc.cbSize = sizeof(tdc);
+        tdc.hwndParent = st->hwnd;
+        tdc.hInstance = st->hinst;
+        tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS;
+        tdc.pszMainIcon = TD_WARNING_ICON;
+        tdc.pszWindowTitle = L"OpenFrameGen \u2014 Anti-Cheat Protection";
+        tdc.pszMainInstruction = main_inst.c_str();
+        tdc.pszContent = content.c_str();
+        tdc.pButtons = buttons;
+        tdc.cButtons = 2;
+        tdc.nDefaultButton = kBtnCancel;
+
+        int clicked = kBtnCancel;
+        if (SUCCEEDED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr)) && clicked == kBtnOpenSettings) {
+            open_settings_dialog(st, wide_to_utf8(entry.exe_name));
+        }
+    }
+    return false;
+}
+
 void show_tray_menu(GuiState* st) {
     POINT pt{};
     GetCursorPos(&pt);
@@ -926,6 +1039,11 @@ void show_tray_menu(GuiState* st) {
     AppendMenuW(
         menu, MF_STRING, kTrayCmdToggle,
         st->session_running.load() ? L"Stop Frame Generation" : L"Start Frame Generation");
+    AppendMenuW(
+        menu,
+        MF_STRING | (st->session_running.load() ? MF_GRAYED : MF_ENABLED),
+        kTrayCmdSettings,
+        L"Settings...");
     AppendMenuW(menu, MF_STRING, kTrayCmdCheckUpdates, L"Check for Updates...");
     AppendMenuW(
         menu,
@@ -985,6 +1103,9 @@ void handle_start_click(GuiState* st) {
         update_status_text(st);
         return;
     }
+    if (!confirm_or_block_anticheat_target(st, target)) {
+        return;
+    }
     start_session_for_hwnd(st, target);
 }
 
@@ -1005,7 +1126,8 @@ void draw_owner_button(const GuiState* st, const DRAWITEMSTRUCT* dis) {
     const bool focused = (dis->itemState & ODS_FOCUS) != 0;
 
     // Parent card or canvas background behind rounded corners
-    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTestModeBtn || id == kIdUpdatesBtn || id == kIdTrayBtn)
+    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTestModeBtn || id == kIdSettingsBtn ||
+                          id == kIdUpdatesBtn || id == kIdTrayBtn)
         ? st->theme.bg_canvas
         : st->theme.bg_card;
     HBRUSH pbr = CreateSolidBrush(parent_bg);
@@ -1397,10 +1519,24 @@ void try_auto_attach(GuiState* st) {
     if (!st || st->session_running.load() || st->auto_attach_suppressed.load()) {
         return;
     }
+    if (st->settings_window && st->settings_window->is_open()) {
+        return;
+    }
     const auto s = read_settings_from_ui(st);
     if (!s.auto_attach) {
         return;
     }
+
+    const auto running_exes = ofg::snapshot_running_exe_names();
+    const auto game_paths = ofg::query_registered_game_paths();
+
+    auto is_blocked_anticheat = [&](const ofg::WindowEntry& entry, ofg::AntiCheatDetection& out_ac) -> bool {
+        out_ac = ofg::detect_anticheat_game(entry, running_exes, game_paths);
+        if (!out_ac.detected) {
+            return false;
+        }
+        return !ofg::is_anticheat_game_allowed(s, entry.exe_name);
+    };
 
     auto attach_with_optional_profile = [&](const ofg::WindowEntry& entry) {
         const std::string title_u8 = wide_to_utf8(entry.title);
@@ -1419,6 +1555,13 @@ void try_auto_attach(GuiState* st) {
         if (match) {
             ofg::WindowEntry entry{};
             if (ofg::get_capturable_window_entry(match, entry)) {
+                ofg::AntiCheatDetection ac{};
+                if (is_blocked_anticheat(entry, ac)) {
+                    const std::wstring label = !entry.title.empty() ? entry.title : entry.exe_name;
+                    st->info_notice = L"Auto-attach skipped " + label + L" (" + utf8_to_wide(ac.anticheat_name) + L") \u00B7 Allow per-game in Settings";
+                    update_status_text(st);
+                    return;
+                }
                 attach_with_optional_profile(entry);
             } else {
                 start_session_for_hwnd(st, match);
@@ -1434,21 +1577,22 @@ void try_auto_attach(GuiState* st) {
         !ofg::is_excluded_non_game_window(fg_entry.hwnd, fg_entry.exe_name)) {
         const std::string title_u8 = wide_to_utf8(fg_entry.title);
         const std::string exe_u8 = wide_to_utf8(fg_entry.exe_name);
-        if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
+        const bool has_prof = ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr;
+        const LONG fg_w = fg_entry.bounds.right - fg_entry.bounds.left;
+        const LONG fg_h = fg_entry.bounds.bottom - fg_entry.bounds.top;
+        const bool is_detected_game = s.auto_detect_games && (fg_w >= 320 && fg_h >= 240) &&
+            (is_registered_game_exe(st, fg_entry.exe_name) || fg_entry.is_borderless_fullscreen || ofg::is_d3d_fullscreen_active());
+
+        if (has_prof || is_detected_game) {
+            ofg::AntiCheatDetection ac{};
+            if (is_blocked_anticheat(fg_entry, ac)) {
+                const std::wstring label = !fg_entry.title.empty() ? fg_entry.title : fg_entry.exe_name;
+                st->info_notice = L"Auto-attach skipped " + label + L" (" + utf8_to_wide(ac.anticheat_name) + L") \u00B7 Allow per-game in Settings";
+                update_status_text(st);
+                return;
+            }
             attach_with_optional_profile(fg_entry);
             return;
-        }
-        if (s.auto_detect_games) {
-            const LONG fg_w = fg_entry.bounds.right - fg_entry.bounds.left;
-            const LONG fg_h = fg_entry.bounds.bottom - fg_entry.bounds.top;
-            if (fg_w >= 320 && fg_h >= 240) {
-                const bool known_game = is_registered_game_exe(st, fg_entry.exe_name);
-                const bool borderless_or_d3d = fg_entry.is_borderless_fullscreen || ofg::is_d3d_fullscreen_active();
-                if (known_game || borderless_or_d3d) {
-                    attach_with_optional_profile(fg_entry);
-                    return;
-                }
-            }
         }
     }
 
@@ -1460,6 +1604,10 @@ void try_auto_attach(GuiState* st) {
             const std::string title_u8 = wide_to_utf8(w.title);
             const std::string exe_u8 = wide_to_utf8(w.exe_name);
             if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
+                ofg::AntiCheatDetection ac{};
+                if (is_blocked_anticheat(w, ac)) {
+                    continue;
+                }
                 attach_with_optional_profile(w);
                 return;
             }
@@ -1479,6 +1627,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (tw) {
                 ShowWindow(tw, SW_SHOW);
                 ShowWindow(tw, SW_RESTORE);
+            }
+        }
+        if (st && st->settings_window && st->settings_window->is_open()) {
+            HWND sw = st->settings_window->hwnd();
+            if (sw) {
+                ShowWindow(sw, SW_SHOW);
+                ShowWindow(sw, SW_RESTORE);
             }
         }
         return 0;
@@ -1586,11 +1741,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mk(L"STATIC", L"Tip: Cap games at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) in Borderless Windowed.", SS_LEFT | SS_NOPREFIX, 0, 30, 424, 518, 16, 0, 3);
 
         // Action Row
-        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 228, 38, kIdStartStopBtn, true);
-        st->btn_test_mode = mk_owner_btn(L"Test & Tune...", 252, 458, 110, 38, kIdTestModeBtn);
-        st->btn_updates = mk_owner_btn(L"Updates", 370, 458, 82, 38, kIdUpdatesBtn);
-        st->btn_tray = mk_owner_btn(L"Hide to Tray", 460, 458, 104, 38, kIdTrayBtn);
+        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 192, 38, kIdStartStopBtn, true);
+        st->btn_test_mode = mk_owner_btn(L"Test & Tune...", 214, 458, 96, 38, kIdTestModeBtn);
+        st->btn_settings = mk_owner_btn(L"Settings...", 316, 458, 80, 38, kIdSettingsBtn);
+        st->btn_updates = mk_owner_btn(L"Updates", 402, 458, 68, 38, kIdUpdatesBtn);
+        st->btn_tray = mk_owner_btn(L"Hide to Tray", 476, 458, 88, 38, kIdTrayBtn);
         st->test_window = std::make_unique<TestWindow>();
+        st->settings_window = std::make_unique<SettingsWindow>();
 
         // Status Bar Label (next to painted indicator dot)
         st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 44, 515, 508, 28, kIdStatusLbl);
@@ -1693,6 +1850,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             apply_theme_to_window_and_children(st);
             if (st->test_window && st->test_window->is_open()) {
                 st->test_window->refresh_theme();
+            }
+            if (st->settings_window && st->settings_window->is_open()) {
+                st->settings_window->refresh_theme();
             }
         }
         break;
@@ -1892,6 +2052,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     },
                     st->self_test_mode);
             }
+        } else if (id == kIdSettingsBtn && code == BN_CLICKED) {
+            open_settings_dialog(st);
         } else if (id == kIdUpdatesBtn && code == BN_CLICKED) {
             start_update_check(st, true);
         } else if (id == kIdTrayBtn && code == BN_CLICKED) {
@@ -1902,6 +2064,10 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetForegroundWindow(hwnd);
         } else if (id == kTrayCmdToggle) {
             handle_start_click(st);
+        } else if (id == kTrayCmdSettings) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            open_settings_dialog(st);
         } else if (id == kTrayCmdCheckUpdates) {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -2047,7 +2213,49 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 (read_settings_from_ui(st).target_fps_mode == "180");
             apply_settings_to_ui(st, st->settings);
 
+            bool settings_wnd_ok = false;
+            if (st->settings_window) {
+                const auto initial_ac = st->settings.allowed_anticheat_games;
+                auto on_settings_self_test_save = [st](const ofg::UserSettings& updated) {
+                    st->settings = updated;
+                    apply_settings_to_ui(st, st->settings);
+                };
+                if (st->settings_window->open(
+                        hwnd, st->hinst, st->app_icon, st->settings, on_settings_self_test_save, true, "GenshinImpact.exe")) {
+                    const bool state_ok = st->settings_window->verify_self_test_state();
+                    const bool prefill_ok = (st->settings_window->current_anticheat_input_for_test() == "GenshinImpact.exe");
+                    const bool default_empty_ok = (st->settings_window->allowed_anticheat_count() == 0) &&
+                                                  !st->settings_window->is_remove_enabled_for_test();
+                    const bool invalid_rejected_ok =
+                        !st->settings_window->add_allowed_anticheat_for_test("*") &&
+                        !st->settings_window->add_allowed_anticheat_for_test("") &&
+                        !st->settings_window->add_allowed_anticheat_for_test("C:\\bad.exe") &&
+                        (st->settings_window->allowed_anticheat_count() == 0);
+                    const bool added_genshin_ok =
+                        st->settings_window->add_allowed_anticheat_for_test("GenshinImpact.exe") &&
+                        st->settings_window->add_allowed_anticheat_for_test("VALORANT-Win64-Shipping.exe") &&
+                        (st->settings_window->allowed_anticheat_count() == 2) &&
+                        st->settings_window->is_anticheat_allowed_for_test("GenshinImpact.exe") &&
+                        st->settings_window->is_anticheat_allowed_for_test("VALORANT-Win64-Shipping.exe");
+                    const bool removed_val_ok =
+                        st->settings_window->remove_allowed_anticheat_for_test("VALORANT-Win64-Shipping.exe") &&
+                        (st->settings_window->allowed_anticheat_count() == 1) &&
+                        !st->settings_window->is_anticheat_allowed_for_test("VALORANT-Win64-Shipping.exe") &&
+                        !st->settings_window->is_remove_enabled_for_test();
+                    st->settings_window->save_and_close_for_test();
+                    const bool saved_per_game_ok =
+                        ofg::is_anticheat_game_allowed(st->settings, "GenshinImpact.exe") &&
+                        !ofg::is_anticheat_game_allowed(st->settings, "VALORANT-Win64-Shipping.exe") &&
+                        (st->settings.allowed_anticheat_games.size() == 1);
+                    st->settings.allowed_anticheat_games = initial_ac;
+                    apply_settings_to_ui(st, st->settings);
+                    settings_wnd_ok = state_ok && prefill_ok && default_empty_ok &&
+                                      invalid_rejected_ok && added_genshin_ok &&
+                                      removed_val_ok && saved_per_game_ok;
+                }
+            }
             st->self_test_ok = test_wnd_ok &&
+                               settings_wnd_ok &&
                                test_apply_roundtrip_ok &&
                                invalid_fps_rejected &&
                                valid_custom_edit_ok &&
@@ -2068,7 +2276,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             update_status_text(st);
             const bool test_open = (st->test_window && st->test_window->is_open());
-            if (!st->session_running.load() && !test_open) {
+            const bool settings_open = (st->settings_window && st->settings_window->is_open());
+            if (!st->session_running.load() && !test_open && !settings_open) {
                 if ((st->poll_ticks % 20) == 0 && st->settings.auto_attach && st->settings.auto_detect_games) {
                     st->registered_game_exes = ofg::query_registered_game_exes();
                 }
@@ -2088,6 +2297,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (st->test_window) {
                 st->test_window->close();
+            }
+            if (st->settings_window) {
+                st->settings_window->close();
             }
             stop_active_session(st, true);
             KillTimer(hwnd, kTimerPoll);
@@ -2226,6 +2438,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
             !state.settings.vrr_clamp ||
             !state.settings.show_fps_overlay ||
             !state.settings.start_minimized ||
+            !state.settings.allowed_anticheat_games.empty() ||
             !matched || matched->target_fps_mode != "165" ||
             !mult_ok || !q_ok) {
             if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
@@ -2284,6 +2497,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        HWND sw = state.settings_window ? state.settings_window->hwnd() : nullptr;
+        if (sw && IsDialogMessageW(sw, &msg)) {
+            continue;
+        }
         HWND tw = state.test_window ? state.test_window->hwnd() : nullptr;
         if (tw && IsDialogMessageW(tw, &msg)) {
             continue;

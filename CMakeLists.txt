@@ -186,6 +186,7 @@ target_link_libraries(open-framegen PRIVATE ofg_core winhttp bcrypt shell32)
 
 add_executable(OpenFrameGen WIN32
     src/gui/gui_main.cpp
+    src/gui/settings_window.cpp
     src/gui/test_window.cpp
     src/app/updater.cpp
     src/app/window_finder.cpp

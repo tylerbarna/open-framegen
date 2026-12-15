@@ -35,6 +35,7 @@ struct UserSettings {
     bool allow_tearing = false;
     bool auto_attach = false;
     bool auto_detect_games = true;
+    std::vector<std::string> allowed_anticheat_games;
     bool show_fps_overlay = false;
     bool start_minimized = false;
     bool check_updates_on_startup = false;
@@ -90,5 +91,12 @@ ShaderParamsConfig resolve_shader_params(const std::string& hud_strength, const 
 
 // Updates hud_strength ("standard"/"strong"/"off"/"custom") and stored shader_params cleanly.
 void apply_shader_params_to_settings(UserSettings& s, const ShaderParamsConfig& params);
+
+// Per-game kernel anti-cheat allowlist helpers (exact executable filenames only; no wildcards/paths).
+std::string normalize_anticheat_exe(const std::string& exe_name);
+bool is_anticheat_game_allowed(const UserSettings& s, const std::string& exe_name);
+bool is_anticheat_game_allowed(const UserSettings& s, const std::wstring& exe_name);
+bool add_allowed_anticheat_game(UserSettings& s, const std::string& exe_name);
+bool remove_allowed_anticheat_game(UserSettings& s, const std::string& exe_name);
 
 } // namespace ofg

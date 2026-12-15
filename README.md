@@ -10,7 +10,7 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
 
 ## Key Features
 
-- **Anti-Cheat Safe by Construction:** Never opens target process handles (`OpenProcess`), never reads/writes target memory, and never injects DLLs or kernel drivers. Executable matching uses read-only OS process table snapshots (`CreateToolhelp32Snapshot`).
+- **Zero Process Touch (Out-of-Process):** Never opens target process handles (`OpenProcess`), never reads/writes target memory, and never injects DLLs or kernel drivers. Executable matching uses read-only OS process table snapshots (`CreateToolhelp32Snapshot`).
 - **Broad GPU Support (NVIDIA, AMD, Intel):**
   - **Universal HLSL `cs_5_0` Compute Pipeline** for AMD Radeon / RDNA APUs (ROG Ally, desktop RX series), Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
   - **Optional NVIDIA `NVOFA` Hardware Acceleration** dynamically loads driver-resident `nvofapi64.dll` on supported RTX GPUs (`~0.035 ms` flow pass at `1440p` on RTX 2080).
@@ -55,7 +55,8 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
    - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**.
    - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
-   - Click **Updates** (or **Check for Updates...** / **Check for Updates on Startup** in the tray menu) to check for newer releases and install SHA-256-verified updates.
+   - Click **Settings...** to configure game auto-detection, startup update checks, tray startup, and per-game kernel anti-cheat allowlist overrides (if desired at your own risk).
+   - Click **Updates** (or **Check for Updates...** in the tray menu) to check for newer releases and install SHA-256-verified updates.
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
@@ -98,7 +99,7 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 ## GPU & Handheld Compatibility
 
-> **Note:** Only **NVIDIA GeForce RTX 2080** (plus CI `WARP`) has been verified on physical hardware so far. Other entries below reflect implemented code paths awaiting community verification—please share test results via a [GPU Compatibility Report](.github/ISSUE_TEMPLATE/gpu_compatibility.md).
+> **Note:** Only **NVIDIA GeForce RTX 2080** (plus CI `WARP`) has been verified on physical hardware so far. Other entries below reflect implemented code paths awaiting community verification; please share test results via a [GPU Compatibility Report](.github/ISSUE_TEMPLATE/gpu_compatibility.md).
 
 | Hardware Class | Motion Engine | Default `Auto` Quality | Verification Status |
 | :--- | :--- | :--- | :--- |
@@ -166,6 +167,26 @@ bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay 
 - [**Linux Porting Roadmap**](docs/LINUX_ROADMAP.md): Planned PipeWire + Vulkan compute + Wayland/Gamescope architecture (`open-framegen` currently targets Windows 10/11 D3D11).
 - [**Changelog**](CHANGELOG.md): Versioned release notes.
 - [**Contributing**](CONTRIBUTING.md) & [**Security Policy**](SECURITY.md).
+
+## Anti-Cheat Compatibility & Disclaimer
+
+### Kernel Anti-Cheat & Competitive Multiplayer Games
+Although `open-framegen` operates entirely out-of-process (`Windows.Graphics.Capture` / `IDXGIOutputDuplication`) without `OpenProcess`, memory modification, or DLL injection, **kernel-level anti-cheat drivers operate at the OS level and can still flag, block, or penalize unsigned topmost transparent overlays (`WS_EX_TOPMOST | WS_EX_TRANSPARENT`) and continuous screen capture**. Furthermore, generated frames add display latency and can be prohibited under competitive fair-play rules.
+
+**By default, `open-framegen` refuses to attach to games detected as using kernel anti-cheat** (both manually and via **Auto-attach**). This includes known protected titles as well as games whose install folders or active session helpers indicate:
+- **Riot Vanguard** (*Valorant*, *League of Legends*)
+- **FACEIT Anti-Cheat / ESEA** (*Counter-Strike 2* third-party competitive clients)
+- **RICOCHET** (*Call of Duty*)
+- **EA Javelin** (*Apex Legends*, *Battlefield*, *EA Sports FC*)
+- **BattlEye** (*Rainbow Six Siege*, *Escape from Tarkov*, *Destiny 2*)
+- **Easy Anti-Cheat** (*Fortnite*, *Rust*)
+- **Zakynthos** (*PUBG: Battlegrounds*)
+- **nProtect GameGuard** / **Anti-Cheat Expert (ACE)** / **HoYoProtect** (*Genshin Impact*, *Honkai: Star Rail*, *Zenless Zone Zero*)
+
+We advise **against** enabling frame generation for protected multiplayer titles. If you choose to override this safeguard anyway, you must explicitly open **Settings...**, add the specific game executable to the **per-game kernel anti-cheat allowlist**, and acknowledge the risk warning (or pass `--allow-anticheat` on the CLI for a single run). Review each game's Terms of Service before doing so.
+
+### Disclaimer (Use at Your Own Risk)
+`open-framegen` is provided **"as is"**, without warranty of any kind, express or implied, as set forth in the [MIT License](LICENSE). **You use this software solely at your own risk.** The authors, maintainers, and contributors assume no responsibility or liability for any hardware, GPU, display, driver, or system issues or damage, data loss, Terms of Service violations, or account restrictions, suspensions, or bans resulting from your use of `open-framegen`.
 
 ## License
 

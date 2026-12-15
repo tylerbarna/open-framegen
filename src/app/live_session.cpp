@@ -135,6 +135,18 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         throw std::runtime_error("Target HWND is invalid or closed");
     }
 
+    if (!opts.allow_anticheat) {
+        WindowEntry target_entry{};
+        if (resolve_window_process_entry(opts.target_hwnd, target_entry)) {
+            const AntiCheatDetection ac = detect_anticheat_game(target_entry);
+            if (ac.detected) {
+                throw std::runtime_error(
+                    "Blocked attaching to kernel anti-cheat game (" + ac.anticheat_name +
+                    "). Allow this game in Settings or pass --allow-anticheat at your own risk.");
+            }
+        }
+    }
+
     RECT cur_bounds{};
     if (!get_window_capture_bounds(opts.target_hwnd, cur_bounds)) {
         throw std::runtime_error("Target window is minimized or has invalid bounds");

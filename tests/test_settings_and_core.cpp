@@ -61,7 +61,8 @@ int main() {
         std::filesystem::remove(p, ec);
 
         ofg::UserSettings s{};
-        ASSERT_TRUE(s.target_fps_mode == "auto" && s.window_filter.empty(), "clean first-run defaults");
+        ASSERT_TRUE(s.target_fps_mode == "auto" && s.window_filter.empty() && s.allowed_anticheat_games.empty(),
+                    "clean first-run defaults (no anti-cheat games allowed)");
         s.window_filter = "Game \"Alpha\" \\ Test";
         s.target_fps_mode = "2.5x";
         s.backend = "hlsl";
@@ -72,6 +73,14 @@ int main() {
         s.allow_tearing = true;
         s.auto_attach = true;
         s.auto_detect_games = false;
+        ASSERT_TRUE(ofg::add_allowed_anticheat_game(s, "GenshinImpact.exe"), "add valid anti-cheat game");
+        ASSERT_TRUE(ofg::add_allowed_anticheat_game(s, "GENSHINIMPACT.EXE") && s.allowed_anticheat_games.size() == 1,
+                    "deduplicate anti-cheat game case-insensitively");
+        ASSERT_TRUE(!ofg::add_allowed_anticheat_game(s, ""), "reject empty anti-cheat exe");
+        ASSERT_TRUE(!ofg::add_allowed_anticheat_game(s, "*"), "reject wildcard anti-cheat exe");
+        ASSERT_TRUE(!ofg::add_allowed_anticheat_game(s, "*.exe"), "reject *.exe anti-cheat pattern");
+        ASSERT_TRUE(!ofg::add_allowed_anticheat_game(s, "C:\\Games\\GenshinImpact.exe"), "reject path in anti-cheat exe");
+        ASSERT_TRUE(!ofg::add_allowed_anticheat_game(s, "Genshin Impact"), "reject non-exe title in anti-cheat allowlist");
         s.show_fps_overlay = true;
         s.start_minimized = true;
         s.check_updates_on_startup = true;
@@ -102,6 +111,17 @@ int main() {
         ASSERT_TRUE(loaded.quality == "balanced", "quality roundtrip");
         ASSERT_TRUE(loaded.adapter == "Sample GPU Adapter", "adapter roundtrip");
         ASSERT_TRUE(loaded.vrr_clamp && loaded.allow_tearing && loaded.auto_attach && !loaded.auto_detect_games, "bool flags roundtrip");
+        ASSERT_TRUE(loaded.allowed_anticheat_games.size() == 1 && loaded.allowed_anticheat_games[0] == "genshinimpact.exe",
+                    "per-game anti-cheat allowlist roundtrip");
+        ASSERT_TRUE(ofg::is_anticheat_game_allowed(loaded, "GenshinImpact.exe") &&
+                    ofg::is_anticheat_game_allowed(loaded, L"GENSHINIMPACT.EXE"),
+                    "per-game anti-cheat allowlist matches allowed exe");
+        ASSERT_TRUE(!ofg::is_anticheat_game_allowed(loaded, "VALORANT-Win64-Shipping.exe"),
+                    "per-game anti-cheat allowlist does not allow unrelated games");
+        ASSERT_TRUE(ofg::remove_allowed_anticheat_game(loaded, "GENSHINIMPACT.EXE") &&
+                    loaded.allowed_anticheat_games.empty(),
+                    "remove_allowed_anticheat_game removes normalized entry");
+        ASSERT_TRUE(ofg::add_allowed_anticheat_game(loaded, "GenshinImpact.exe"), "restore allowed game for remaining assertions");
         ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized && loaded.check_updates_on_startup, "hud/minimized/updates flags roundtrip");
         ASSERT_TRUE(loaded.profiles.size() == 2, "profiles count");
 
@@ -127,16 +147,22 @@ int main() {
         ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "SAMPLE_GAME.EXE") != nullptr, "find_profile_by_query matches exe_name");
         ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "specific") != nullptr, "find_profile_by_query matches name");
 
-        // Invalid target_fps_mode on disk falls back safely to auto
+        // Invalid target_fps_mode on disk falls back safely to auto, and legacy blanket / wildcard anti-cheat keys are ignored
         {
             std::filesystem::path bad_p = std::filesystem::path(tmp) / L"ofg_test_bad_fps.json";
             {
                 std::ofstream ofs(bad_p, std::ios::trunc);
-                ofs << R"({"target_fps_mode":"not_a_rate","window_filter":"MyGame"})";
+                ofs << R"({"target_fps_mode":"not_a_rate","window_filter":"MyGame","allow_anticheat_attach":true,"allowed_anticheat_games":["*","C:\\evil.exe","YuanShen.exe"]})";
             }
             const ofg::UserSettings sanitized = ofg::load_user_settings(bad_p);
             std::filesystem::remove(bad_p, ec);
             ASSERT_TRUE(sanitized.target_fps_mode == "auto", "invalid target_fps_mode on disk resets to auto");
+            ASSERT_TRUE(sanitized.allowed_anticheat_games.size() == 1 && sanitized.allowed_anticheat_games[0] == "yuanshen.exe",
+                        "wildcard/path entries rejected and legacy blanket flag ignored");
+            ASSERT_TRUE(!ofg::is_anticheat_game_allowed(sanitized, "VALORANT-Win64-Shipping.exe") &&
+                        !ofg::is_anticheat_game_allowed(sanitized, "GenshinImpact.exe") &&
+                        ofg::is_anticheat_game_allowed(sanitized, "YuanShen.exe"),
+                        "per-game allowlist enforces exact executable match");
         }
 
         ASSERT_TRUE(ofg::remove_profile(loaded, "Specific"), "remove_profile");
@@ -168,6 +194,16 @@ int main() {
         const auto merged = ofg::merged_profiles(u, comm);
         const auto* m = ofg::find_matching_profile_in_list(merged, "ofg-test-target-window", "ofg-test-target.exe");
         ASSERT_TRUE(m != nullptr && !m->is_community && m->target_fps_mode == "240", "user profile overrides community profile");
+
+        // Community profile JSON cannot grant anti-cheat opt-in for new users
+        ofg::WindowProfile ac_comm{};
+        const std::string crafted_comm = R"({"name":"Protected","window_filter":"Genshin Impact","exe_name":"GenshinImpact.exe","allow_anticheat":true,"allowed_anticheat_games":["genshinimpact.exe"]})";
+        ASSERT_TRUE(ofg::parse_profile_json(crafted_comm, ac_comm), "crafted community profile parses");
+        ofg::UserSettings clean_user{};
+        ofg::apply_profile_to_settings(clean_user, ac_comm);
+        ASSERT_TRUE(clean_user.allowed_anticheat_games.empty() &&
+                    !ofg::is_anticheat_game_allowed(clean_user, "GenshinImpact.exe"),
+                    "community profile never grants anti-cheat opt-in");
     }
 
     // 3. LiveSessionController::reset resets public counters
@@ -380,6 +416,148 @@ int main() {
         const auto pref_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"}, {}, L"Notepad");
         ASSERT_TRUE(pref_sel.recommended_index == 0 && pref_sel.candidates[0].exe_name == L"notepad.exe",
                     "explicit preferred_filter promotes matching candidate");
+
+        // Anti-cheat detection & default attach blocking
+        {
+            const ofg::WindowEntry val{nullptr, 10, L"VALORANT-Win64-Shipping.exe", L"VALORANT  ", {0, 0, 2560, 1440}, true};
+            const auto ac_val = ofg::detect_anticheat_game(val, {});
+            ASSERT_TRUE(ac_val.detected && ac_val.anticheat_name == "Riot Vanguard", "Valorant detected as Riot Vanguard");
+
+            const ofg::WindowEntry fn{nullptr, 11, L"FortniteClient-Win64-Shipping.exe", L"Fortnite  ", {0, 0, 1920, 1080}, true};
+            const auto ac_fn = ofg::detect_anticheat_game(fn, {});
+            ASSERT_TRUE(ac_fn.detected && ac_fn.anticheat_name == "Easy Anti-Cheat", "Fortnite detected as Easy Anti-Cheat");
+
+            const ofg::WindowEntry cod{nullptr, 12, L"cod.exe", L"Call of Duty", {0, 0, 1920, 1080}, true};
+            ASSERT_TRUE(ofg::detect_anticheat_game(cod, {}).detected, "Call of Duty detected");
+
+            const ofg::WindowEntry apex{nullptr, 13, L"r5apex.exe", L"Apex Legends", {0, 0, 1920, 1080}, true};
+            ASSERT_TRUE(ofg::detect_anticheat_game(apex, {}).detected, "Apex Legends detected");
+
+            const ofg::WindowEntry r6{nullptr, 14, L"RainbowSix.exe", L"Rainbow Six", {0, 0, 1920, 1080}, true};
+            ASSERT_TRUE(ofg::detect_anticheat_game(r6, {}).detected, "Rainbow Six detected");
+
+            const ofg::WindowEntry hd2{nullptr, 15, L"helldivers2.exe", L"HELLDIVERS 2", {0, 0, 1920, 1080}, true};
+            ASSERT_TRUE(ofg::detect_anticheat_game(hd2, {}).detected, "Helldivers 2 detected");
+
+            const ofg::WindowEntry genshin{nullptr, 25, L"GenshinImpact.exe", L"Genshin Impact", {0, 0, 2560, 1440}, true};
+            const auto ac_genshin = ofg::detect_anticheat_game(genshin, {});
+            ASSERT_TRUE(ac_genshin.detected && ac_genshin.anticheat_name == "HoYoProtect Anti-Cheat",
+                        "GenshinImpact.exe detected as HoYoProtect Anti-Cheat");
+
+            const ofg::WindowEntry yuanshen{nullptr, 26, L"YuanShen.exe", L"YuanShen", {0, 0, 1920, 1080}, true};
+            const auto ac_yuanshen = ofg::detect_anticheat_game(yuanshen, {});
+            ASSERT_TRUE(ac_yuanshen.detected && ac_yuanshen.anticheat_name == "HoYoProtect Anti-Cheat",
+                        "YuanShen.exe detected as HoYoProtect Anti-Cheat");
+
+            // Titleless anti-cheat window still resolves & detects cleanly
+            const ofg::WindowEntry untitled_genshin{nullptr, 27, L"GenshinImpact.exe", L"", {0, 0, 1920, 1080}, false};
+            ASSERT_TRUE(ofg::detect_anticheat_game(untitled_genshin, {}).detected,
+                        "titleless GenshinImpact.exe detected");
+            ofg::WindowEntry invalid_entry{};
+            ASSERT_TRUE(!ofg::resolve_window_process_entry(nullptr, invalid_entry),
+                        "resolve_window_process_entry rejects null HWND");
+
+            const ofg::WindowEntry suffix_be{nullptr, 16, L"customgame_be.exe", L"Custom BE", {0, 0, 1280, 720}, false};
+            ASSERT_TRUE(ofg::detect_anticheat_game(suffix_be, {}).detected, "_be.exe heuristic detected");
+
+            const ofg::WindowEntry cs2{nullptr, 17, L"cs2.exe", L"Counter-Strike 2", {0, 0, 1920, 1080}, true};
+            ASSERT_TRUE(!ofg::detect_anticheat_game(cs2, {}).detected, "cs2.exe alone (VAC) not flagged as kernel anti-cheat");
+            ASSERT_TRUE(ofg::detect_anticheat_game(cs2, {L"faceitclient.exe"}).detected, "cs2.exe with FACEIT client flagged");
+            ASSERT_TRUE(ofg::detect_anticheat_game(cs2, {L"eseaclient.exe"}).detected, "cs2.exe with ESEA client flagged");
+
+            const ofg::WindowEntry test_tgt{nullptr, 18, L"ofg-test-target.exe", L"ofg-test-target-window", {0, 0, 640, 360}, false};
+            ASSERT_TRUE(!ofg::detect_anticheat_game(test_tgt, {L"easyanticheat_eos.exe"}).detected, "ofg-test-target never flagged");
+
+            // Game directory marker detection (via GameConfigStore path) & shared-root guard
+            wchar_t tmp[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, tmp);
+            const std::filesystem::path ac_root = std::filesystem::path(tmp) / L"ofg_ac_dir_test";
+            std::error_code ec;
+            std::filesystem::remove_all(ac_root, ec);
+
+            const std::filesystem::path game_exe = ac_root / L"MyGame" / L"Binaries" / L"Win64" / L"MyGame-Win64-Shipping.exe";
+            const std::filesystem::path eac_dir = ac_root / L"MyGame" / L"EasyAntiCheat";
+            std::filesystem::create_directories(game_exe.parent_path(), ec);
+            std::filesystem::create_directories(eac_dir, ec);
+            {
+                std::ofstream ofs(game_exe, std::ios::binary);
+                ofs << "stub";
+            }
+            {
+                std::ofstream ofs(eac_dir / L"EasyAntiCheat_EOS_Setup.exe", std::ios::binary);
+                ofs << "stub";
+            }
+            const ofg::WindowEntry dir_game{nullptr, 19, L"MyGame-Win64-Shipping.exe", L"MyGame", {0, 0, 1920, 1080}, false};
+            const auto dir_ac = ofg::detect_anticheat_game(dir_game, {}, {game_exe});
+            ASSERT_TRUE(dir_ac.detected && dir_ac.anticheat_name == "Easy Anti-Cheat", "game dir EAC marker detected");
+
+            const std::filesystem::path hoyo_dir = ac_root / L"HoyoGame";
+            const std::filesystem::path hoyo_exe = hoyo_dir / L"CustomClient.exe";
+            std::filesystem::create_directories(hoyo_dir, ec);
+            {
+                std::ofstream ofs(hoyo_exe, std::ios::binary);
+                ofs << "stub";
+            }
+            {
+                std::ofstream ofs(hoyo_dir / L"mhypbase.dll", std::ios::binary);
+                ofs << "stub";
+            }
+            const ofg::WindowEntry hoyo_win{nullptr, 28, L"CustomClient.exe", L"HoyoGame", {0, 0, 1920, 1080}, false};
+            const auto hoyo_ac = ofg::detect_anticheat_game(hoyo_win, {}, {hoyo_exe});
+            ASSERT_TRUE(hoyo_ac.detected && hoyo_ac.anticheat_name == "HoYoProtect Anti-Cheat",
+                        "game dir HoYoProtect mhypbase.dll marker detected");
+
+            // Shared library root ("common") must NOT leak BattlEye to unrelated sibling game
+            const std::filesystem::path shared_common = ac_root / L"common";
+            const std::filesystem::path safe_exe = shared_common / L"SafeGame.exe";
+            std::filesystem::create_directories(shared_common / L"BattlEye", ec);
+            {
+                std::ofstream ofs(safe_exe, std::ios::binary);
+                ofs << "stub";
+            }
+            const ofg::WindowEntry safe_win{nullptr, 20, L"SafeGame.exe", L"Safe Game", {0, 0, 1280, 720}, false};
+            ASSERT_TRUE(!ofg::detect_anticheat_game(safe_win, {}, {safe_exe}).detected, "shared common root does not false-positive");
+            std::filesystem::remove_all(ac_root, ec);
+
+            // Per-game ranking & recommendation blocking
+            std::vector<ofg::WindowEntry> ac_cands;
+            ac_cands.push_back(val);
+            ac_cands.push_back(genshin);
+            ac_cands.push_back(ofg::WindowEntry{nullptr, 21, L"notepad.exe", L"Notes", {0, 0, 800, 600}, false});
+
+            const auto blocked_sel = ofg::filter_and_rank_window_candidates(
+                ac_cands,
+                {L"valorant-win64-shipping.exe", L"genshinimpact.exe"},
+                {},
+                L"VALORANT",
+                {},
+                {},
+                {});
+            ASSERT_TRUE(blocked_sel.candidates.size() == 3, "all windows listed when blocked");
+            ASSERT_TRUE(blocked_sel.recommended_index == -1, "anti-cheat windows not recommended by default");
+            ASSERT_TRUE(blocked_sel.candidates[0].exe_name == L"notepad.exe", "non-anticheat window ranked above blocked anti-cheat");
+            ASSERT_TRUE(blocked_sel.candidate_anticheat[1].detected && blocked_sel.candidate_anticheat[2].detected,
+                        "candidate_anticheat metadata preserved");
+
+            ofg::UserSettings genshin_only{};
+            ofg::add_allowed_anticheat_game(genshin_only, "GenshinImpact.exe");
+            const auto per_game_sel = ofg::filter_and_rank_window_candidates(
+                ac_cands,
+                {L"valorant-win64-shipping.exe", L"genshinimpact.exe"},
+                {},
+                L"VALORANT",
+                [&](const ofg::WindowEntry& w) {
+                    return ofg::is_anticheat_game_allowed(genshin_only, w.exe_name);
+                },
+                {},
+                {});
+            ASSERT_TRUE(per_game_sel.recommended_index == 0 &&
+                        per_game_sel.candidates[0].exe_name == L"GenshinImpact.exe",
+                        "explicitly allowed anti-cheat game ranked & recommended");
+            ASSERT_TRUE(per_game_sel.candidates[1].exe_name == L"notepad.exe" &&
+                        per_game_sel.candidates[2].exe_name == L"VALORANT-Win64-Shipping.exe",
+                        "unallowed anti-cheat game stays blocked below non-anticheat windows");
+        }
     }
 
     // 9. Updater SemVer, release JSON parsing, trusted URL validation, and CNG SHA-256 verification
