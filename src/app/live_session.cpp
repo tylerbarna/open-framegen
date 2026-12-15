@@ -66,6 +66,15 @@ const char* backend_label(BackendKind b) {
     }
 }
 
+const char* quality_label(QualityPreset q) {
+    switch (q) {
+    case QualityPreset::Quality: return "Quality";
+    case QualityPreset::Balanced: return "Balanced";
+    case QualityPreset::Performance: return "Performance";
+    default: return "Auto";
+    }
+}
+
 struct WinEventSyncContext {
     HWND target_hwnd = nullptr;
     bool no_foreground_gate = false;
@@ -137,7 +146,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     }
 
     QpcClock clock;
-    D3D11Context d3d(cfg.force_warp);
+    D3D11Context d3d(cfg.force_warp, cfg.adapter_index, cfg.adapter_filter);
 
     OverlayWindow overlay;
     overlay.create(d3d.device(), d3d.factory(), cur_bounds, opts.allow_tearing);
@@ -146,7 +155,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd && !IsIconic(opts.target_hwnd));
     overlay.set_visible(initial_active);
 
-    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend);
+    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend, cfg.quality);
     interp.initialize(overlay.width(), overlay.height(), DXGI_FORMAT_B8G8R8A8_UNORM);
     interp.set_profiling_enabled(opts.profile_gpu);
     auto out_tex = interp.create_output_texture(overlay.width(), overlay.height());
@@ -189,6 +198,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     if (controller) {
         controller->attach_session(main_tid, stop_event);
         controller->set_backend_name(backend_label(interp.active_backend()));
+        controller->set_quality_name(quality_label(interp.active_quality()));
         controller->effective_target_hz.store(FramePacer::effective_target_fps(cfg.rate, 60.0));
         controller->overlay_paused.store(!initial_active);
     }
@@ -215,6 +225,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     LiveSessionStats stats{};
     stats.border_suppressed = capture->is_borderless_suppressed();
     stats.active_backend = backend_label(interp.active_backend());
+    stats.active_quality = quality_label(interp.active_quality());
     stats.active_capture = capture_name;
     std::vector<double> present_dts_ms;
     std::vector<double> analysis_times_ms;
@@ -325,6 +336,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     resize_pending.store(true);
                     if (controller) {
                         controller->set_backend_name(backend_label(interp.active_backend()));
+                        controller->set_quality_name(quality_label(interp.active_quality()));
                     }
                 }
 
@@ -333,6 +345,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 if (controller) {
                     controller->captured_frames.store(stats.captured_frames);
                     controller->set_backend_name(backend_label(interp.active_backend()));
+                    controller->set_quality_name(quality_label(interp.active_quality()));
                 }
                 if (opts.profile_gpu && interp.frame_count() >= 2) {
                     analysis_times_ms.push_back(interp.last_timings().analysis_total_ms());
@@ -631,6 +644,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     if (stop_event) CloseHandle(stop_event);
 
     stats.active_backend = backend_label(interp.active_backend());
+    stats.active_quality = quality_label(interp.active_quality());
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());
     stats.p50_present_dt_ms = percentile(present_dts_ms, 0.50);
     stats.p95_present_dt_ms = percentile(present_dts_ms, 0.95);

@@ -5,11 +5,6 @@
 #include "gpu/d3d11_context.h"
 #include "gpu/nvof_probe.h"
 
-#include <commctrl.h>
-#include <roapi.h>
-#include <shellapi.h>
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -18,7 +13,29 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <objidl.h>
+#include <roapi.h>
+#include <shellapi.h>
+#include <uxtheme.h>
+#include <windows.h>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#pragma warning(push)
+#pragma warning(disable : 4458)
+#include <gdiplus.h>
+#pragma warning(pop)
+
+#ifndef OFG_VERSION_STRING
+#define OFG_VERSION_STRING "0.2.0"
+#endif
 
 namespace {
 
@@ -46,6 +63,8 @@ constexpr int kIdSaveProfileBtn = 1015;
 constexpr int kIdDelProfileBtn = 1016;
 constexpr int kIdFpsOverlayChk = 1017;
 constexpr int kIdStartMinChk = 1018;
+constexpr int kIdQualityCombo = 1019;
+constexpr int kIdAdapterCombo = 1020;
 
 constexpr UINT kTrayCmdShow = 2001;
 constexpr UINT kTrayCmdToggle = 2002;
@@ -54,6 +73,171 @@ constexpr UINT kTrayCmdExit = 2003;
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
+
+struct ThemePalette {
+    bool dark = true;
+    COLORREF bg_canvas{};
+    COLORREF bg_card{};
+    COLORREF border_card{};
+    COLORREF bg_input{};
+    COLORREF border_input{};
+    COLORREF text_primary{};
+    COLORREF text_muted{};
+    COLORREF pill_bg{};
+    COLORREF pill_border{};
+    COLORREF btn_sec_bg{};
+    COLORREF btn_sec_hover{};
+    COLORREF btn_sec_press{};
+    COLORREF btn_sec_border{};
+    COLORREF btn_pri_bg{};
+    COLORREF btn_pri_hover{};
+    COLORREF btn_pri_press{};
+    COLORREF btn_stop_bg{};
+    COLORREF btn_stop_hover{};
+    COLORREF btn_stop_press{};
+    COLORREF toggle_off_bg{};
+    COLORREF toggle_off_border{};
+    COLORREF toggle_thumb{};
+    COLORREF status_idle{};
+    COLORREF status_armed{};
+    COLORREF status_active{};
+    COLORREF status_error{};
+};
+
+ThemePalette make_palette(bool dark) {
+    ThemePalette p{};
+    p.dark = dark;
+    if (dark) {
+        p.bg_canvas = RGB(24, 26, 31);
+        p.bg_card = RGB(33, 36, 43);
+        p.border_card = RGB(50, 55, 67);
+        p.bg_input = RGB(25, 28, 34);
+        p.border_input = RGB(62, 68, 82);
+        p.text_primary = RGB(242, 244, 248);
+        p.text_muted = RGB(154, 162, 177);
+        p.pill_bg = RGB(38, 43, 52);
+        p.pill_border = RGB(58, 65, 79);
+        p.btn_sec_bg = RGB(45, 49, 59);
+        p.btn_sec_hover = RGB(56, 61, 73);
+        p.btn_sec_press = RGB(37, 40, 48);
+        p.btn_sec_border = RGB(69, 75, 90);
+        p.btn_pri_bg = RGB(15, 108, 189);
+        p.btn_pri_hover = RGB(23, 122, 209);
+        p.btn_pri_press = RGB(12, 90, 160);
+        p.btn_stop_bg = RGB(185, 38, 38);
+        p.btn_stop_hover = RGB(207, 48, 48);
+        p.btn_stop_press = RGB(154, 30, 30);
+        p.toggle_off_bg = RGB(42, 46, 56);
+        p.toggle_off_border = RGB(94, 102, 118);
+        p.toggle_thumb = RGB(235, 238, 244);
+        p.status_idle = RGB(120, 129, 145);
+        p.status_armed = RGB(240, 173, 46);
+        p.status_active = RGB(46, 204, 113);
+        p.status_error = RGB(235, 87, 87);
+    } else {
+        p.bg_canvas = RGB(243, 245, 248);
+        p.bg_card = RGB(255, 255, 255);
+        p.border_card = RGB(224, 229, 236);
+        p.bg_input = RGB(255, 255, 255);
+        p.border_input = RGB(196, 203, 214);
+        p.text_primary = RGB(24, 27, 33);
+        p.text_muted = RGB(96, 105, 120);
+        p.pill_bg = RGB(235, 239, 245);
+        p.pill_border = RGB(214, 220, 230);
+        p.btn_sec_bg = RGB(243, 245, 248);
+        p.btn_sec_hover = RGB(232, 236, 242);
+        p.btn_sec_press = RGB(220, 226, 234);
+        p.btn_sec_border = RGB(204, 211, 222);
+        p.btn_pri_bg = RGB(0, 103, 192);
+        p.btn_pri_hover = RGB(0, 117, 214);
+        p.btn_pri_press = RGB(0, 88, 166);
+        p.btn_stop_bg = RGB(196, 43, 28);
+        p.btn_stop_hover = RGB(214, 52, 36);
+        p.btn_stop_press = RGB(168, 35, 22);
+        p.toggle_off_bg = RGB(224, 228, 235);
+        p.toggle_off_border = RGB(140, 148, 162);
+        p.toggle_thumb = RGB(255, 255, 255);
+        p.status_idle = RGB(130, 138, 152);
+        p.status_armed = RGB(217, 130, 15);
+        p.status_active = RGB(16, 156, 78);
+        p.status_error = RGB(204, 41, 41);
+    }
+    return p;
+}
+
+bool query_system_prefers_dark() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0,
+            KEY_READ,
+            &hk) == ERROR_SUCCESS) {
+        DWORD val = 1;
+        DWORD sz = sizeof(val);
+        LSTATUS st = RegQueryValueExW(hk, L"AppsUseLightTheme", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz);
+        RegCloseKey(hk);
+        if (st == ERROR_SUCCESS) {
+            return val == 0;
+        }
+    }
+    return true;
+}
+
+void enable_uxtheme_dark_mode_app() {
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    using FnSetPreferredAppMode = int(WINAPI*)(int);
+    auto fn = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+    if (fn) {
+        fn(2); // AllowDark
+    }
+    FreeLibrary(ux);
+}
+
+Gdiplus::Color gp_color(COLORREF c, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+void add_rounded_rect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    float d = std::min(r * 2.0f, std::min(w, h));
+    if (d <= 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void fill_rounded_rect(Gdiplus::Graphics& g, float x, float y, float w, float h, float r, COLORREF fill, COLORREF border, float border_w = 1.0f) {
+    Gdiplus::GraphicsPath path;
+    add_rounded_rect(path, x, y, w, h, r);
+    Gdiplus::SolidBrush brush(gp_color(fill));
+    g.FillPath(&brush, &path);
+    if (border_w > 0.0f) {
+        Gdiplus::Pen pen(gp_color(border), border_w);
+        g.DrawPath(&pen, &path);
+    }
+}
 
 std::string wide_to_utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -81,13 +265,20 @@ std::wstring get_control_text(HWND ctrl) {
     return buf;
 }
 
+enum class StatusSeverity {
+    Idle = 0,
+    Armed = 1,
+    Active = 2,
+    Error = 3
+};
+
 struct LayoutItem {
     HWND hwnd = nullptr;
     int x = 0;
     int y = 0;
     int w = 0;
     int h = 0;
-    bool bold = false;
+    int font_kind = 0; // 0 = regular, 1 = semibold, 2 = title, 3 = small
 };
 
 struct GuiState {
@@ -95,11 +286,19 @@ struct GuiState {
     HWND hwnd = nullptr;
     HFONT ui_font = nullptr;
     HFONT bold_font = nullptr;
+    HFONT title_font = nullptr;
+    HFONT small_font = nullptr;
     HICON app_icon = nullptr;
     NOTIFYICONDATAW tray_nid{};
     bool tray_added = false;
     bool self_test_mode = false;
     bool self_test_ok = false;
+
+    ThemePalette theme{};
+    HBRUSH brush_canvas = nullptr;
+    HBRUSH brush_card = nullptr;
+    HBRUSH brush_input = nullptr;
+    UINT current_dpi = 96;
 
     HWND lbl_header = nullptr;
     HWND cmb_windows = nullptr;
@@ -111,7 +310,9 @@ struct GuiState {
     HWND chk_auto_attach = nullptr;
     HWND cmb_fps = nullptr;
     HWND cmb_backend = nullptr;
+    HWND cmb_quality = nullptr;
     HWND cmb_hud = nullptr;
+    HWND cmb_adapter = nullptr;
     HWND chk_vrr_clamp = nullptr;
     HWND chk_tearing = nullptr;
     HWND chk_fps_overlay = nullptr;
@@ -121,7 +322,11 @@ struct GuiState {
     HWND lbl_status = nullptr;
     std::vector<LayoutItem> layout_items;
 
+    std::unordered_map<int, bool> toggle_states;
+    int hovered_ctrl_id = 0;
+
     std::vector<ofg::WindowEntry> listed_windows;
+    std::vector<ofg::AdapterCandidate> listed_adapters;
     ofg::UserSettings settings;
     std::filesystem::path settings_path;
 
@@ -132,9 +337,11 @@ struct GuiState {
     ofg::LiveSessionController controller;
     std::thread session_thread;
     ofg::LiveSessionStats last_stats{};
+    std::wstring hardware_summary = L"Detecting D3D11 GPU...";
     std::wstring last_error;
     std::wstring info_notice;
     std::wstring last_status_text;
+    StatusSeverity status_severity = StatusSeverity::Idle;
 };
 
 int scaled_for_dpi(UINT dpi, int px) {
@@ -149,30 +356,111 @@ void set_font(HWND child, HFONT font) {
     SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
+bool get_toggle(const GuiState* st, int id) {
+    auto it = st->toggle_states.find(id);
+    return (it != st->toggle_states.end()) && it->second;
+}
+
+void set_toggle(GuiState* st, int id, HWND ctrl, bool value) {
+    st->toggle_states[id] = value;
+    if (ctrl) {
+        InvalidateRect(ctrl, nullptr, FALSE);
+    }
+}
+
+LRESULT CALLBACK owner_btn_subclass_proc(
+    HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR ref_data) {
+    auto* st = reinterpret_cast<GuiState*>(ref_data);
+    if (msg == WM_MOUSEMOVE) {
+        const int id = GetDlgCtrlID(hwnd);
+        if (st && st->hovered_ctrl_id != id) {
+            st->hovered_ctrl_id = id;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (st && st->hovered_ctrl_id == GetDlgCtrlID(hwnd)) {
+            st->hovered_ctrl_id = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, owner_btn_subclass_proc, uid);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void refresh_brushes(GuiState* st) {
+    if (st->brush_canvas) DeleteObject(st->brush_canvas);
+    if (st->brush_card) DeleteObject(st->brush_card);
+    if (st->brush_input) DeleteObject(st->brush_input);
+    st->brush_canvas = CreateSolidBrush(st->theme.bg_canvas);
+    st->brush_card = CreateSolidBrush(st->theme.bg_card);
+    st->brush_input = CreateSolidBrush(st->theme.bg_input);
+}
+
+void apply_theme_to_window_and_children(GuiState* st) {
+    st->theme = make_palette(query_system_prefers_dark());
+    refresh_brushes(st);
+
+    BOOL dark_val = st->theme.dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(st->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
+    DWORD corner_pref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(st->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref, sizeof(corner_pref));
+    COLORREF dwm_border = st->theme.border_card;
+    DwmSetWindowAttribute(st->hwnd, DWMWA_BORDER_COLOR, &dwm_border, sizeof(dwm_border));
+
+    const wchar_t* cfd_theme = st->theme.dark ? L"DarkMode_CFD" : L"Explorer";
+    const wchar_t* exp_theme = st->theme.dark ? L"DarkMode_Explorer" : L"Explorer";
+    for (HWND cmb : {st->cmb_windows, st->cmb_profiles, st->cmb_fps, st->cmb_backend, st->cmb_quality, st->cmb_hud, st->cmb_adapter}) {
+        if (cmb) SetWindowTheme(cmb, cfd_theme, nullptr);
+    }
+    if (st->edt_filter) {
+        SetWindowTheme(st->edt_filter, exp_theme, nullptr);
+    }
+    InvalidateRect(st->hwnd, nullptr, TRUE);
+}
+
 void rebuild_fonts_and_relayout(GuiState* st, UINT dpi) {
-    HFONT new_ui = CreateFontW(-scaled_for_dpi(dpi, 14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    st->current_dpi = dpi > 0 ? dpi : 96;
+    HFONT new_ui = CreateFontW(-scaled_for_dpi(st->current_dpi, 13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    HFONT new_bold = CreateFontW(-scaled_for_dpi(dpi, 14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    HFONT new_bold = CreateFontW(-scaled_for_dpi(st->current_dpi, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT new_title = CreateFontW(-scaled_for_dpi(st->current_dpi, 18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT new_small = CreateFontW(-scaled_for_dpi(st->current_dpi, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
     for (const auto& item : st->layout_items) {
         if (!item.hwnd) continue;
-        set_font(item.hwnd, item.bold ? new_bold : new_ui);
+        HFONT f = new_ui;
+        if (item.font_kind == 1) f = new_bold;
+        else if (item.font_kind == 2) f = new_title;
+        else if (item.font_kind == 3) f = new_small;
+        set_font(item.hwnd, f);
         MoveWindow(
             item.hwnd,
-            scaled_for_dpi(dpi, item.x),
-            scaled_for_dpi(dpi, item.y),
-            scaled_for_dpi(dpi, item.w),
-            scaled_for_dpi(dpi, item.h),
+            scaled_for_dpi(st->current_dpi, item.x),
+            scaled_for_dpi(st->current_dpi, item.y),
+            scaled_for_dpi(st->current_dpi, item.w),
+            scaled_for_dpi(st->current_dpi, item.h),
             TRUE);
     }
 
     if (st->ui_font) DeleteObject(st->ui_font);
     if (st->bold_font) DeleteObject(st->bold_font);
+    if (st->title_font) DeleteObject(st->title_font);
+    if (st->small_font) DeleteObject(st->small_font);
     st->ui_font = new_ui;
     st->bold_font = new_bold;
+    st->title_font = new_title;
+    st->small_font = new_small;
+    InvalidateRect(st->hwnd, nullptr, TRUE);
 }
 
 void populate_window_list(GuiState* st) {
@@ -188,6 +476,30 @@ void populate_window_list(GuiState* st) {
     if (!st->listed_windows.empty()) {
         SendMessageW(st->cmb_windows, CB_SETCURSEL, 0, 0);
     }
+}
+
+void populate_adapter_list(GuiState* st, const std::string& selected_adapter) {
+    SendMessageW(st->cmb_adapter, CB_RESETCONTENT, 0, 0);
+    SendMessageW(st->cmb_adapter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto (High-Performance GPU)"));
+    st->listed_adapters = ofg::enumerate_hardware_adapters();
+    int sel_idx = 0;
+    for (size_t i = 0; i < st->listed_adapters.size(); ++i) {
+        const auto& a = st->listed_adapters[i];
+        std::wostringstream oss;
+        oss << L"[" << a.index << L"] " << a.description
+            << L" (" << utf8_to_wide(ofg::vendor_name_from_id(a.vendor_id))
+            << L", " << (a.is_uma ? L"iGPU/UMA" : L"Discrete")
+            << L", " << a.dedicated_vram_mb << L" MB)";
+        SendMessageW(st->cmb_adapter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oss.str().c_str()));
+
+        const std::string desc_u8 = wide_to_utf8(a.description);
+        if (!selected_adapter.empty() && selected_adapter != "auto" &&
+            (selected_adapter == std::to_string(a.index) ||
+             _stricmp(selected_adapter.c_str(), desc_u8.c_str()) == 0)) {
+            sel_idx = static_cast<int>(i + 1);
+        }
+    }
+    SendMessageW(st->cmb_adapter, CB_SETCURSEL, static_cast<WPARAM>(sel_idx), 0);
 }
 
 void populate_profile_list(GuiState* st, const std::string& select_name = {}) {
@@ -208,11 +520,11 @@ void populate_profile_list(GuiState* st, const std::string& select_name = {}) {
 ofg::UserSettings read_settings_from_ui(GuiState* st) {
     ofg::UserSettings s = st->settings;
     s.window_filter = wide_to_utf8(get_control_text(st->edt_filter));
-    s.auto_attach = (SendMessageW(st->chk_auto_attach, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    s.vrr_clamp = (SendMessageW(st->chk_vrr_clamp, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    s.allow_tearing = (SendMessageW(st->chk_tearing, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    s.show_fps_overlay = (SendMessageW(st->chk_fps_overlay, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    s.start_minimized = (SendMessageW(st->chk_start_minimized, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    s.auto_attach = get_toggle(st, kIdAutoAttachChk);
+    s.vrr_clamp = get_toggle(st, kIdVrrClampChk);
+    s.allow_tearing = get_toggle(st, kIdTearingChk);
+    s.show_fps_overlay = get_toggle(st, kIdFpsOverlayChk);
+    s.start_minimized = get_toggle(st, kIdStartMinChk);
 
     std::wstring fps_txt;
     LRESULT fps_sel = SendMessageW(st->cmb_fps, CB_GETCURSEL, 0, 0);
@@ -246,10 +558,23 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
     else if (b_idx == 2) s.backend = "hlsl";
     else s.backend = "auto";
 
+    LRESULT q_idx = SendMessageW(st->cmb_quality, CB_GETCURSEL, 0, 0);
+    if (q_idx == 1) s.quality = "quality";
+    else if (q_idx == 2) s.quality = "balanced";
+    else if (q_idx == 3) s.quality = "performance";
+    else s.quality = "auto";
+
     LRESULT h_idx = SendMessageW(st->cmb_hud, CB_GETCURSEL, 0, 0);
     if (h_idx == 1) s.hud_strength = "strong";
     else if (h_idx == 2) s.hud_strength = "off";
     else s.hud_strength = "standard";
+
+    LRESULT a_idx = SendMessageW(st->cmb_adapter, CB_GETCURSEL, 0, 0);
+    if (a_idx > 0 && static_cast<size_t>(a_idx - 1) < st->listed_adapters.size()) {
+        s.adapter = wide_to_utf8(st->listed_adapters[static_cast<size_t>(a_idx - 1)].description);
+    } else {
+        s.adapter = "auto";
+    }
 
     return s;
 }
@@ -263,11 +588,11 @@ void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
     } guard(st->suppress_ui_events);
 
     SetWindowTextW(st->edt_filter, utf8_to_wide(s.window_filter).c_str());
-    SendMessageW(st->chk_auto_attach, BM_SETCHECK, s.auto_attach ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chk_vrr_clamp, BM_SETCHECK, s.vrr_clamp ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chk_tearing, BM_SETCHECK, s.allow_tearing ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chk_fps_overlay, BM_SETCHECK, s.show_fps_overlay ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chk_start_minimized, BM_SETCHECK, s.start_minimized ? BST_CHECKED : BST_UNCHECKED, 0);
+    set_toggle(st, kIdAutoAttachChk, st->chk_auto_attach, s.auto_attach);
+    set_toggle(st, kIdVrrClampChk, st->chk_vrr_clamp, s.vrr_clamp);
+    set_toggle(st, kIdTearingChk, st->chk_tearing, s.allow_tearing);
+    set_toggle(st, kIdFpsOverlayChk, st->chk_fps_overlay, s.show_fps_overlay);
+    set_toggle(st, kIdStartMinChk, st->chk_start_minimized, s.start_minimized);
 
     if (_stricmp(s.target_fps_mode.c_str(), "auto") == 0) {
         SendMessageW(st->cmb_fps, CB_SETCURSEL, 4, 0);
@@ -292,6 +617,11 @@ void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
     else if (s.backend == "hlsl") SendMessageW(st->cmb_backend, CB_SETCURSEL, 2, 0);
     else SendMessageW(st->cmb_backend, CB_SETCURSEL, 0, 0);
 
+    if (s.quality == "quality") SendMessageW(st->cmb_quality, CB_SETCURSEL, 1, 0);
+    else if (s.quality == "balanced") SendMessageW(st->cmb_quality, CB_SETCURSEL, 2, 0);
+    else if (s.quality == "performance") SendMessageW(st->cmb_quality, CB_SETCURSEL, 3, 0);
+    else SendMessageW(st->cmb_quality, CB_SETCURSEL, 0, 0);
+
     if (s.hud_strength == "strong") SendMessageW(st->cmb_hud, CB_SETCURSEL, 1, 0);
     else if (s.hud_strength == "off") SendMessageW(st->cmb_hud, CB_SETCURSEL, 2, 0);
     else SendMessageW(st->cmb_hud, CB_SETCURSEL, 0, 0);
@@ -314,6 +644,14 @@ ofg::LiveSessionOptions build_session_options(const ofg::UserSettings& s, HWND t
     else if (s.backend == "hlsl") opts.app_cfg.backend = ofg::BackendKind::Hlsl;
     else opts.app_cfg.backend = ofg::BackendKind::Auto;
 
+    if (!ofg::parse_quality_preset(s.quality, opts.app_cfg.quality)) {
+        opts.app_cfg.quality = ofg::QualityPreset::Auto;
+    }
+
+    if (!s.adapter.empty() && s.adapter != "auto") {
+        opts.app_cfg.adapter_filter = s.adapter;
+    }
+
     if (s.hud_strength == "strong") {
         opts.app_cfg.shader.hud_diff_thresh = 0.025f;
         opts.app_cfg.shader.hud_edge_thresh = 0.08f;
@@ -335,53 +673,109 @@ void update_controls_enabled(GuiState* st) {
     EnableWindow(st->btn_del_profile, editable);
     EnableWindow(st->cmb_fps, editable);
     EnableWindow(st->cmb_backend, editable);
+    EnableWindow(st->cmb_quality, editable);
     EnableWindow(st->cmb_hud, editable);
+    EnableWindow(st->cmb_adapter, editable);
     EnableWindow(st->chk_vrr_clamp, editable);
     EnableWindow(st->chk_tearing, editable);
     EnableWindow(st->chk_fps_overlay, editable);
     SetWindowTextW(
         st->btn_start_stop,
-        st->session_running.load() ? L"Stop (Ctrl+Shift+F12)" : L"Start Frame Generation");
+        st->session_running.load() ? L"Stop Frame Generation (Ctrl+Shift+F12)" : L"Start Frame Generation");
+    InvalidateRect(st->btn_start_stop, nullptr, FALSE);
 }
 
 void update_status_text(GuiState* st) {
     std::wstring next_text;
+    StatusSeverity next_sev = StatusSeverity::Idle;
+
     if (st->session_running.load()) {
         std::wostringstream oss;
         std::wstring backend = utf8_to_wide(st->controller.active_backend());
+        std::wstring quality = utf8_to_wide(st->controller.active_quality());
         if (backend.empty()) backend = L"...";
-        oss << L"Active [" << backend << L" | "
-            << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz]";
+        oss << L"Active · " << backend;
+        if (!quality.empty()) oss << L" (" << quality << L")";
+        oss << L" · " << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz";
         if (st->controller.overlay_paused.load()) {
-            oss << L" (Paused: Alt+Tab / Minimized)";
+            oss << L" · Paused (Alt+Tab / Minimized)";
+            next_sev = StatusSeverity::Armed;
         } else {
-            oss << L" | Cap: " << st->controller.captured_frames.load()
-                << L" | Pres: " << st->controller.presented_frames.load()
-                << L" | Dt: " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
+            oss << L" · Cap " << st->controller.captured_frames.load()
+                << L" · Pres " << st->controller.presented_frames.load()
+                << L" · " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
+            next_sev = StatusSeverity::Active;
         }
         next_text = oss.str();
     } else if (!st->last_error.empty()) {
         next_text = st->last_error;
+        next_sev = StatusSeverity::Error;
     } else if (!st->info_notice.empty()) {
         next_text = st->info_notice;
+        next_sev = StatusSeverity::Idle;
     } else {
         const auto s = read_settings_from_ui(st);
         if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
-            next_text = L"Armed: Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"...";
+            next_text = L"Armed · Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"";
+            next_sev = StatusSeverity::Armed;
         } else if (!st->last_stats.exit_reason.empty()) {
             std::wostringstream oss;
             oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
-                << L") | Pres: " << st->last_stats.presented_frames
-                << L", P50 dt: " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
+                << L") · Pres " << st->last_stats.presented_frames
+                << L" · P50 " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
             next_text = oss.str();
+            next_sev = StatusSeverity::Idle;
         } else {
-            next_text = L"Idle - select a running window, load a profile, or enable Auto-attach.";
+            next_text = L"Idle · Select a running window, load a profile, or arm Auto-attach.";
+            next_sev = StatusSeverity::Idle;
         }
     }
 
+    const bool sev_changed = (next_sev != st->status_severity);
+    st->status_severity = next_sev;
     if (next_text != st->last_status_text) {
         st->last_status_text = std::move(next_text);
         SetWindowTextW(st->lbl_status, st->last_status_text.c_str());
+    }
+    if (sev_changed && st->hwnd) {
+        RECT dot_rc{
+            scaled_for_dpi(st->current_dpi, 22),
+            scaled_for_dpi(st->current_dpi, 508),
+            scaled_for_dpi(st->current_dpi, 48),
+            scaled_for_dpi(st->current_dpi, 550)
+        };
+        InvalidateRect(st->hwnd, &dot_rc, FALSE);
+    }
+}
+
+void init_hardware_header(GuiState* st) {
+    try {
+        int sel_idx = -1;
+        std::string sel_filter;
+        if (!st->settings.adapter.empty() && st->settings.adapter != "auto") {
+            sel_filter = st->settings.adapter;
+        }
+        ofg::D3D11Context ctx(false, sel_idx, sel_filter);
+        const auto& info = ctx.adapter_info();
+        auto nvof = ofg::probe_nvof_support(ctx.device());
+        std::wostringstream oss;
+        oss << info.description
+            << (info.is_uma ? L" (iGPU)" : L"")
+            << (nvof.hardware_available ? L"  ·  NVOFA" : L"  ·  HLSL Compute")
+            << (info.allow_tearing_supported ? L"  ·  VRR" : L"");
+        st->hardware_summary = oss.str();
+    } catch (...) {
+        st->hardware_summary = L"Direct3D 11 Frame Generation Ready";
+    }
+    SetWindowTextW(st->lbl_header, st->hardware_summary.c_str());
+    if (st->hwnd) {
+        RECT hdr_rc{
+            scaled_for_dpi(st->current_dpi, 210),
+            scaled_for_dpi(st->current_dpi, 12),
+            scaled_for_dpi(st->current_dpi, 570),
+            scaled_for_dpi(st->current_dpi, 52)
+        };
+        InvalidateRect(st->hwnd, &hdr_rc, FALSE);
     }
 }
 
@@ -432,21 +826,6 @@ void stop_active_session(GuiState* st, bool suppress_auto_attach) {
     st->session_running.store(false);
     update_controls_enabled(st);
     update_status_text(st);
-}
-
-void init_hardware_header(GuiState* st) {
-    try {
-        ofg::D3D11Context ctx(false);
-        const auto& info = ctx.adapter_info();
-        auto nvof = ofg::probe_nvof_support(ctx.device());
-        std::wostringstream oss;
-        oss << info.description
-            << (nvof.hardware_available ? L"  |  NVOFA Ready" : L"  |  HLSL Compute")
-            << (info.allow_tearing_supported ? L"  |  VRR Tearing Supported" : L"");
-        SetWindowTextW(st->lbl_header, oss.str().c_str());
-    } catch (...) {
-        SetWindowTextW(st->lbl_header, L"Direct3D 11 Frame Generation Ready");
-    }
 }
 
 void add_tray_icon(GuiState* st) {
@@ -502,11 +881,240 @@ void handle_start_click(GuiState* st) {
         }
     }
     if (!target || !IsWindow(target)) {
-        st->last_error = L"No matching visible window found. Open the game or click Refresh.";
+        st->last_error = L"No matching visible window found. Open the app or click Refresh.";
         update_status_text(st);
         return;
     }
     start_session_for_hwnd(st, target);
+}
+
+void draw_owner_button(const GuiState* st, const DRAWITEMSTRUCT* dis) {
+    const int id = static_cast<int>(dis->CtlID);
+    const RECT rc = dis->rcItem;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool hovered = (!disabled && st->hovered_ctrl_id == id);
+    const bool focused = (dis->itemState & ODS_FOCUS) != 0;
+
+    // Parent card or canvas background behind rounded corners
+    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTrayBtn) ? st->theme.bg_canvas : st->theme.bg_card;
+    HBRUSH pbr = CreateSolidBrush(parent_bg);
+    RECT local_rc{0, 0, w, h};
+    FillRect(mem, &local_rc, pbr);
+    DeleteObject(pbr);
+
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+    const float radius = static_cast<float>(scaled_for_dpi(st->current_dpi, 6));
+    const bool is_primary = (id == kIdStartStopBtn);
+    const bool running = st->session_running.load();
+
+    COLORREF fill = st->theme.btn_sec_bg;
+    COLORREF border = st->theme.btn_sec_border;
+    COLORREF text_col = st->theme.text_primary;
+
+    if (is_primary) {
+        if (running) {
+            fill = pressed ? st->theme.btn_stop_press : (hovered ? st->theme.btn_stop_hover : st->theme.btn_stop_bg);
+            border = fill;
+        } else {
+            fill = pressed ? st->theme.btn_pri_press : (hovered ? st->theme.btn_pri_hover : st->theme.btn_pri_bg);
+            border = fill;
+        }
+        text_col = RGB(255, 255, 255);
+    } else {
+        if (disabled) {
+            fill = st->theme.dark ? RGB(36, 39, 46) : RGB(246, 247, 249);
+            border = st->theme.border_card;
+            text_col = st->theme.text_muted;
+        } else {
+            fill = pressed ? st->theme.btn_sec_press : (hovered ? st->theme.btn_sec_hover : st->theme.btn_sec_bg);
+            border = st->theme.btn_sec_border;
+        }
+    }
+
+    fill_rounded_rect(g, 0.5f, 0.5f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f, radius, fill, border, 1.0f);
+    if (focused) {
+        COLORREF focus_col = is_primary ? RGB(220, 238, 255) : st->theme.btn_pri_bg;
+        Gdiplus::GraphicsPath fpath;
+        add_rounded_rect(fpath, 2.5f, 2.5f, static_cast<float>(w) - 5.5f, static_cast<float>(h) - 5.5f, std::max(2.0f, radius - 1.5f));
+        Gdiplus::Pen fpen(gp_color(focus_col, 180), 1.0f);
+        g.DrawPath(&fpen, &fpath);
+    }
+
+    std::wstring label = get_control_text(dis->hwndItem);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, text_col);
+    HFONT use_font = is_primary ? st->bold_font : st->ui_font;
+    HGDIOBJ old_font = SelectObject(mem, use_font);
+    DrawTextW(mem, label.c_str(), static_cast<int>(label.size()), &local_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(mem, old_font);
+
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+void draw_owner_toggle(const GuiState* st, const DRAWITEMSTRUCT* dis) {
+    const int id = static_cast<int>(dis->CtlID);
+    const RECT rc = dis->rcItem;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    RECT local_rc{0, 0, w, h};
+    HBRUSH cbr = CreateSolidBrush(st->theme.bg_card);
+    FillRect(mem, &local_rc, cbr);
+    DeleteObject(cbr);
+
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool checked = get_toggle(st, id);
+    const bool hovered = (!disabled && st->hovered_ctrl_id == id);
+
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    const float track_w = static_cast<float>(scaled_for_dpi(st->current_dpi, 34));
+    const float track_h = static_cast<float>(scaled_for_dpi(st->current_dpi, 18));
+    const float track_x = 1.0f;
+    const float track_y = (static_cast<float>(h) - track_h) * 0.5f;
+    const float track_r = track_h * 0.5f;
+
+    COLORREF track_fill = checked ? st->theme.btn_pri_bg : st->theme.toggle_off_bg;
+    COLORREF track_border = checked ? st->theme.btn_pri_bg : st->theme.toggle_off_border;
+    if (hovered && !checked) {
+        track_border = st->theme.text_muted;
+    } else if (hovered && checked) {
+        track_fill = st->theme.btn_pri_hover;
+        track_border = track_fill;
+    }
+    if (disabled) {
+        track_fill = st->theme.toggle_off_bg;
+        track_border = st->theme.border_card;
+    }
+
+    fill_rounded_rect(g, track_x, track_y, track_w, track_h, track_r, track_fill, track_border, 1.2f);
+
+    const float pad = static_cast<float>(scaled_for_dpi(st->current_dpi, 3));
+    const float thumb_d = track_h - pad * 2.0f;
+    const float thumb_x = checked ? (track_x + track_w - pad - thumb_d) : (track_x + pad);
+    const float thumb_y = track_y + pad;
+    COLORREF thumb_col = (checked || st->theme.dark) ? RGB(255, 255, 255) : RGB(95, 104, 120);
+    if (disabled) thumb_col = st->theme.text_muted;
+    Gdiplus::SolidBrush thumb_br(gp_color(thumb_col));
+    g.FillEllipse(&thumb_br, thumb_x, thumb_y, thumb_d, thumb_d);
+
+    std::wstring label = get_control_text(dis->hwndItem);
+    RECT txt_rc = local_rc;
+    txt_rc.left = static_cast<LONG>(track_w) + scaled_for_dpi(st->current_dpi, 9);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, disabled ? st->theme.text_muted : st->theme.text_primary);
+    HGDIOBJ old_font = SelectObject(mem, st->ui_font);
+    DrawTextW(mem, label.c_str(), static_cast<int>(label.size()), &txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(mem, old_font);
+
+    if ((dis->itemState & ODS_FOCUS) != 0) {
+        DrawFocusRect(mem, &local_rc);
+    }
+
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+void paint_main_surface(GuiState* st, HDC hdc, const RECT& client) {
+    const int cw = client.right - client.left;
+    const int ch = client.bottom - client.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    FillRect(mem, &client, st->brush_canvas);
+
+    Gdiplus::Graphics g(mem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    auto S = [&](int px) { return static_cast<float>(scaled_for_dpi(st->current_dpi, px)); };
+    auto Si = [&](int px) { return scaled_for_dpi(st->current_dpi, px); };
+
+    // Top Header Icon + Brand Title + Version Tag
+    if (st->app_icon) {
+        DrawIconEx(mem, Si(18), Si(15), st->app_icon, Si(24), Si(24), 0, nullptr, DI_NORMAL);
+    }
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, st->theme.text_primary);
+    HGDIOBJ old_f = SelectObject(mem, st->title_font);
+    RECT title_rc{Si(50), Si(12), Si(205), Si(40)};
+    DrawTextW(mem, L"OpenFrameGen", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Subtle version badge
+    fill_rounded_rect(g, S(186), S(18), S(46), S(18), S(9), st->theme.pill_bg, st->theme.pill_border, 1.0f);
+    SelectObject(mem, st->small_font);
+    SetTextColor(mem, st->theme.text_muted);
+    RECT ver_rc{Si(186), Si(18), Si(232), Si(36)};
+    std::wstring ver_w = L"v" + utf8_to_wide(OFG_VERSION_STRING);
+    DrawTextW(mem, ver_w.c_str(), -1, &ver_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // Hardware capability pill background on top right
+    fill_rounded_rect(g, S(242), S(14), S(322), S(26), S(13), st->theme.pill_bg, st->theme.pill_border, 1.0f);
+
+    // Card 1: Target Application
+    fill_rounded_rect(g, S(16), S(54), S(548), S(168), S(8), st->theme.bg_card, st->theme.border_card, 1.0f);
+    SelectObject(mem, st->bold_font);
+    SetTextColor(mem, st->theme.text_primary);
+    RECT c1_hdr{Si(30), Si(64), Si(300), Si(84)};
+    DrawTextW(mem, L"Target Application", -1, &c1_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Rounded border around borderless Title Match edit
+    fill_rounded_rect(g, S(118), S(124), S(430), S(26), S(5), st->theme.bg_input, st->theme.border_input, 1.0f);
+
+    // Card 2: Frame Generation & Hardware
+    fill_rounded_rect(g, S(16), S(234), S(548), S(212), S(8), st->theme.bg_card, st->theme.border_card, 1.0f);
+    RECT c2_hdr{Si(30), Si(244), Si(320), Si(264)};
+    DrawTextW(mem, L"Frame Generation & GPU", -1, &c2_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Subtle divider inside Card 2 before toggles
+    {
+        Gdiplus::Pen div_pen(gp_color(st->theme.border_card), 1.0f);
+        g.DrawLine(&div_pen, S(30), S(366), S(548), S(366));
+    }
+
+    // Status Bar Card
+    fill_rounded_rect(g, S(16), S(508), S(548), S(42), S(8), st->theme.bg_card, st->theme.border_card, 1.0f);
+
+    // Status Indicator Dot
+    COLORREF dot_col = st->theme.status_idle;
+    if (st->status_severity == StatusSeverity::Active) dot_col = st->theme.status_active;
+    else if (st->status_severity == StatusSeverity::Armed) dot_col = st->theme.status_armed;
+    else if (st->status_severity == StatusSeverity::Error) dot_col = st->theme.status_error;
+    {
+        Gdiplus::SolidBrush dot_br(gp_color(dot_col));
+        g.FillEllipse(&dot_br, S(28), S(524), S(10), S(10));
+    }
+
+    SelectObject(mem, old_f);
+    BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -518,72 +1126,106 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st = static_cast<GuiState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
         st->hwnd = hwnd;
+        st->current_dpi = GetDpiForWindow(hwnd);
+        if (st->current_dpi == 0) st->current_dpi = 96;
 
-        auto S = [&](int px) { return scaled(hwnd, px); };
-        st->ui_font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        auto S = [&](int px) { return scaled_for_dpi(st->current_dpi, px); };
+        st->ui_font = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        st->bold_font = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        st->bold_font = CreateFontW(-S(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        st->title_font = CreateFontW(-S(18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        st->small_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD ex, int x, int y, int w, int h, int id, bool bold = false) {
+        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD ex, int x, int y, int w, int h, int id, int font_kind = 0) {
             HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
                 S(x), S(y), S(w), S(h), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), st->hinst, nullptr);
-            set_font(c, bold ? st->bold_font : st->ui_font);
-            st->layout_items.push_back(LayoutItem{c, x, y, w, h, bold});
+            HFONT f = st->ui_font;
+            if (font_kind == 1) f = st->bold_font;
+            else if (font_kind == 2) f = st->title_font;
+            else if (font_kind == 3) f = st->small_font;
+            set_font(c, f);
+            st->layout_items.push_back(LayoutItem{c, x, y, w, h, font_kind});
             return c;
         };
 
-        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_LEFT | SS_NOPREFIX, 0, 16, 12, 508, 20, kIdHeaderLbl, true);
+        auto mk_owner_btn = [&](const wchar_t* txt, int x, int y, int w, int h, int id, bool is_default = false) {
+            DWORD style = BS_OWNERDRAW | WS_TABSTOP | (is_default ? BS_DEFPUSHBUTTON : 0u);
+            HWND b = mk(L"BUTTON", txt, style, 0, x, y, w, h, id, is_default ? 1 : 0);
+            SetWindowSubclass(b, owner_btn_subclass_proc, 1, reinterpret_cast<DWORD_PTR>(st));
+            return b;
+        };
 
-        mk(L"BUTTON", L"Target Game Window", BS_GROUPBOX, 0, 14, 38, 512, 152, 0);
-        mk(L"STATIC", L"Running:", SS_LEFT, 0, 26, 66, 68, 20, 0);
-        st->cmb_windows = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 98, 62, 330, 220, kIdWindowCombo);
-        st->btn_refresh = mk(L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, 0, 434, 62, 80, 24, kIdRefreshBtn);
+        // Top hardware summary pill label
+        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 250, 15, 306, 24, kIdHeaderLbl, 3);
 
-        mk(L"STATIC", L"Title Match:", SS_LEFT, 0, 26, 98, 68, 20, 0);
-        st->edt_filter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 98, 95, 416, 24, kIdFilterEdit);
+        // Card 1: Target Application
+        mk(L"STATIC", L"Window:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 92, 84, 24, 0);
+        st->cmb_windows = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 92, 344, 220, kIdWindowCombo);
+        st->btn_refresh = mk_owner_btn(L"Refresh", 468, 92, 80, 25, kIdRefreshBtn);
 
-        mk(L"STATIC", L"Profile:", SS_LEFT, 0, 26, 130, 68, 20, 0);
-        st->cmb_profiles = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 98, 127, 250, 200, kIdProfileCombo);
-        st->btn_save_profile = mk(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, 0, 354, 127, 78, 24, kIdSaveProfileBtn);
-        st->btn_del_profile = mk(L"BUTTON", L"Delete", BS_PUSHBUTTON | WS_TABSTOP, 0, 436, 127, 78, 24, kIdDelProfileBtn);
+        mk(L"STATIC", L"Title Match:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 125, 84, 24, 0);
+        st->edt_filter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 0, 125, 129, 416, 18, kIdFilterEdit);
+        SendMessageW(st->edt_filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Substring match (e.g. Elden Ring, Genshin Impact)"));
 
-        st->chk_auto_attach = mk(L"BUTTON", L"Auto-attach automatically when a matching window opens", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 98, 160, 412, 22, kIdAutoAttachChk);
+        mk(L"STATIC", L"Profile:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 158, 84, 24, 0);
+        st->cmb_profiles = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 158, 260, 200, kIdProfileCombo);
+        st->btn_save_profile = mk_owner_btn(L"Save", 384, 158, 80, 25, kIdSaveProfileBtn);
+        st->btn_del_profile = mk_owner_btn(L"Delete", 468, 158, 80, 25, kIdDelProfileBtn);
 
-        mk(L"BUTTON", L"Frame Generation Settings", BS_GROUPBOX, 0, 14, 198, 512, 180, 0);
-        mk(L"STATIC", L"Target FPS:", SS_LEFT, 0, 26, 226, 86, 20, 0);
-        st->cmb_fps = mk(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 118, 222, 146, 200, kIdTargetFpsCombo);
+        st->chk_auto_attach = mk_owner_btn(L"Auto-attach automatically when a matching window opens", 30, 192, 514, 22, kIdAutoAttachChk);
+
+        // Card 2: Frame Generation & GPU
+        mk(L"STATIC", L"Target Rate:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 272, 84, 24, 0);
+        st->cmb_fps = mk(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 118, 272, 150, 200, kIdTargetFpsCombo);
         for (const wchar_t* opt : {L"120", L"144", L"165", L"240", L"Auto (Display Hz)", L"2x (Input)", L"3x (Input)", L"4x (Input)"}) {
             SendMessageW(st->cmb_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"Engine:", SS_LEFT, 0, 278, 226, 52, 20, 0);
-        st->cmb_backend = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 334, 222, 180, 120, kIdBackendCombo);
+        mk(L"STATIC", L"Engine:", SS_LEFT | SS_CENTERIMAGE, 0, 286, 272, 62, 24, 0);
+        st->cmb_backend = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 352, 272, 196, 120, kIdBackendCombo);
         for (const wchar_t* opt : {L"Auto (NVOFA -> HLSL)", L"NVIDIA NVOFA", L"HLSL Compute"}) {
             SendMessageW(st->cmb_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"HUD Guard:", SS_LEFT, 0, 26, 260, 86, 20, 0);
-        st->cmb_hud = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 256, 146, 120, kIdHudCombo);
+        mk(L"STATIC", L"Quality:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 304, 84, 24, 0);
+        st->cmb_quality = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 304, 150, 140, kIdQualityCombo);
+        for (const wchar_t* opt : {L"Auto (GPU-Matched)", L"Quality (Full)", L"Balanced (iGPU/AMD)", L"Performance (Handheld)"}) {
+            SendMessageW(st->cmb_quality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
+        }
+
+        mk(L"STATIC", L"HUD Guard:", SS_LEFT | SS_CENTERIMAGE, 0, 286, 304, 62, 24, 0);
+        st->cmb_hud = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 352, 304, 196, 120, kIdHudCombo);
         for (const wchar_t* opt : {L"Standard", L"Strong", L"Off"}) {
             SendMessageW(st->cmb_hud, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        st->chk_vrr_clamp = mk(L"BUTTON", L"VRR Reflex Ceiling (-3 Hz)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 292, 228, 22, kIdVrrClampChk);
-        st->chk_tearing = mk(L"BUTTON", L"Allow Tearing (G-Sync / FreeSync)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 266, 292, 248, 22, kIdTearingChk);
-        st->chk_fps_overlay = mk(L"BUTTON", L"Show FPS / Frame-Time HUD", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 320, 228, 22, kIdFpsOverlayChk);
-        st->chk_start_minimized = mk(L"BUTTON", L"Start Minimized to Tray", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 266, 320, 248, 22, kIdStartMinChk);
-        mk(L"STATIC", L"Tip: Run borderless windowed capped at 60 FPS (or 30-48 FPS with 2x/3x) for cleanest pacing.", SS_LEFT, 0, 26, 348, 488, 20, 0);
+        mk(L"STATIC", L"GPU Adapter:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 336, 84, 24, 0);
+        st->cmb_adapter = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 336, 430, 140, kIdAdapterCombo);
 
-        st->btn_start_stop = mk(L"BUTTON", L"Start Frame Generation", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 14, 390, 348, 34, kIdStartStopBtn, true);
-        st->btn_tray = mk(L"BUTTON", L"Minimize to Tray", BS_PUSHBUTTON | WS_TABSTOP, 0, 372, 390, 154, 34, kIdTrayBtn);
+        st->chk_vrr_clamp = mk_owner_btn(L"VRR Reflex Ceiling (-3 Hz)", 30, 376, 248, 22, kIdVrrClampChk);
+        st->chk_tearing = mk_owner_btn(L"Allow Tearing (FreeSync / G-Sync)", 292, 376, 256, 22, kIdTearingChk);
+        st->chk_fps_overlay = mk_owner_btn(L"Show FPS / Frame-Time HUD", 30, 402, 248, 22, kIdFpsOverlayChk);
+        st->chk_start_minimized = mk_owner_btn(L"Start Minimized to Tray", 292, 402, 256, 22, kIdStartMinChk);
+        mk(L"STATIC", L"Tip: Borderless windowed capped at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) yields cleanest pacing.", SS_LEFT, 0, 30, 427, 518, 16, 0, 3);
 
-        st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_NOPREFIX, 0, 16, 436, 508, 36, kIdStatusLbl);
+        // Action Row
+        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 384, 38, kIdStartStopBtn, true);
+        st->btn_tray = mk_owner_btn(L"Minimize to Tray", 412, 458, 152, 38, kIdTrayBtn);
 
-        apply_settings_to_ui(st, st->settings);
+        // Status Bar Label (next to painted indicator dot)
+        st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 44, 515, 508, 28, kIdStatusLbl);
+
+        apply_theme_to_window_and_children(st);
         populate_window_list(st);
+        populate_adapter_list(st, st->settings.adapter);
+        apply_settings_to_ui(st, st->settings);
         const auto* init_prof = ofg::find_matching_profile(st->settings, st->settings.window_filter);
         populate_profile_list(st, init_prof ? init_prof->name : std::string{});
         init_hardware_header(st);
@@ -598,6 +1240,76 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, kTimerSelfTest, 600, nullptr);
         }
         return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (st) {
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            paint_main_surface(st, hdc, client);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_DRAWITEM: {
+        if (!st) break;
+        const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (dis && dis->CtlType == ODT_BUTTON) {
+            const int id = static_cast<int>(dis->CtlID);
+            if (id == kIdAutoAttachChk || id == kIdVrrClampChk || id == kIdTearingChk ||
+                id == kIdFpsOverlayChk || id == kIdStartMinChk) {
+                draw_owner_toggle(st, dis);
+            } else {
+                draw_owner_button(st, dis);
+            }
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        if (!st) break;
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND ctrl = reinterpret_cast<HWND>(lp);
+        const int id = GetDlgCtrlID(ctrl);
+        SetBkMode(hdc, TRANSPARENT);
+        if (id == kIdHeaderLbl) {
+            SetTextColor(hdc, st->theme.text_primary);
+            SetBkColor(hdc, st->theme.pill_bg);
+            static HBRUSH pill_br = nullptr;
+            if (pill_br) DeleteObject(pill_br);
+            pill_br = CreateSolidBrush(st->theme.pill_bg);
+            return reinterpret_cast<INT_PTR>(pill_br);
+        }
+        if (id == kIdStatusLbl) {
+            SetTextColor(hdc, (st->status_severity == StatusSeverity::Error) ? st->theme.status_error : st->theme.text_primary);
+        } else {
+            SetTextColor(hdc, st->theme.text_muted);
+        }
+        SetBkColor(hdc, st->theme.bg_card);
+        return reinterpret_cast<INT_PTR>(st->brush_card);
+    }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        if (!st) break;
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetTextColor(hdc, st->theme.text_primary);
+        SetBkColor(hdc, st->theme.bg_input);
+        return reinterpret_cast<INT_PTR>(st->brush_input);
+    }
+
+    case WM_SETTINGCHANGE: {
+        if (st) {
+            apply_theme_to_window_and_children(st);
+        }
+        break;
     }
 
     case WM_COMMAND: {
@@ -688,13 +1400,23 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    id == kIdVrrClampChk || id == kIdTearingChk ||
                    (id == kIdTargetFpsCombo && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE)) ||
                    (id == kIdBackendCombo && code == CBN_SELCHANGE) ||
-                   (id == kIdHudCombo && code == CBN_SELCHANGE)) {
+                   (id == kIdQualityCombo && code == CBN_SELCHANGE) ||
+                   (id == kIdHudCombo && code == CBN_SELCHANGE) ||
+                   (id == kIdAdapterCombo && code == CBN_SELCHANGE)) {
+            if (id == kIdAutoAttachChk || id == kIdVrrClampChk || id == kIdTearingChk ||
+                id == kIdFpsOverlayChk || id == kIdStartMinChk) {
+                HWND ctrl = GetDlgItem(hwnd, id);
+                set_toggle(st, id, ctrl, !get_toggle(st, id));
+            }
             if (id == kIdAutoAttachChk) {
                 st->auto_attach_suppressed.store(false);
                 st->last_error.clear();
             }
             st->info_notice.clear();
             st->settings = read_settings_from_ui(st);
+            if (id == kIdAdapterCombo && !st->self_test_mode) {
+                init_hardware_header(st);
+            }
             if (!st->self_test_mode) {
                 ofg::save_user_settings(st->settings_path, st->settings);
             }
@@ -778,6 +1500,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->self_test_ok = (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 0) &&
                                (SendMessageW(st->cmb_profiles, CB_GETCOUNT, 0, 0) >= 2) &&
                                (SendMessageW(st->cmb_fps, CB_GETCOUNT, 0, 0) >= 8) &&
+                               (SendMessageW(st->cmb_quality, CB_GETCOUNT, 0, 0) >= 4) &&
+                               (SendMessageW(st->cmb_adapter, CB_GETCOUNT, 0, 0) >= 1) &&
                                (GetWindowTextLengthW(st->lbl_header) > 5);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
@@ -833,6 +1557,11 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st) {
             if (st->ui_font) DeleteObject(st->ui_font);
             if (st->bold_font) DeleteObject(st->bold_font);
+            if (st->title_font) DeleteObject(st->title_font);
+            if (st->small_font) DeleteObject(st->small_font);
+            if (st->brush_canvas) DeleteObject(st->brush_canvas);
+            if (st->brush_card) DeleteObject(st->brush_card);
+            if (st->brush_input) DeleteObject(st->brush_input);
         }
         PostQuitMessage(0);
         return 0;
@@ -846,9 +1575,14 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RoInitialize(RO_INIT_MULTITHREADED);
+    enable_uxtheme_dark_mode_app();
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     InitCommonControlsEx(&icc);
+
+    Gdiplus::GdiplusStartupInput gp_in;
+    ULONG_PTR gp_token = 0;
+    Gdiplus::GdiplusStartup(&gp_token, &gp_in, nullptr);
 
     const std::wstring cmd_w = cmd_line ? std::wstring(cmd_line) : std::wstring();
     const bool self_test = cmd_w.find(L"--self-test-gui") != std::wstring::npos;
@@ -865,6 +1599,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
                 SetForegroundWindow(existing);
             }
             CloseHandle(single_mutex);
+            if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
             RoUninitialize();
             return 0;
         }
@@ -886,6 +1621,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         test_s.window_filter = "Genshin Impact";
         test_s.target_fps_mode = "2x";
         test_s.backend = "nvof";
+        test_s.quality = "balanced";
         test_s.vrr_clamp = true;
         test_s.show_fps_overlay = true;
         test_s.start_minimized = true;
@@ -895,6 +1631,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         p.window_filter = "Genshin Impact";
         p.target_fps_mode = "165";
         p.backend = "nvof";
+        p.quality = "balanced";
         p.hud_strength = "strong";
         p.vrr_clamp = true;
         p.show_fps_overlay = true;
@@ -908,15 +1645,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         ofg::TargetRateConfig rate_check{};
         bool mult_ok = ofg::parse_target_fps_mode("2.5x (Input)", rate_check) &&
                        std::abs(rate_check.multiplier - 2.5) < 1e-6;
+        ofg::QualityPreset q_check = ofg::QualityPreset::Auto;
+        bool q_ok = ofg::parse_quality_preset("performance", q_check) &&
+                    q_check == ofg::QualityPreset::Performance;
         const auto* matched = ofg::find_matching_profile(state.settings, "Genshin Impact - 6.0");
 
         if (state.settings.target_fps_mode != "2x" ||
             state.settings.backend != "nvof" ||
+            state.settings.quality != "balanced" ||
             !state.settings.vrr_clamp ||
             !state.settings.show_fps_overlay ||
             !state.settings.start_minimized ||
             !matched || matched->target_fps_mode != "165" ||
-            !mult_ok) {
+            !mult_ok || !q_ok) {
+            if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
             RoUninitialize();
             return 2;
         }
@@ -932,13 +1674,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     wc.hIcon = state.app_icon;
     wc.hIconSm = state.app_icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = L"OpenFrameGenGuiClass";
     RegisterClassExW(&wc);
 
     const UINT sys_dpi = GetDpiForSystem();
-    const int cw = MulDiv(540, static_cast<int>(sys_dpi), 96);
-    const int ch = MulDiv(486, static_cast<int>(sys_dpi), 96);
+    const int cw = MulDiv(580, static_cast<int>(sys_dpi), 96);
+    const int ch = MulDiv(564, static_cast<int>(sys_dpi), 96);
     RECT adj{0, 0, cw, ch};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRectExForDpi(&adj, style, FALSE, 0, sys_dpi);
@@ -954,6 +1696,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         nullptr, nullptr, hInst, &state);
     if (!hwnd) {
         if (single_mutex) CloseHandle(single_mutex);
+        if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
         RoUninitialize();
         return 1;
     }
@@ -977,6 +1720,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
 
     if (single_mutex) {
         CloseHandle(single_mutex);
+    }
+    if (gp_token) {
+        Gdiplus::GdiplusShutdown(gp_token);
     }
     RoUninitialize();
     if (self_test && !state.self_test_ok) {

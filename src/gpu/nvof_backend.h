@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/config.h"
+
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -23,7 +25,8 @@ public:
         uint32_t width,
         uint32_t height,
         ID3D11Buffer* cbuffer,
-        const std::wstring& shader_dir);
+        const std::wstring& shader_dir,
+        QualityPreset quality = QualityPreset::Quality);
 
     void pack_frame_luma(ID3D11ShaderResourceView* color_srv);
     bool execute(bool reset_temporal_hints, ID3D11UnorderedAccessView* out_flow_rg16f_uav);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(open_framegen VERSION 0.1.0 LANGUAGES CXX)
+project(open_framegen VERSION 0.2.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,11 +9,20 @@ if(NOT WIN32)
     message(FATAL_ERROR "open-framegen targets Windows 10/11 Direct3D 11.")
 endif()
 
+option(OFG_STATIC_CRT "Link MSVC static C/C++ runtime (/MT) for standalone binaries" ON)
+if(OFG_STATIC_CRT AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_compile_definitions(
     UNICODE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
+    OFG_VERSION_STRING="${PROJECT_VERSION}"
+    OFG_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    OFG_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    OFG_VERSION_PATCH=${PROJECT_VERSION_PATCH}
 )
 
 find_program(FXC_EXECUTABLE NAMES fxc fxc.exe
@@ -69,6 +78,7 @@ ofg_validate_cs("pyramid_cut.hlsl" "CSLumaHalf")
 ofg_validate_cs("pyramid_cut.hlsl" "CSDownsample2x")
 ofg_validate_cs("pyramid_cut.hlsl" "CSSceneCut")
 ofg_validate_cs("flow_pyramid.hlsl" "CSFlowLevel")
+ofg_validate_cs("flow_pyramid.hlsl" "CSFlowLevelBalanced")
 ofg_validate_cs("flow_pyramid.hlsl" "CSFlowMedian")
 ofg_validate_cs("disocclusion.hlsl" "CSDisocclusion")
 ofg_validate_cs("hud_mask.hlsl" "CSHudMask")
@@ -131,7 +141,7 @@ add_executable(OpenFrameGen WIN32
     resources/open_framegen.rc
 )
 target_compile_options(OpenFrameGen PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32)
+target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32 gdiplus uxtheme)
 
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
 target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc)
@@ -171,3 +181,24 @@ ofg_add_gpu_test(test_disocclusion tests/test_disocclusion.cpp)
 ofg_add_gpu_test(test_nvof_backend tests/test_nvof_backend.cpp)
 
 add_test(NAME test_gui_smoke COMMAND OpenFrameGen --self-test-gui)
+
+# Versioned package install & CPack rules
+install(TARGETS OpenFrameGen open-framegen ofg-bench RUNTIME DESTINATION .)
+install(FILES ${OFG_SHADER_FILES} ${OFG_CSO_OUTPUTS} DESTINATION shaders)
+install(FILES README.md LICENSE DESTINATION .)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md")
+    install(FILES CHANGELOG.md DESTINATION .)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Install.ps1")
+    install(FILES packaging/Install.ps1 packaging/Uninstall.ps1 DESTINATION .)
+endif()
+
+set(CPACK_PACKAGE_NAME "open-framegen")
+set(CPACK_PACKAGE_VENDOR "OpenFrameGen Contributors")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Zero-injection Windows Direct3D 11 real-time frame generation")
+set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
+set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
+set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
+set(CPACK_PACKAGE_FILE_NAME "open-framegen-v${PROJECT_VERSION}-win64")
+set(CPACK_GENERATOR "ZIP")
+include(CPack)

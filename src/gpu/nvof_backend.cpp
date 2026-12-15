@@ -84,7 +84,8 @@ bool NvOfBackend::initialize(
     uint32_t width,
     uint32_t height,
     ID3D11Buffer* cbuffer,
-    const std::wstring& shader_dir) {
+    const std::wstring& shader_dir,
+    QualityPreset quality) {
     shutdown();
 
     if (!device || !context || !cbuffer || width == 0 || height == 0) {
@@ -136,10 +137,14 @@ bool NvOfBackend::initialize(
 
     uint32_t min_w = 160;
     uint32_t min_h = 160;
+    uint32_t max_w = 8192;
+    uint32_t max_h = 8192;
     query_cap_min(impl_->api, impl_->handle, NV_OF_CAPS_WIDTH_MIN, min_w);
     query_cap_min(impl_->api, impl_->handle, NV_OF_CAPS_HEIGHT_MIN, min_h);
-    if (width < min_w || height < min_h) {
-        status_detail_ = "Resolution below NVOFA hardware minimum";
+    query_cap_min(impl_->api, impl_->handle, NV_OF_CAPS_WIDTH_MAX, max_w);
+    query_cap_min(impl_->api, impl_->handle, NV_OF_CAPS_HEIGHT_MAX, max_h);
+    if (width < min_w || height < min_h || width > max_w || height > max_h) {
+        status_detail_ = "Resolution outside NVOFA hardware bounds";
         shutdown();
         return false;
     }
@@ -157,7 +162,9 @@ bool NvOfBackend::initialize(
     init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
     init.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
     init.mode = NV_OF_MODE_OPTICALFLOW;
-    init.perfLevel = NV_OF_PERF_LEVEL_MEDIUM;
+    init.perfLevel = (quality == QualityPreset::Performance)
+        ? NV_OF_PERF_LEVEL_FAST
+        : ((quality == QualityPreset::Quality) ? NV_OF_PERF_LEVEL_SLOW : NV_OF_PERF_LEVEL_MEDIUM);
     init.enableExternalHints = NV_OF_FALSE;
     init.enableOutputCost = NV_OF_FALSE;
     init.disparityRange = NV_OF_STEREO_DISPARITY_RANGE_UNDEFINED;
@@ -167,7 +174,11 @@ bool NvOfBackend::initialize(
     init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
 
     NV_OF_STATUS st = impl_->api.nvOFInit(impl_->handle, &init);
-    if (st != NV_OF_SUCCESS) {
+    if (st != NV_OF_SUCCESS && init.perfLevel == NV_OF_PERF_LEVEL_SLOW) {
+        init.perfLevel = NV_OF_PERF_LEVEL_MEDIUM;
+        st = impl_->api.nvOFInit(impl_->handle, &init);
+    }
+    if (st != NV_OF_SUCCESS && init.perfLevel != NV_OF_PERF_LEVEL_FAST) {
         init.perfLevel = NV_OF_PERF_LEVEL_FAST;
         st = impl_->api.nvOFInit(impl_->handle, &init);
     }

@@ -42,6 +42,7 @@ struct LiveSessionStats {
     double effective_target_hz = 0.0;
     bool border_suppressed = false;
     std::string active_backend;
+    std::string active_quality;
     std::string active_capture;
     std::string exit_reason;
 };
@@ -61,6 +62,7 @@ public:
         recent_present_dt_ms.store(0.0);
         overlay_paused.store(false);
         active_backend_.clear();
+        active_quality_.clear();
     }
 
     void attach_session(DWORD tid, HANDLE stop_event) {
@@ -104,6 +106,16 @@ public:
         return active_backend_;
     }
 
+    void set_quality_name(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_quality_ = name;
+    }
+
+    std::string active_quality() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_quality_;
+    }
+
     std::atomic<uint64_t> captured_frames{0};
     std::atomic<uint64_t> presented_frames{0};
     std::atomic<uint64_t> synthesized_frames{0};
@@ -120,6 +132,7 @@ private:
     DWORD session_tid_ = 0;
     HANDLE stop_event_ = nullptr;
     std::string active_backend_;
+    std::string active_quality_;
 };
 
 LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller = nullptr);

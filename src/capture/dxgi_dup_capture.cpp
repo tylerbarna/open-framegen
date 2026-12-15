@@ -2,6 +2,7 @@
 
 #include "core/hr_check.h"
 
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
@@ -244,6 +245,7 @@ struct DxgiDupCapture::Impl {
     uint64_t qpc_freq = 10000000ULL;
 
     bool using_shared_device = false;
+    bool cross_adapter_sharing = false;
     Microsoft::WRL::ComPtr<ID3D11Device> dup_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> dup_context;
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
@@ -367,12 +369,49 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
     throw_if_failed(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
 
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    throw_if_failed(dxgi_dev->GetAdapter(&adapter), "GetAdapter failed");
+    Microsoft::WRL::ComPtr<IDXGIAdapter> dev_adapter;
+    throw_if_failed(dxgi_dev->GetAdapter(&dev_adapter), "GetAdapter failed");
+    DXGI_ADAPTER_DESC dev_ad_desc{};
+    dev_adapter->GetDesc(&dev_ad_desc);
+
+    // Find the adapter owning the target monitor (supports Optimus/hybrid laptops where display is on iGPU)
+    Microsoft::WRL::ComPtr<IDXGIAdapter> dup_adapter = dev_adapter;
+    bool is_cross_adapter = false;
+    const HMONITOR cur_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
+    if (cur_mon) {
+        auto adapter_owns_monitor = [](IDXGIAdapter* ad, HMONITOR mon) -> bool {
+            if (!ad) return false;
+            for (UINT i = 0;; ++i) {
+                Microsoft::WRL::ComPtr<IDXGIOutput> out;
+                if (ad->EnumOutputs(i, &out) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(out->GetDesc(&od)) && od.Monitor == mon) return true;
+            }
+            return false;
+        };
+
+        if (!adapter_owns_monitor(dev_adapter.Get(), cur_mon)) {
+            Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
+            if (SUCCEEDED(dev_adapter->GetParent(IID_PPV_ARGS(&fac))) && fac) {
+                for (UINT aidx = 0;; ++aidx) {
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+                    if (fac->EnumAdapters1(aidx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                    if (adapter_owns_monitor(cand.Get(), cur_mon)) {
+                        dup_adapter = cand;
+                        DXGI_ADAPTER_DESC cand_desc{};
+                        cand->GetDesc(&cand_desc);
+                        is_cross_adapter = (cand_desc.AdapterLuid.LowPart != dev_ad_desc.AdapterLuid.LowPart ||
+                                            cand_desc.AdapterLuid.HighPart != dev_ad_desc.AdapterLuid.HighPart);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT dup_hr = D3D11CreateDevice(
-        adapter.Get(),
+        dup_adapter.Get(),
         D3D_DRIVER_TYPE_UNKNOWN,
         nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -384,10 +423,14 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
         &impl_->dup_context);
     if (SUCCEEDED(dup_hr) && impl_->dup_device && impl_->dup_context) {
         impl_->using_shared_device = true;
-    } else {
+        impl_->cross_adapter_sharing = is_cross_adapter;
+    } else if (!is_cross_adapter) {
         impl_->using_shared_device = false;
+        impl_->cross_adapter_sharing = false;
         impl_->dup_device = device_;
         device_->GetImmediateContext(&impl_->dup_context);
+    } else {
+        throw_if_failed(dup_hr, "D3D11CreateDevice failed for monitor adapter");
     }
 
     if (!impl_->rebind_output()) {
@@ -498,19 +541,42 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                         tdesc.SampleDesc.Count = 1;
                         tdesc.Usage = D3D11_USAGE_DEFAULT;
                         tdesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                        tdesc.MiscFlags = impl_->using_shared_device ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : 0u;
+                        if (impl_->using_shared_device) {
+                            tdesc.MiscFlags = impl_->cross_adapter_sharing
+                                ? (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                                : D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+                        } else {
+                            tdesc.MiscFlags = 0u;
+                        }
 
                         bool created = SUCCEEDED(impl_->dup_device->CreateTexture2D(&tdesc, nullptr, &slot.dup_tex)) &&
                                        SUCCEEDED(impl_->dup_device->CreateRenderTargetView(slot.dup_tex.Get(), nullptr, &slot.dup_rtv));
                         if (created && impl_->using_shared_device) {
-                            Microsoft::WRL::ComPtr<IDXGIResource> shared_res;
-                            HANDLE shared_handle = nullptr;
-                            created = SUCCEEDED(slot.dup_tex.As(&slot.dup_mutex)) &&
-                                      SUCCEEDED(slot.dup_tex.As(&shared_res)) &&
-                                      SUCCEEDED(shared_res->GetSharedHandle(&shared_handle)) &&
-                                      shared_handle != nullptr &&
-                                      SUCCEEDED(device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&slot.consumer_tex))) &&
-                                      SUCCEEDED(slot.consumer_tex.As(&slot.consumer_mutex));
+                            if (impl_->cross_adapter_sharing) {
+                                Microsoft::WRL::ComPtr<IDXGIResource1> shared_res1;
+                                Microsoft::WRL::ComPtr<ID3D11Device1> dev1;
+                                HANDLE nt_handle = nullptr;
+                                created = SUCCEEDED(slot.dup_tex.As(&slot.dup_mutex)) &&
+                                          SUCCEEDED(slot.dup_tex.As(&shared_res1)) &&
+                                          SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&dev1))) &&
+                                          SUCCEEDED(shared_res1->CreateSharedHandle(
+                                              nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &nt_handle)) &&
+                                          nt_handle != nullptr;
+                                if (created) {
+                                    created = SUCCEEDED(dev1->OpenSharedResource1(nt_handle, IID_PPV_ARGS(&slot.consumer_tex))) &&
+                                              SUCCEEDED(slot.consumer_tex.As(&slot.consumer_mutex));
+                                    CloseHandle(nt_handle);
+                                }
+                            } else {
+                                Microsoft::WRL::ComPtr<IDXGIResource> shared_res;
+                                HANDLE shared_handle = nullptr;
+                                created = SUCCEEDED(slot.dup_tex.As(&slot.dup_mutex)) &&
+                                          SUCCEEDED(slot.dup_tex.As(&shared_res)) &&
+                                          SUCCEEDED(shared_res->GetSharedHandle(&shared_handle)) &&
+                                          shared_handle != nullptr &&
+                                          SUCCEEDED(device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&slot.consumer_tex))) &&
+                                          SUCCEEDED(slot.consumer_tex.As(&slot.consumer_mutex));
+                            }
                         } else if (created) {
                             slot.consumer_tex = slot.dup_tex;
                         }
@@ -732,131 +798,7 @@ void DxgiDupCapture::stop() {
     impl_->dup_context.Reset();
     impl_->dup_device.Reset();
     impl_->using_shared_device = false;
+    impl_->cross_adapter_sharing = false;
 }
-
-struct BlitPipeline {
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_blit;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_blit;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> blit_cb;
-    Microsoft::WRL::ComPtr<ID3D11SamplerState> point_clamp;
-    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_cull_none;
-
-    bool init(ID3D11Device* dev) {
-        if (vs_blit && ps_blit && blit_cb && point_clamp && rs_cull_none) {
-            return true;
-        }
-        if (!dev) return false;
-        Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
-        Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
-        Microsoft::WRL::ComPtr<ID3DBlob> err;
-        if (FAILED(D3DCompile(
-                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
-                nullptr, nullptr, "VSBlit", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
-            return false;
-        }
-        if (FAILED(D3DCompile(
-                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
-                nullptr, nullptr, "PSBlit", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps_blob, &err))) {
-            return false;
-        }
-        if (FAILED(dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_blit))) {
-            return false;
-        }
-        if (FAILED(dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_blit))) {
-            return false;
-        }
-        D3D11_BUFFER_DESC cbd{};
-        cbd.ByteWidth = sizeof(DupBlitCB);
-        cbd.Usage = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dev->CreateBuffer(&cbd, nullptr, &blit_cb))) {
-            return false;
-        }
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.MaxLOD = D3D11_FLOAT32_MAX;
-        if (FAILED(dev->CreateSamplerState(&sd, &point_clamp))) {
-            return false;
-        }
-        D3D11_RASTERIZER_DESC rd{};
-        rd.FillMode = D3D11_FILL_SOLID;
-        rd.CullMode = D3D11_CULL_NONE;
-        rd.DepthClipEnable = TRUE;
-        return SUCCEEDED(dev->CreateRasterizerState(&rd, &rs_cull_none));
-    }
-
-    void reset() {
-        vs_blit.Reset();
-        ps_blit.Reset();
-        blit_cb.Reset();
-        point_clamp.Reset();
-        rs_cull_none.Reset();
-    }
-
-    bool draw(
-        ID3D11Device* dev,
-        ID3D11DeviceContext* ctx,
-        ID3D11Texture2D* src_tex,
-        const D3D11_TEXTURE2D_DESC& ddesc,
-        ID3D11RenderTargetView* dst_rtv,
-        UINT src_x, UINT src_y, UINT copy_w, UINT copy_h,
-        UINT dst_x, UINT dst_y) {
-        if (!init(dev) || !ctx || !src_tex || !dst_rtv || ddesc.Width == 0 || ddesc.Height == 0 || copy_w == 0 || copy_h == 0) {
-            return false;
-        }
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> src_srv;
-        if (FAILED(dev->CreateShaderResourceView(src_tex, nullptr, &src_srv))) {
-            return false;
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->Map(blit_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            return false;
-        }
-        auto* cb = static_cast<DupBlitCB*>(mapped.pData);
-        cb->uv_min[0] = static_cast<float>(src_x) / static_cast<float>(ddesc.Width);
-        cb->uv_min[1] = static_cast<float>(src_y) / static_cast<float>(ddesc.Height);
-        cb->uv_size[0] = static_cast<float>(copy_w) / static_cast<float>(ddesc.Width);
-        cb->uv_size[1] = static_cast<float>(copy_h) / static_cast<float>(ddesc.Height);
-        cb->is_scrgb_hdr = (ddesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
-        cb->pad[0] = cb->pad[1] = cb->pad[2] = 0u;
-        ctx->Unmap(blit_cb.Get(), 0);
-
-        D3D11_VIEWPORT vp{};
-        vp.TopLeftX = static_cast<float>(dst_x);
-        vp.TopLeftY = static_cast<float>(dst_y);
-        vp.Width = static_cast<float>(copy_w);
-        vp.Height = static_cast<float>(copy_h);
-        vp.MaxDepth = 1.0f;
-
-        ID3D11RenderTargetView* rtvs[] = {dst_rtv};
-        ID3D11ShaderResourceView* srvs[] = {src_srv.Get()};
-        ID3D11Buffer* cbs[] = {blit_cb.Get()};
-        ID3D11SamplerState* samps[] = {point_clamp.Get()};
-
-        ctx->IASetInputLayout(nullptr);
-        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->RSSetState(rs_cull_none.Get());
-        ctx->RSSetViewports(1, &vp);
-        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
-        ctx->OMSetDepthStencilState(nullptr, 0u);
-        ctx->VSSetShader(vs_blit.Get(), nullptr, 0);
-        ctx->PSSetShader(ps_blit.Get(), nullptr, 0);
-        ctx->PSSetConstantBuffers(0, 1, cbs);
-        ctx->PSSetShaderResources(0, 1, srvs);
-        ctx->PSSetSamplers(0, 1, samps);
-        ctx->OMSetRenderTargets(1, rtvs, nullptr);
-        ctx->Draw(3, 0);
-
-        ID3D11RenderTargetView* null_rtv[1] = {};
-        ID3D11ShaderResourceView* null_srv[1] = {};
-        ctx->OMSetRenderTargets(1, null_rtv, nullptr);
-        ctx->PSSetShaderResources(0, 1, null_srv);
-        return true;
-    }
-};
 
 } // namespace ofg

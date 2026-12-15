@@ -14,7 +14,40 @@
 #include <iostream>
 #include <string>
 
+#ifndef OFG_VERSION_STRING
+#define OFG_VERSION_STRING "0.2.0"
+#endif
+
 namespace {
+
+const char* quality_label(ofg::QualityPreset q) {
+    switch (q) {
+    case ofg::QualityPreset::Quality: return "Quality";
+    case ofg::QualityPreset::Balanced: return "Balanced";
+    case ofg::QualityPreset::Performance: return "Performance";
+    default: return "Auto";
+    }
+}
+
+void parse_adapter_arg(const std::string& val, int& out_index, std::string& out_filter) {
+    out_index = -1;
+    out_filter.clear();
+    if (val.empty() || val == "auto" || val == "Auto") {
+        return;
+    }
+    bool all_digits = true;
+    for (char c : val) {
+        if (c < '0' || c > '9') {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        out_index = std::stoi(val);
+    } else {
+        out_filter = val;
+    }
+}
 
 std::string wide_to_utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -34,30 +67,33 @@ std::wstring utf8_to_wide(const std::string& s) {
 
 void print_help() {
     std::cout
-        << "open-framegen v0.1.0 (M1-M5 WGC + NVOFA/HLSL + DirectComposition)\n"
+        << "open-framegen v" << OFG_VERSION_STRING << " (Zero-Injection D3D11 Frame Generation)\n"
         << "Usage:\n"
-        << "  open-framegen --probe [--warp]\n"
+        << "  open-framegen --probe [--adapter <idx|name>] [--warp]\n"
         << "  open-framegen --list-windows\n"
-        << "  open-framegen --window-title \"Genshin Impact\" --target-fps 144 [--backend auto|nvof|hlsl]\n"
+        << "  open-framegen --window-title \"Game\" --target-fps 144 [--backend auto|nvof|hlsl] [--quality auto|quality|balanced|performance]\n"
         << "  open-framegen --hwnd 0x12345 --target-fps auto [--vrr-clamp --allow-tearing]\n\n"
         << "Options:\n"
-        << "  --probe                 Inspect active D3D11 adapter, tearing support, shaders, and NVOFA\n"
+        << "  --probe                 Inspect D3D11 adapters, UMA/iGPU, tearing support, shaders, and NVOFA\n"
         << "  --list-windows          List visible capturable windows and their sizes\n"
         << "  --window-title <substr> Case-insensitive substring match for target window\n"
         << "  --hwnd <hex_or_dec>     Explicit target window HWND\n"
         << "  --target-fps <hz|auto>  Target output FPS (e.g. 120, 144, 165, 240, 2x, or auto)\n"
         << "  --multiplier <m>        Multiplier relative to input FPS (e.g. 2.0, 2.4, 2.75)\n"
         << "  --backend <mode>        Motion backend: auto (default), nvof, or hlsl\n"
+        << "  --quality <preset>      Shader/flow preset: auto (default), quality, balanced, or performance\n"
+        << "  --adapter <idx|name>    GPU adapter selection: auto (default), adapter index, or name substring\n"
         << "  --capture <mode>        Capture backend: auto (default), wgc, or dxgi\n"
         << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
-        << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / Independent Flip)\n"
+        << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / FreeSync / G-Sync)\n"
         << "  --show-fps              Draw compact on-screen FPS / backend / frame-time HUD\n"
         << "  --profile <name>        Load saved window profile from settings.json\n"
         << "  --profile-gpu           Collect per-frame GPU timestamp queries (adds minor sync cost)\n"
         << "  --max-seconds <sec>     Automatically stop after <sec> seconds (0 = until closed/hotkey)\n"
         << "  --no-foreground-gate    Keep overlay active even when target window is not foreground\n"
         << "  --warp                  Force Microsoft WARP D3D11 software adapter\n"
+        << "  --version, -v           Print version and exit\n"
         << "  Panic Exit Hotkey:      Ctrl+Shift+F12 or Ctrl+C\n";
 }
 
@@ -120,6 +156,8 @@ int wmain(int argc, wchar_t** argv) {
             if (matched->backend == "nvof") cfg.backend = ofg::BackendKind::NvOf;
             else if (matched->backend == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
             else cfg.backend = ofg::BackendKind::Auto;
+            ofg::parse_quality_preset(matched->quality, cfg.quality);
+            parse_adapter_arg(settings.adapter, cfg.adapter_index, cfg.adapter_filter);
             if (matched->hud_strength == "strong") {
                 cfg.shader.hud_diff_thresh = 0.025f;
                 cfg.shader.hud_edge_thresh = 0.08f;
@@ -133,6 +171,10 @@ int wmain(int argc, wchar_t** argv) {
             const std::string& arg = args_u8[i];
             if (arg == "--help" || arg == "-h") {
                 print_help();
+                RoUninitialize();
+                return 0;
+            } else if (arg == "--version" || arg == "-v") {
+                std::cout << "open-framegen " << OFG_VERSION_STRING << "\n";
                 RoUninitialize();
                 return 0;
             } else if (arg == "--probe") {
@@ -190,6 +232,13 @@ int wmain(int argc, wchar_t** argv) {
                 else if (b == "nvof") cfg.backend = ofg::BackendKind::NvOf;
                 else if (b == "auto") cfg.backend = ofg::BackendKind::Auto;
                 else throw std::runtime_error("Invalid --backend value: " + b);
+            } else if (arg == "--quality" && i + 1 < argc) {
+                const std::string& q = args_u8[++i];
+                if (!ofg::parse_quality_preset(q, cfg.quality)) {
+                    throw std::runtime_error("Invalid --quality value: " + q);
+                }
+            } else if (arg == "--adapter" && i + 1 < argc) {
+                parse_adapter_arg(args_u8[++i], cfg.adapter_index, cfg.adapter_filter);
             } else if (arg == "--capture" && i + 1 < argc) {
                 const std::string& c = args_u8[++i];
                 if (c == "wgc") capture_mode = ofg::CaptureMode::Wgc;
@@ -230,12 +279,24 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         if (probe) {
-            ofg::D3D11Context ctx(cfg.force_warp);
+            const auto adapters = ofg::enumerate_hardware_adapters();
+            std::cout << "Detected hardware GPU adapters (" << adapters.size() << "):\n";
+            for (const auto& ad : adapters) {
+                std::cout << "  [" << ad.index << "] " << wide_to_utf8(ad.description)
+                          << " (" << ofg::vendor_name_from_id(ad.vendor_id)
+                          << ", VRAM=" << ad.dedicated_vram_mb << " MB"
+                          << ", type=" << (ad.is_uma ? "UMA/iGPU" : "Discrete")
+                          << ", outputs=" << (ad.has_outputs ? "yes" : "no") << ")\n";
+            }
+
+            ofg::D3D11Context ctx(cfg.force_warp, cfg.adapter_index, cfg.adapter_filter);
             const auto& info = ctx.adapter_info();
-            std::cout << "Adapter: " << wide_to_utf8(info.description)
-                      << " (vendor=0x" << std::hex << info.vendor_id
+            std::cout << "Selected adapter: [" << info.adapter_index << "] " << wide_to_utf8(info.description)
+                      << " (vendor=" << ofg::vendor_name_from_id(info.vendor_id)
+                      << " 0x" << std::hex << info.vendor_id
                       << ", device=0x" << info.device_id << std::dec
                       << ", VRAM=" << info.dedicated_vram_mb << " MB"
+                      << ", UMA=" << (info.is_uma ? "yes" : "no")
                       << ", WARP=" << (info.is_warp ? "yes" : "no") << ")\n";
             std::cout << "DXGI_FEATURE_PRESENT_ALLOW_TEARING: "
                       << (info.allow_tearing_supported ? "supported" : "not supported") << "\n";
@@ -243,10 +304,11 @@ int wmain(int argc, wchar_t** argv) {
             auto nvof = ofg::probe_nvof_support(ctx.device());
             std::cout << "NVOFA probe: " << nvof.detail << "\n";
 
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), cfg.shader, {}, cfg.backend);
-            interp.initialize(256, 256);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), cfg.shader, {}, cfg.backend, cfg.quality);
+            interp.initialize(1920, 1080);
             std::cout << "Active motion backend: "
-                      << (interp.active_backend() == ofg::BackendKind::NvOf ? "NVOFA" : "HLSL") << "\n";
+                      << (interp.active_backend() == ofg::BackendKind::NvOf ? "NVOFA" : "HLSL")
+                      << " | Active quality preset (1080p): " << quality_label(interp.active_quality()) << "\n";
             std::cout << "Effective target FPS for 60 Hz input: "
                       << ofg::FramePacer::effective_target_fps(cfg.rate, 60.0) << " Hz\n";
             RoUninitialize();
@@ -286,6 +348,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "Session exited (" << stats.exit_reason << "):\n"
                   << "  active_capture      = " << stats.active_capture << "\n"
                   << "  active_backend      = " << stats.active_backend << "\n"
+                  << "  active_quality      = " << stats.active_quality << "\n"
                   << "  effective_target_hz = " << stats.effective_target_hz << "\n"
                   << "  border_suppressed   = " << (stats.border_suppressed ? "yes" : "no") << "\n"
                   << "  captured_frames     = " << stats.captured_frames << "\n"

@@ -1,0 +1,77 @@
+[CmdletBinding()]
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\OpenFrameGen"),
+    [switch]$AddToPath = $true,
+    [switch]$LaunchAfterInstall
+)
+
+$ErrorActionPreference = "Stop"
+$SourceDir = $PSScriptRoot
+$Version = "0.2.0"
+
+Write-Host "Installing OpenFrameGen v$Version to $InstallDir..."
+
+$StopProcs = @("OpenFrameGen", "open-framegen")
+foreach ($p in $StopProcs) {
+    Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "shaders") | Out-Null
+
+$CoreFiles = @("OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe", "README.md", "LICENSE", "CHANGELOG.md", "Uninstall.ps1")
+foreach ($file in $CoreFiles) {
+    $src = Join-Path $SourceDir $file
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination (Join-Path $InstallDir $file) -Force
+    }
+}
+
+$ShaderSrc = Join-Path $SourceDir "shaders"
+if (Test-Path $ShaderSrc) {
+    Copy-Item -Path (Join-Path $ShaderSrc "*") -Destination (Join-Path $InstallDir "shaders") -Force
+}
+
+$GuiExe = Join-Path $InstallDir "OpenFrameGen.exe"
+if (-not (Test-Path $GuiExe)) {
+    throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"
+}
+
+$StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$ShortcutPath = Join-Path $StartMenuDir "OpenFrameGen.lnk"
+$WshShell = New-Object -ComObject WScript.Shell
+$Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+$Shortcut.TargetPath = $GuiExe
+$Shortcut.WorkingDirectory = $InstallDir
+$Shortcut.IconLocation = "$GuiExe,0"
+$Shortcut.Description = "OpenFrameGen - Zero-injection Direct3D 11 frame generation"
+$Shortcut.Save()
+
+if ($AddToPath) {
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $Segments = @()
+    if ($UserPath) {
+        $Segments = $UserPath.Split(";") | Where-Object { $_ -and ($_.TrimEnd('\') -ne $InstallDir.TrimEnd('\')) }
+    }
+    $NewPath = (@($Segments) + $InstallDir) -join ";"
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+}
+
+$UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrameGen"
+New-Item -Path $UninstallKey -Force | Out-Null
+Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "OpenFrameGen"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value $Version
+Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "OpenFrameGen Contributors"
+Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
+Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$GuiExe,0"
+Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'Uninstall.ps1')`""
+Set-ItemProperty -Path $UninstallKey -Name "NoModify" -Value 1 -Type DWord
+Set-ItemProperty -Path $UninstallKey -Name "NoRepair" -Value 1 -Type DWord
+
+Write-Host "OpenFrameGen v$Version installed successfully."
+Write-Host "  Start Menu shortcut: $ShortcutPath"
+Write-Host "  CLI executable:      $(Join-Path $InstallDir 'open-framegen.exe')"
+
+if ($LaunchAfterInstall) {
+    Start-Process -FilePath $GuiExe -WorkingDirectory $InstallDir
+}

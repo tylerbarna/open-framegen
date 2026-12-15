@@ -27,6 +27,9 @@ fi
 mkdir -p "${INSTALL_DIR}/shaders"
 cp -f "${BUILD_DIR}/OpenFrameGen.exe" "${INSTALL_DIR}/OpenFrameGen.exe"
 cp -f "${BUILD_DIR}/open-framegen.exe" "${INSTALL_DIR}/open-framegen.exe"
+if [[ -f "${BUILD_DIR}/ofg-bench.exe" ]]; then
+    cp -f "${BUILD_DIR}/ofg-bench.exe" "${INSTALL_DIR}/ofg-bench.exe"
+fi
 cp -f "${BUILD_DIR}/shaders/"*.cso "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsl "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsli "${INSTALL_DIR}/shaders/"

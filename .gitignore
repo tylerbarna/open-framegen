@@ -1,5 +1,6 @@
 # Build outputs
 build/
+dist/
 out/
 bin/
 obj/
@@ -9,6 +10,11 @@ CMakeCache.txt
 cmake_install.cmake
 CTestTestfile.cmake
 compile_commands.json
+
+# Release packages
+*.zip
+*-Setup.exe
+*-SHA256.txt
 
 # Compiled binaries, symbols, and shader blobs
 *.exe

@@ -67,8 +67,18 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
     float2 conf = OccTex.SampleLevel(LinearClamp, uv, 0.0f);
 
-    float4 c0 = SampleCatmullRom5Tap(PrevTex, pos - alpha * v, full_size);
-    float4 c1 = SampleCatmullRom5Tap(CurrTex, pos + (1.0f - alpha) * v, full_size);
+    float4 c0;
+    float4 c1;
+    if (quality_mode >= 2u)
+    {
+        c0 = PrevTex.SampleLevel(LinearClamp, (pos - alpha * v) * inv_full, 0.0f);
+        c1 = CurrTex.SampleLevel(LinearClamp, (pos + (1.0f - alpha) * v) * inv_full, 0.0f);
+    }
+    else
+    {
+        c0 = SampleCatmullRom5Tap(PrevTex, pos - alpha * v, full_size);
+        c1 = SampleCatmullRom5Tap(CurrTex, pos + (1.0f - alpha) * v, full_size);
+    }
 
     float w0 = (1.0f - alpha) * max(conf.x, 0.05f);
     float w1 = alpha * max(conf.y, 0.05f);

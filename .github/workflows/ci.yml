@@ -1,31 +1,39 @@
-name: Windows D3D11 WARP CI
+name: Windows CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
 jobs:
   build-and-test:
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure MSVC x64 developer environment
+      - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Configure CMake (Ninja Release)
+      - name: Configure CMake (Release, Ninja)
         run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build
 
-      - name: Build and validate HLSL shaders
-        run: cmake --build build
+      - name: Build all targets and compile HLSL shaders
+        run: cmake --build build -- -j 4
 
-      - name: Run CTest suite (WARP software adapter)
+      - name: Run CTest suite (WARP & core)
         env:
           OFG_FORCE_WARP: "1"
         run: ctest --test-dir build --output-on-failure
+
+      - name: Verify CLI version and probe on WARP
+        run: |
+          build\open-framegen.exe --version
+          build\open-framegen.exe --probe --warp
+
+      - name: Build portable ZIP package
+        shell: pwsh
+        run: ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
