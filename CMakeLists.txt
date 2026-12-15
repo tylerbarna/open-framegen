@@ -37,6 +37,7 @@ set(OFG_SHADER_FILES
     "${OFG_SHADER_SRC_DIR}/hud_mask.hlsl"
     "${OFG_SHADER_SRC_DIR}/warp_composite.hlsl"
     "${OFG_SHADER_SRC_DIR}/nvof_convert.hlsl"
+    "${OFG_SHADER_SRC_DIR}/fps_overlay.hlsl"
 )
 
 set(OFG_SHADER_COPIES "")
@@ -75,6 +76,7 @@ ofg_validate_cs("hud_mask.hlsl" "CSHudDilate")
 ofg_validate_cs("warp_composite.hlsl" "CSWarpComposite")
 ofg_validate_cs("nvof_convert.hlsl" "CSPackLumaR8")
 ofg_validate_cs("nvof_convert.hlsl" "CSConvertNvOfFlow")
+ofg_validate_cs("fps_overlay.hlsl" "CSFpsOverlay")
 
 add_custom_target(ofg_validate_shaders ALL
     DEPENDS ${OFG_SHADER_COPIES} ${OFG_CSO_OUTPUTS}
@@ -115,6 +117,7 @@ add_executable(open-framegen
     src/app/main.cpp
     src/app/window_finder.cpp
     src/app/live_session.cpp
+    src/app/user_settings.cpp
 )
 target_compile_options(open-framegen PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(open-framegen PRIVATE ofg_core)
@@ -131,7 +134,7 @@ target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32)
 
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
 target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc)
-target_link_libraries(ofg-bench PRIVATE ofg_core)
+target_link_libraries(ofg-bench PRIVATE ofg_core windowscodecs)
 
 add_executable(ofg-test-target tools/ofg_test_target/main.cpp)
 target_compile_options(ofg-test-target PRIVATE /W4 /permissive- /EHsc)
@@ -155,6 +158,7 @@ add_test(NAME test_pacer_math COMMAND test_pacer_math)
 ofg_add_gpu_test(test_scene_cut tests/test_scene_cut.cpp)
 ofg_add_gpu_test(test_flow_accuracy tests/test_flow_accuracy.cpp)
 ofg_add_gpu_test(test_hud_mask tests/test_hud_mask.cpp)
+ofg_add_gpu_test(test_disocclusion tests/test_disocclusion.cpp)
 ofg_add_gpu_test(test_nvof_backend tests/test_nvof_backend.cpp)
 
 add_test(NAME test_gui_smoke COMMAND OpenFrameGen --self-test-gui)

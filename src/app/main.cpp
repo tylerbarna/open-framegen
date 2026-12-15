@@ -1,4 +1,5 @@
 #include "app/live_session.h"
+#include "app/user_settings.h"
 #include "app/window_finder.h"
 #include "core/config.h"
 #include "gpu/d3d11_context.h"
@@ -42,6 +43,8 @@ void print_help() {
         << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / Independent Flip)\n"
+        << "  --show-fps              Draw compact on-screen FPS / backend / frame-time HUD\n"
+        << "  --profile <name>        Load saved window profile from settings.json\n"
         << "  --profile-gpu           Collect per-frame GPU timestamp queries (adds minor sync cost)\n"
         << "  --max-seconds <sec>     Automatically stop after <sec> seconds (0 = until closed/hotkey)\n"
         << "  --no-foreground-gate    Keep overlay active even when target window is not foreground\n"
@@ -59,11 +62,54 @@ int main(int argc, char** argv) {
     bool probe = false;
     bool list_windows = false;
     bool allow_tearing = false;
+    bool show_fps_overlay = false;
     bool no_fg_gate = false;
     bool profile_gpu = false;
     double max_seconds = 0.0;
     std::string window_title_substr;
+    std::string profile_name;
     HWND explicit_hwnd = nullptr;
+
+    // First pass: check if --profile was provided so explicit CLI flags override profile values
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--profile" && i + 1 < argc) {
+            profile_name = argv[++i];
+        }
+    }
+    if (!profile_name.empty()) {
+        const auto settings = ofg::load_user_settings(ofg::default_settings_path());
+        const ofg::WindowProfile* matched = nullptr;
+        for (const auto& p : settings.profiles) {
+            if (_stricmp(p.name.c_str(), profile_name.c_str()) == 0 ||
+                _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0) {
+                matched = &p;
+                break;
+            }
+        }
+        if (!matched) {
+            matched = ofg::find_matching_profile(settings, profile_name);
+        }
+        if (!matched) {
+            std::cerr << "Saved profile \"" << profile_name << "\" not found in settings.json.\n";
+            RoUninitialize();
+            return 1;
+        }
+        window_title_substr = matched->window_filter;
+        ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
+        cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
+        allow_tearing = matched->allow_tearing;
+        show_fps_overlay = matched->show_fps_overlay;
+        if (matched->backend == "nvof") cfg.backend = ofg::BackendKind::NvOf;
+        else if (matched->backend == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
+        else cfg.backend = ofg::BackendKind::Auto;
+        if (matched->hud_strength == "strong") {
+            cfg.shader.hud_diff_thresh = 0.025f;
+            cfg.shader.hud_edge_thresh = 0.08f;
+        } else if (matched->hud_strength == "off") {
+            cfg.shader.hud_diff_thresh = 0.0f;
+            cfg.shader.hud_edge_thresh = 999.0f;
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -81,6 +127,10 @@ int main(int argc, char** argv) {
             cfg.rate.vrr_ceiling_clamp = true;
         } else if (arg == "--allow-tearing") {
             allow_tearing = true;
+        } else if (arg == "--show-fps") {
+            show_fps_overlay = true;
+        } else if (arg == "--profile" && i + 1 < argc) {
+            ++i;
         } else if (arg == "--no-foreground-gate") {
             no_fg_gate = true;
         } else if (arg == "--profile-gpu") {
@@ -176,6 +226,7 @@ int main(int argc, char** argv) {
         opts.target_hwnd = target;
         opts.app_cfg = cfg;
         opts.allow_tearing = allow_tearing;
+        opts.show_fps_overlay = show_fps_overlay;
         opts.no_foreground_gate = no_fg_gate;
         opts.profile_gpu = profile_gpu;
         opts.max_seconds = max_seconds;

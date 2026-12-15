@@ -1,9 +1,23 @@
 #pragma once
 
+#include "core/config.h"
+
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace ofg {
+
+struct WindowProfile {
+    std::string name;
+    std::string window_filter;
+    std::string target_fps_mode = "144";
+    std::string backend = "auto";
+    std::string hud_strength = "standard";
+    bool vrr_clamp = false;
+    bool allow_tearing = false;
+    bool show_fps_overlay = false;
+};
 
 struct UserSettings {
     std::string window_filter = "Genshin Impact";
@@ -13,10 +27,22 @@ struct UserSettings {
     bool vrr_clamp = false;
     bool allow_tearing = false;
     bool auto_attach = false;
+    bool show_fps_overlay = false;
+    bool start_minimized = false;
+    std::vector<WindowProfile> profiles;
 };
 
 std::filesystem::path default_settings_path();
 UserSettings load_user_settings(const std::filesystem::path& path);
 bool save_user_settings(const std::filesystem::path& path, const UserSettings& s);
+
+const WindowProfile* find_matching_profile(const UserSettings& s, const std::string& window_title);
+void upsert_profile(UserSettings& s, const WindowProfile& prof);
+bool remove_profile(UserSettings& s, const std::string& name);
+void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof);
+WindowProfile profile_from_settings(const UserSettings& s, const std::string& name = {});
+
+// Parses "auto", "144", "2x", "2.5x (Input)", etc. into TargetRateConfig.
+bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate);
 
 } // namespace ofg

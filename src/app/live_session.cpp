@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -60,6 +62,59 @@ const char* backend_label(BackendKind b) {
     case BackendKind::NvOf: return "NVOFA";
     case BackendKind::Hlsl: return "HLSL";
     default: return "Auto";
+    }
+}
+
+struct WinEventSyncContext {
+    HWND target_hwnd = nullptr;
+    bool no_foreground_gate = false;
+    std::atomic<bool>* stop_requested = nullptr;
+    std::atomic<bool>* capture_active = nullptr;
+    std::atomic<bool>* resize_pending = nullptr;
+    RECT* cur_bounds = nullptr;
+    OverlayWindow* overlay = nullptr;
+    LiveSessionController* controller = nullptr;
+    HANDLE stop_event = nullptr;
+    std::function<void(const std::string&)> set_exit_reason;
+    std::function<void()> sync_fn;
+};
+
+thread_local WinEventSyncContext* g_winevent_ctx = nullptr;
+
+void CALLBACK live_win_event_proc(
+    HWINEVENTHOOK,
+    DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    LONG id_child,
+    DWORD,
+    DWORD) {
+    auto* ctx = g_winevent_ctx;
+    if (!ctx || !ctx->stop_requested || ctx->stop_requested->load()) {
+        return;
+    }
+
+    if (event == EVENT_OBJECT_DESTROY) {
+        if (hwnd == ctx->target_hwnd && id_object == OBJID_WINDOW && id_child == CHILDID_SELF) {
+            if (ctx->set_exit_reason) ctx->set_exit_reason("target_window_closed");
+            ctx->stop_requested->store(true);
+            if (ctx->stop_event) SetEvent(ctx->stop_event);
+            if (ctx->overlay && ctx->overlay->hwnd()) {
+                ShowWindow(ctx->overlay->hwnd(), SW_HIDE);
+            }
+            PostQuitMessage(0);
+        }
+        return;
+    }
+
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (hwnd != ctx->target_hwnd || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+            return;
+        }
+    }
+
+    if (ctx->sync_fn) {
+        ctx->sync_fn();
     }
 }
 
@@ -263,6 +318,24 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         warp_times_ms.push_back(interp.last_timings().pass4_warp_ms);
                     }
+                    if (opts.show_fps_overlay) {
+                        const double in_hz = pacer.estimated_input_fps();
+                        const double out_hz = FramePacer::effective_target_fps(cfg.rate, in_hz);
+                        const double dt_ms = has_prev_present && controller
+                            ? controller->recent_present_dt_ms.load()
+                            : (1000.0 / std::max(out_hz, 1.0));
+                        char hud_buf[64]{};
+                        std::snprintf(
+                            hud_buf,
+                            sizeof(hud_buf),
+                            "OFG %d->%d FPS | %s | %.1fms%s",
+                            static_cast<int>(std::llround(in_hz)),
+                            static_cast<int>(std::llround(out_hz)),
+                            backend_label(interp.active_backend()),
+                            dt_ms,
+                            overlay.tearing_enabled() ? " VRR" : "");
+                        interp.render_fps_overlay(out_tex.Get(), hud_buf);
+                    }
 
                     clock.sleep_until_us(job.present_deadline_us);
                     if (stop_requested.load() || !capture_active.load()) {
@@ -303,6 +376,58 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         }
     });
 
+    auto sync_target_state = [&]() {
+        if (stop_requested.load()) return;
+        if (!IsWindow(opts.target_hwnd)) {
+            set_exit_reason("target_window_closed");
+            stop_requested.store(true);
+            SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindow(overlay.hwnd(), SW_HIDE);
+            PostQuitMessage(0);
+            return;
+        }
+        RECT next_bounds{};
+        const bool bounds_ok = get_window_capture_bounds(opts.target_hwnd, next_bounds);
+        const bool fg_ok = opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd);
+        const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
+
+        if (should_active != capture_active.load()) {
+            capture_active.store(should_active);
+            overlay.set_visible(should_active);
+            if (controller) controller->overlay_paused.store(!should_active);
+        }
+        if (should_active && (!rects_equal(cur_bounds, next_bounds) || resize_pending.exchange(false))) {
+            cur_bounds = next_bounds;
+            overlay.update_bounds(cur_bounds);
+        }
+    };
+
+    WinEventSyncContext we_ctx{};
+    we_ctx.target_hwnd = opts.target_hwnd;
+    we_ctx.no_foreground_gate = opts.no_foreground_gate;
+    we_ctx.stop_requested = &stop_requested;
+    we_ctx.capture_active = &capture_active;
+    we_ctx.resize_pending = &resize_pending;
+    we_ctx.cur_bounds = &cur_bounds;
+    we_ctx.overlay = &overlay;
+    we_ctx.controller = controller;
+    we_ctx.stop_event = stop_event;
+    we_ctx.set_exit_reason = set_exit_reason;
+    we_ctx.sync_fn = sync_target_state;
+    g_winevent_ctx = &we_ctx;
+
+    DWORD target_pid = 0;
+    GetWindowThreadProcessId(opts.target_hwnd, &target_pid);
+    HWINEVENTHOOK hook_fg = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, live_win_event_proc,
+        0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK hook_min = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, live_win_event_proc,
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK hook_obj = SetWinEventHook(
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, nullptr, live_win_event_proc,
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
     const UINT_PTR timer_id = SetTimer(nullptr, 1, 50, nullptr);
     MSG msg{};
     while (!stop_requested.load()) {
@@ -329,31 +454,16 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 SetEvent(stop_event);
                 break;
             }
-            if (!IsWindow(opts.target_hwnd)) {
-                set_exit_reason("target_window_closed");
-                stop_requested.store(true);
-                SetEvent(stop_event);
-                break;
-            }
-
-            RECT next_bounds{};
-            const bool bounds_ok = get_window_capture_bounds(opts.target_hwnd, next_bounds);
-            const bool fg_ok = opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd);
-            const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
-
-            if (should_active != capture_active.load()) {
-                capture_active.store(should_active);
-                overlay.set_visible(should_active);
-                if (controller) controller->overlay_paused.store(!should_active);
-            }
-            if (should_active && (!rects_equal(cur_bounds, next_bounds) || resize_pending.exchange(false))) {
-                cur_bounds = next_bounds;
-                overlay.update_bounds(cur_bounds);
-            }
+            sync_target_state();
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    if (hook_obj) UnhookWinEvent(hook_obj);
+    if (hook_min) UnhookWinEvent(hook_min);
+    if (hook_fg) UnhookWinEvent(hook_fg);
+    g_winevent_ctx = nullptr;
 
     stop_requested.store(true);
     if (stop_event) {

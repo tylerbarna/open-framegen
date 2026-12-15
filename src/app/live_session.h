@@ -15,6 +15,7 @@ struct LiveSessionOptions {
     HWND target_hwnd = nullptr;
     AppConfig app_cfg{};
     bool allow_tearing = false;
+    bool show_fps_overlay = false;
     bool no_foreground_gate = false;
     bool profile_gpu = false;
     bool install_console_handler = true;

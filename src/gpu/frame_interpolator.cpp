@@ -39,6 +39,7 @@ FrameInterpolator::FrameInterpolator(
     cs_hud_mask_      = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudMask");
     cs_hud_dilate_    = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudDilate");
     cs_warp_composite_= compile_compute_shader(device_, (base / L"warp_composite.hlsl").wstring(), "CSWarpComposite");
+    cs_fps_overlay_   = compile_compute_shader(device_, (base / L"fps_overlay.hlsl").wstring(), "CSFpsOverlay");
 
     D3D11_BUFFER_DESC cb_desc{};
     cb_desc.ByteWidth = sizeof(FrameParamsCB);
@@ -46,6 +47,13 @@ FrameInterpolator::FrameInterpolator(
     cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     throw_if_failed(device_->CreateBuffer(&cb_desc, nullptr, &cbuffer_), "CreateBuffer(FrameParamsCB) failed");
+
+    D3D11_BUFFER_DESC fps_cb_desc{};
+    fps_cb_desc.ByteWidth = sizeof(FpsOverlayCB);
+    fps_cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    fps_cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    fps_cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    throw_if_failed(device_->CreateBuffer(&fps_cb_desc, nullptr, &fps_overlay_cbuffer_), "CreateBuffer(FpsOverlayCB) failed");
 
     D3D11_SAMPLER_DESC samp_desc{};
     samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -162,6 +170,10 @@ void FrameInterpolator::update_cb(
     cb->occ_thresh = cfg_.occ_thresh;
     cb->hud_diff_thresh = cfg_.hud_diff_thresh;
     cb->hud_edge_thresh = cfg_.hud_edge_thresh;
+    cb->cut_hist_thresh = cfg_.cut_hist_thresh;
+    cb->pad0 = 0.0f;
+    cb->pad1 = 0.0f;
+    cb->pad2 = 0.0f;
     context_->Unmap(cbuffer_.Get(), 0);
 }
 
@@ -410,6 +422,51 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
             last_timings_.pass4_warp_ms = elapsed_ms(5, 6, disj.Frequency);
         }
     }
+}
+
+void FrameInterpolator::render_fps_overlay(ID3D11Texture2D* out_rgba8, const std::string& text) {
+    if (!out_rgba8 || text.empty() || width_ < 64 || height_ < 32 || !cs_fps_overlay_) {
+        return;
+    }
+
+    const uint32_t scale = (height_ >= 900) ? 2u : 1u;
+    const uint32_t max_chars = std::min<uint32_t>(48u, static_cast<uint32_t>(text.size()));
+    const uint32_t box_w = std::min<uint32_t>(width_ - 8u, (max_chars * 5u + 9u) * scale);
+    const uint32_t box_h = std::min<uint32_t>(height_ - 8u, 12u * scale);
+    const uint32_t origin_x = (width_ >= 400) ? 14u : 6u;
+    const uint32_t origin_y = (height_ >= 400) ? 14u : 6u;
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(
+        context_->Map(fps_overlay_cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped),
+        "Map(fps_overlay_cbuffer) failed");
+    auto* cb = static_cast<FpsOverlayCB*>(mapped.pData);
+    std::memset(cb, 0, sizeof(FpsOverlayCB));
+    cb->target_size[0] = width_;
+    cb->target_size[1] = height_;
+    cb->box_origin[0] = origin_x;
+    cb->box_origin[1] = origin_y;
+    cb->box_size[0] = box_w;
+    cb->box_size[1] = box_h;
+    cb->char_count = max_chars;
+    cb->scale = scale;
+    for (uint32_t i = 0; i < max_chars; ++i) {
+        const uint32_t word_idx = i >> 2u;
+        const uint32_t shift = (i & 3u) * 8u;
+        cb->packed_chars[word_idx] |= (static_cast<uint32_t>(static_cast<uint8_t>(text[i])) << shift);
+    }
+    context_->Unmap(fps_overlay_cbuffer_.Get(), 0);
+
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
+    throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(fps_overlay) failed");
+
+    context_->CSSetShader(cs_fps_overlay_.Get(), nullptr, 0);
+    ID3D11Buffer* cbs[] = {fps_overlay_cbuffer_.Get()};
+    context_->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    context_->Dispatch((box_w + 15u) / 16u, (box_h + 15u) / 16u, 1u);
+    clear_cs_bindings();
 }
 
 Microsoft::WRL::ComPtr<ID3D11Texture2D> FrameInterpolator::create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt) const {

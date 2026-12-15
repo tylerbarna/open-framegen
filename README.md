@@ -10,16 +10,16 @@ An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-g
 
 ### Build, Install & Test (WSL + Windows SDK / MSVC)
 ```bash
-bash scripts/build_and_test.sh       # Compiles Release targets (-j 4) + runs 10/10 CTest GPU & WARP suites
+bash scripts/build_and_test.sh       # Compiles Release targets (-j 4) + runs 12/12 CTest GPU & WARP suites
 bash scripts/install_windows_app.sh  # Installs OpenFrameGen.exe to %LOCALAPPDATA%\Programs\OpenFrameGen + Start Menu shortcut
 bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + overlay smoke test
 ```
 
 ### Desktop GUI & Start Menu Launch (`OpenFrameGen.exe`)
-1. Open **OpenFrameGen** from the Windows Start Menu (installed at `%LOCALAPPDATA%\Programs\OpenFrameGen\OpenFrameGen.exe`).
-2. Pick a window from the active window dropdown (or type/save a window title such as `Genshin Impact` and enable **Auto-Attach**).
-3. Choose target refresh rate (`Auto Monitor Hz`, `120`, `144`, `165`, `240`, or custom FPS), motion backend (`Auto (NVOFA -> HLSL)`, `NVOFA`, or `HLSL`), HUD sensitivity (`Standard`, `Strong`, `Off`), and VRR options (**VRR -3 Hz Clamp**, **ALLOW_TEARING**).
-4. Click **Start FrameGen** (minimizing closes to the system tray; `Ctrl+Shift+F12` stops capture immediately from any fullscreen/borderless app). Settings persist in `%APPDATA%\OpenFrameGen\settings.json`.
+1. Open **OpenFrameGen** from the Windows Start Menu (installed at `%LOCALAPPDATA%\Programs\OpenFrameGen\OpenFrameGen.exe`; supports `--minimized`).
+2. Pick a window from the active window dropdown (or type/save a per-window profile under **Profile** and enable **Auto-Attach**).
+3. Choose target refresh rate (`Auto (Display Hz)`, `120`, `144`, `165`, `240`, `2x/3x/4x (Input)`, or custom FPS/`Nx`), motion backend (`Auto (NVOFA -> HLSL)`, `NVOFA`, or `HLSL`), HUD guard (`Standard`, `Strong`, `Off`), VRR options (**VRR -3 Hz Clamp**, **ALLOW_TEARING**), **Show FPS / Frame-Time HUD**, and **Start Minimized to Tray**.
+4. Click **Start Frame Generation** (minimizing closes to the system tray; `Ctrl+Shift+F12` stops capture immediately from any fullscreen/borderless app). Settings and per-window profiles persist in `%APPDATA%\OpenFrameGen\settings.json`.
 
 ### CLI Usage (`%LOCALAPPDATA%\Programs\OpenFrameGen\open-framegen.exe`)
 ```powershell
@@ -29,9 +29,10 @@ bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + 
 # 2. List capturable windows and sizes
 .\open-framegen.exe --list-windows
 
-# 3. Attach to a borderless/windowed game at 144 Hz (or auto monitor Hz)
-.\open-framegen.exe --window-title "Genshin Impact" --target-fps 144 --backend auto
+# 3. Attach to a borderless/windowed game at 144 Hz, 2x multiplier, or saved profile
+.\open-framegen.exe --window-title "Genshin Impact" --target-fps 144 --backend auto --show-fps
 .\open-framegen.exe --window-title "Genshin Impact" --target-fps auto --vrr-clamp --allow-tearing
+.\open-framegen.exe --profile "Genshin Impact"
 ```
 
 ### Built-In Safety Guardrails
@@ -236,7 +237,7 @@ open-framegen/
 |   |-- open_framegen.rc            # Embedded resource script
 |   `-- app.manifest                # Common Controls v6 + PerMonitorV2 DPI manifest
 |-- scripts/
-|   |-- build_and_test.sh           # MSVC Release build + 10/10 CTest verification
+|   |-- build_and_test.sh           # MSVC Release build + 12/12 CTest verification
 |   |-- install_windows_app.sh      # Installs OpenFrameGen.exe + Start Menu shortcut
 |   `-- test_live_session.sh        # Self-terminating live WGC + overlay smoke test
 |-- third_party/
@@ -245,24 +246,26 @@ open-framegen/
 |       `-- nvOpticalFlowD3D11.h
 |-- shaders/
 |   |-- common.hlsli
-|   |-- pyramid_cut.hlsl            # Pass 0: Rec.709 luma pyramid + 64-bin scene-cut detection
+|   |-- pyramid_cut.hlsl            # Pass 0: Rec.709 luma pyramid + 64-bin histogram & MAD cut detection
 |   |-- flow_pyramid.hlsl           # Pass 1A: Universal HLSL cs_5_0 bidirectional flow
 |   |-- nvof_convert.hlsl           # Pass 1B: R8 luma pack & NVOFA S10.5 flow conversion
-|   |-- disocclusion.hlsl           # Pass 2: Forward-backward consistency & occlusion weights
+|   |-- disocclusion.hlsl           # Pass 2: Multi-span divergence & occlusion weights
 |   |-- hud_mask.hlsl               # Pass 3: 3-frame static-UI detector & dilation
-|   `-- warp_composite.hlsl         # Pass 4: Bicubic warp + HUD composite / cut passthrough
+|   |-- warp_composite.hlsl         # Pass 4: Bicubic warp + HUD composite / cut passthrough
+|   `-- fps_overlay.hlsl            # Optional compact VRAM-resident FPS / backend HUD pill
 |-- src/
 |   |-- core/                       # Logging, COM helpers, high-res QPC timer, config JSON
 |   |-- capture/                    # WGC FreeThreaded backend
 |   |-- gpu/                        # D3D11 device, shader/.cso loader, Pass 0..4 runner, NVOFA loader
-|   |-- overlay/                    # DirectComposition click-through HWND + WinEvent lifecycle
+|   |-- overlay/                    # DirectComposition / ALLOW_TEARING click-through HWND
 |   |-- pacing/                     # Rolling T_in estimator + dual-deadline pacer + stall guard
-|   |-- app/                        # CLI entry point, live session controller, JSON user settings
-|   `-- gui/                        # Native Win32 GUI + tray + global hotkey (`OpenFrameGen.exe`)
+|   |-- app/                        # CLI entry point, SetWinEventHook session, JSON profiles
+|   `-- gui/                        # Native Win32 GUI + tray + profiles + hotkey (`OpenFrameGen.exe`)
 |-- tools/
-|   |-- ofg_bench/                  # 2560x1440 HLSL vs NVOFA benchmark & GPU pass profiler
-|   `-- test_target/                # 320x240 SW_SHOWNOACTIVATE synthetic capture target
+|   |-- ofg_bench/                  # 2560x1440 benchmark & `--frames-dir` PSNR/SSIM sequence evaluator
+|   `-- ofg_test_target/            # 320x240 SW_SHOWNOACTIVATE synthetic capture target
 `-- tests/
+    |-- test_disocclusion.cpp
     |-- test_flow_accuracy.cpp
     |-- test_hud_mask.cpp
     |-- test_nvof_backend.cpp
@@ -298,7 +301,7 @@ Runs on either the local hardware GPU or headless Microsoft `WARP` (`D3D_DRIVER_
 
 | Milestone | Deliverable | Verification Status |
 | :--- | :--- | :--- |
-| **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` `.cso` shader compiler + fallback, `WARP` headless test runner | Done (`10/10` CTest GPU & WARP tests pass in `4.73 s`) |
+| **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` `.cso` shader compiler + fallback, `WARP` headless test runner | Done (`12/12` CTest GPU & WARP tests pass in `~5.8 s`) |
 | **M1** | `WGC` `CreateForWindow` -> `DirectComposition` click-through `60 Hz` passthrough + `SetWinEventHook` + `Ctrl+Shift+F12` + `3.0 s` watchdog | Done (`test_live_session.sh`: clean teardown, zero leaked handles/processes) |
 | **M2** | Rolling `T_in` estimator + continuous-phase `N -> M Hz` pacer (`120 / 144 / 165 / 240 / custom Hz` via `CreateWaitableTimerExW` + waitable swapchain) | Done (`test_pacer_math` + live `60 -> 144 Hz` `present_dt p50/p95 = 6.99 / 7.25 ms`, `0` dropped frames) |
 | **M3** | Universal HLSL `cs_5_0` pipeline (`Pass 0, 1A, 2, 3, 4`) + `ofg-bench` CLI | Done (`2560x1440` RTX 2080 HLSL: `2.390 ms` flow, `3.366 ms` median full cycle) |

@@ -2,12 +2,29 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 
 namespace ofg {
 
 namespace {
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string trim_ascii(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
 
 std::string json_escape(const std::string& in) {
     std::string out;
@@ -23,17 +40,47 @@ std::string json_escape(const std::string& in) {
     return out;
 }
 
-std::string extract_json_string(const std::string& json, const std::string& key, const std::string& fallback) {
+// Finds key at the top level of a JSON object snippet (brace depth == 1)
+size_t find_key_pos(const std::string& obj, const std::string& key) {
     const std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
+    bool in_str = false;
+    int depth = 0;
+    for (size_t i = 0; i < obj.size(); ++i) {
+        char c = obj[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < obj.size()) {
+                ++i;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            if (depth == 1 && obj.compare(i, needle.size(), needle) == 0) {
+                size_t after = i + needle.size();
+                while (after < obj.size() && std::isspace(static_cast<unsigned char>(obj[after]))) ++after;
+                if (after < obj.size() && obj[after] == ':') {
+                    return after + 1;
+                }
+            }
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    return std::string::npos;
+}
+
+std::string extract_json_string(const std::string& json, const std::string& key, const std::string& fallback) {
+    size_t pos = find_key_pos(json, key);
     if (pos == std::string::npos) return fallback;
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return fallback;
-    size_t q1 = json.find('"', pos + 1);
-    if (q1 == std::string::npos) return fallback;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return fallback;
 
     std::string val;
-    for (size_t i = q1 + 1; i < json.size(); ++i) {
+    for (size_t i = pos + 1; i < json.size(); ++i) {
         char c = json[i];
         if (c == '\\' && i + 1 < json.size()) {
             char next = json[++i];
@@ -51,17 +98,57 @@ std::string extract_json_string(const std::string& json, const std::string& key,
 }
 
 bool extract_json_bool(const std::string& json, const std::string& key, bool fallback) {
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
+    size_t pos = find_key_pos(json, key);
     if (pos == std::string::npos) return fallback;
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return fallback;
-    while (pos + 1 < json.size() && (json[pos + 1] == ' ' || json[pos + 1] == '\t')) {
-        ++pos;
-    }
-    if (json.compare(pos + 1, 4, "true") == 0) return true;
-    if (json.compare(pos + 1, 5, "false") == 0) return false;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (json.compare(pos, 4, "true") == 0) return true;
+    if (json.compare(pos, 5, "false") == 0) return false;
     return fallback;
+}
+
+std::vector<std::string> extract_json_object_array(const std::string& json, const std::string& key) {
+    std::vector<std::string> objs;
+    size_t pos = find_key_pos(json, key);
+    if (pos == std::string::npos) return objs;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size() || json[pos] != '[') return objs;
+
+    bool in_str = false;
+    int arr_depth = 0;
+    int obj_depth = 0;
+    size_t obj_start = std::string::npos;
+
+    for (size_t i = pos; i < json.size(); ++i) {
+        char c = json[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < json.size()) {
+                ++i;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '[') {
+            ++arr_depth;
+        } else if (c == ']') {
+            --arr_depth;
+            if (arr_depth <= 0) break;
+        } else if (c == '{') {
+            if (obj_depth == 0) {
+                obj_start = i;
+            }
+            ++obj_depth;
+        } else if (c == '}') {
+            --obj_depth;
+            if (obj_depth == 0 && obj_start != std::string::npos) {
+                objs.push_back(json.substr(obj_start, i - obj_start + 1));
+                obj_start = std::string::npos;
+            }
+        }
+    }
+    return objs;
 }
 
 } // namespace
@@ -92,6 +179,25 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.vrr_clamp = extract_json_bool(raw, "vrr_clamp", s.vrr_clamp);
     s.allow_tearing = extract_json_bool(raw, "allow_tearing", s.allow_tearing);
     s.auto_attach = extract_json_bool(raw, "auto_attach", s.auto_attach);
+    s.show_fps_overlay = extract_json_bool(raw, "show_fps_overlay", s.show_fps_overlay);
+    s.start_minimized = extract_json_bool(raw, "start_minimized", s.start_minimized);
+
+    for (const auto& obj : extract_json_object_array(raw, "profiles")) {
+        WindowProfile p{};
+        p.name = extract_json_string(obj, "name", "");
+        p.window_filter = extract_json_string(obj, "window_filter", "");
+        p.target_fps_mode = extract_json_string(obj, "target_fps_mode", "144");
+        p.backend = extract_json_string(obj, "backend", "auto");
+        p.hud_strength = extract_json_string(obj, "hud_strength", "standard");
+        p.vrr_clamp = extract_json_bool(obj, "vrr_clamp", false);
+        p.allow_tearing = extract_json_bool(obj, "allow_tearing", false);
+        p.show_fps_overlay = extract_json_bool(obj, "show_fps_overlay", false);
+        if (!p.window_filter.empty()) {
+            if (p.name.empty()) p.name = p.window_filter;
+            s.profiles.push_back(std::move(p));
+        }
+    }
+
     return s;
 }
 
@@ -111,9 +217,144 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"hud_strength\": \"" << json_escape(s.hud_strength) << "\",\n"
         << "  \"vrr_clamp\": " << (s.vrr_clamp ? "true" : "false") << ",\n"
         << "  \"allow_tearing\": " << (s.allow_tearing ? "true" : "false") << ",\n"
-        << "  \"auto_attach\": " << (s.auto_attach ? "true" : "false") << "\n"
-        << "}\n";
+        << "  \"auto_attach\": " << (s.auto_attach ? "true" : "false") << ",\n"
+        << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
+        << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n"
+        << "  \"profiles\": [";
+
+    if (!s.profiles.empty()) {
+        ofs << "\n";
+        for (size_t i = 0; i < s.profiles.size(); ++i) {
+            const auto& p = s.profiles[i];
+            ofs << "    {\n"
+                << "      \"name\": \"" << json_escape(p.name) << "\",\n"
+                << "      \"window_filter\": \"" << json_escape(p.window_filter) << "\",\n"
+                << "      \"target_fps_mode\": \"" << json_escape(p.target_fps_mode) << "\",\n"
+                << "      \"backend\": \"" << json_escape(p.backend) << "\",\n"
+                << "      \"hud_strength\": \"" << json_escape(p.hud_strength) << "\",\n"
+                << "      \"vrr_clamp\": " << (p.vrr_clamp ? "true" : "false") << ",\n"
+                << "      \"allow_tearing\": " << (p.allow_tearing ? "true" : "false") << ",\n"
+                << "      \"show_fps_overlay\": " << (p.show_fps_overlay ? "true" : "false") << "\n"
+                << "    }" << (i + 1 < s.profiles.size() ? "," : "") << "\n";
+        }
+        ofs << "  ]\n";
+    } else {
+        ofs << "]\n";
+    }
+    ofs << "}\n";
     return ofs.good();
+}
+
+const WindowProfile* find_matching_profile(const UserSettings& s, const std::string& window_title) {
+    const std::string title_l = to_lower_ascii(window_title);
+    if (title_l.empty()) return nullptr;
+
+    const WindowProfile* best = nullptr;
+    size_t best_len = 0;
+    for (const auto& p : s.profiles) {
+        const std::string filt_l = to_lower_ascii(p.window_filter);
+        if (!filt_l.empty() && title_l.find(filt_l) != std::string::npos) {
+            if (filt_l.size() > best_len) {
+                best = &p;
+                best_len = filt_l.size();
+            }
+        }
+    }
+    return best;
+}
+
+void upsert_profile(UserSettings& s, const WindowProfile& prof) {
+    if (prof.window_filter.empty()) return;
+    WindowProfile normalized = prof;
+    if (normalized.name.empty()) {
+        normalized.name = normalized.window_filter;
+    }
+    const std::string name_l = to_lower_ascii(normalized.name);
+    const std::string filt_l = to_lower_ascii(normalized.window_filter);
+
+    for (auto& existing : s.profiles) {
+        if (to_lower_ascii(existing.name) == name_l ||
+            to_lower_ascii(existing.window_filter) == filt_l) {
+            existing = normalized;
+            return;
+        }
+    }
+    s.profiles.push_back(std::move(normalized));
+}
+
+bool remove_profile(UserSettings& s, const std::string& name) {
+    const std::string needle = to_lower_ascii(name);
+    for (auto it = s.profiles.begin(); it != s.profiles.end(); ++it) {
+        if (to_lower_ascii(it->name) == needle || to_lower_ascii(it->window_filter) == needle) {
+            s.profiles.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof) {
+    s.window_filter = prof.window_filter;
+    s.target_fps_mode = prof.target_fps_mode;
+    s.backend = prof.backend;
+    s.hud_strength = prof.hud_strength;
+    s.vrr_clamp = prof.vrr_clamp;
+    s.allow_tearing = prof.allow_tearing;
+    s.show_fps_overlay = prof.show_fps_overlay;
+}
+
+WindowProfile profile_from_settings(const UserSettings& s, const std::string& name) {
+    WindowProfile p{};
+    p.name = name.empty() ? s.window_filter : name;
+    p.window_filter = s.window_filter;
+    p.target_fps_mode = s.target_fps_mode;
+    p.backend = s.backend;
+    p.hud_strength = s.hud_strength;
+    p.vrr_clamp = s.vrr_clamp;
+    p.allow_tearing = s.allow_tearing;
+    p.show_fps_overlay = s.show_fps_overlay;
+    return p;
+}
+
+bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate) {
+    std::string trimmed = trim_ascii(mode);
+    std::string lower = to_lower_ascii(trimmed);
+    if (lower.empty()) {
+        return false;
+    }
+
+    out_rate.auto_display_hz = false;
+    out_rate.multiplier = 0.0;
+
+    if (lower == "auto" || lower.find("auto") != std::string::npos) {
+        out_rate.auto_display_hz = true;
+        return true;
+    }
+
+    const size_t x_pos = lower.find('x');
+    if (x_pos != std::string::npos) {
+        try {
+            double mult = std::stod(lower.substr(0, x_pos));
+            if (mult >= 1.1 && mult <= 8.0) {
+                out_rate.multiplier = mult;
+                return true;
+            }
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    try {
+        double hz = std::stod(lower);
+        if (hz >= 24.0 && hz <= 500.0) {
+            out_rate.target_fps = hz;
+            return true;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 } // namespace ofg

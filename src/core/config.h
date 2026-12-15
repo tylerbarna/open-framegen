@@ -20,6 +20,7 @@ struct TargetRateConfig {
 
 struct ShaderParamsConfig {
     float cut_mad_thresh = 0.22f;
+    float cut_hist_thresh = 0.55f;
     float occ_thresh = 3.0f;
     float hud_diff_thresh = 0.015f;
     float hud_edge_thresh = 0.12f;

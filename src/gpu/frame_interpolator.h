@@ -43,6 +43,9 @@ public:
     // Runs Pass 4 for arbitrary continuous phase alpha in [0.0, 1.0] into out_rgba8 (DXGI_FORMAT_R8G8B8A8_UNORM).
     void render_phase(float alpha, ID3D11Texture2D* out_rgba8);
 
+    // Optional compact VRAM-resident FPS / backend HUD pill drawn directly into out_rgba8.
+    void render_fps_overlay(ID3D11Texture2D* out_rgba8, const std::string& text);
+
     // Helper factories & test/benchmark readback helpers (never called in real-time render loop).
     Microsoft::WRL::ComPtr<ID3D11Texture2D> create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) const;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> create_output_texture(uint32_t width, uint32_t height) const;
@@ -69,8 +72,22 @@ private:
         float occ_thresh;
         float hud_diff_thresh;
         float hud_edge_thresh;
+        float cut_hist_thresh;
+        float pad0;
+        float pad1;
+        float pad2;
     };
-    static_assert(sizeof(FrameParamsCB) == 48, "FrameParamsCB must be 16-byte aligned (48 bytes)");
+    static_assert(sizeof(FrameParamsCB) == 64, "FrameParamsCB must be 16-byte aligned (64 bytes)");
+
+    struct alignas(16) FpsOverlayCB {
+        uint32_t target_size[2];
+        uint32_t box_origin[2];
+        uint32_t box_size[2];
+        uint32_t char_count;
+        uint32_t scale;
+        uint32_t packed_chars[12];
+    };
+    static_assert(sizeof(FpsOverlayCB) == 80, "FpsOverlayCB must be 16-byte aligned (80 bytes)");
 
     struct TexView {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
@@ -103,6 +120,7 @@ private:
     PassTimingsMs last_timings_{};
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> cbuffer_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> fps_overlay_cbuffer_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_luma_half_;
@@ -114,6 +132,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_fps_overlay_;
 
     // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)
     TexView ring_[3];

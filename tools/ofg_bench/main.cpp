@@ -1,11 +1,16 @@
 #include "core/config.h"
+#include "core/hr_check.h"
 #include "gpu/d3d11_context.h"
 #include "gpu/frame_interpolator.h"
 #include "pacing/frame_pacer.h"
 
+#include <wincodec.h>
+#include <wrl/client.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -13,6 +18,119 @@
 #include <vector>
 
 namespace {
+
+struct LoadedImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+bool has_image_ext(const std::filesystem::path& p) {
+    std::wstring ext = p.extension().wstring();
+    for (wchar_t& ch : ext) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return ext == L".png" || ext == L".bmp" || ext == L".jpg" || ext == L".jpeg";
+}
+
+LoadedImage load_image_rgba_wic(IWICImagingFactory* factory, const std::filesystem::path& path) {
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    ofg::throw_if_failed(
+        factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder),
+        "WIC CreateDecoderFromFilename failed");
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    ofg::throw_if_failed(decoder->GetFrame(0, &frame), "WIC GetFrame(0) failed");
+
+    UINT w = 0;
+    UINT h = 0;
+    ofg::throw_if_failed(frame->GetSize(&w, &h), "WIC GetSize failed");
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    ofg::throw_if_failed(factory->CreateFormatConverter(&converter), "WIC CreateFormatConverter failed");
+    ofg::throw_if_failed(
+        converter->Initialize(
+            frame.Get(),
+            GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeCustom),
+        "WIC FormatConverter Initialize failed");
+
+    LoadedImage img{};
+    img.width = w;
+    img.height = h;
+    img.rgba.resize(static_cast<size_t>(w) * h * 4u);
+    ofg::throw_if_failed(
+        converter->CopyPixels(nullptr, w * 4u, static_cast<UINT>(img.rgba.size()), img.rgba.data()),
+        "WIC CopyPixels failed");
+    return img;
+}
+
+double compute_psnr_rgb(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double sse = 0.0;
+    uint64_t count = 0;
+    for (size_t i = 0; i < a.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) {
+            double diff = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
+            sse += diff * diff;
+            ++count;
+        }
+    }
+    double mse = sse / static_cast<double>(std::max<uint64_t>(1, count));
+    if (mse <= 1e-9) return 99.0;
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+double compute_luma_ssim(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
+    if (a.size() != b.size() || w < 8 || h < 8) return 0.0;
+    auto luma_at = [&](const std::vector<uint8_t>& buf, uint32_t x, uint32_t y) -> double {
+        const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+        return 0.2126 * buf[idx + 0] + 0.7152 * buf[idx + 1] + 0.0722 * buf[idx + 2];
+    };
+
+    constexpr double C1 = 6.5025;   // (0.01 * 255)^2
+    constexpr double C2 = 58.5225;  // (0.03 * 255)^2
+    double ssim_sum = 0.0;
+    uint64_t blocks = 0;
+
+    for (uint32_t by = 0; by + 8 <= h; by += 8) {
+        for (uint32_t bx = 0; bx + 8 <= w; bx += 8) {
+            double mu_x = 0.0, mu_y = 0.0;
+            for (uint32_t dy = 0; dy < 8; ++dy) {
+                for (uint32_t dx = 0; dx < 8; ++dx) {
+                    mu_x += luma_at(a, bx + dx, by + dy);
+                    mu_y += luma_at(b, bx + dx, by + dy);
+                }
+            }
+            mu_x /= 64.0;
+            mu_y /= 64.0;
+
+            double var_x = 0.0, var_y = 0.0, cov_xy = 0.0;
+            for (uint32_t dy = 0; dy < 8; ++dy) {
+                for (uint32_t dx = 0; dx < 8; ++dx) {
+                    double vx = luma_at(a, bx + dx, by + dy) - mu_x;
+                    double vy = luma_at(b, bx + dx, by + dy) - mu_y;
+                    var_x += vx * vx;
+                    var_y += vy * vy;
+                    cov_xy += vx * vy;
+                }
+            }
+            var_x /= 63.0;
+            var_y /= 63.0;
+            cov_xy /= 63.0;
+
+            double num = (2.0 * mu_x * mu_y + C1) * (2.0 * cov_xy + C2);
+            double den = (mu_x * mu_x + mu_y * mu_y + C1) * (var_x + var_y + C2);
+            ssim_sum += num / std::max(den, 1e-9);
+            ++blocks;
+        }
+    }
+    return blocks > 0 ? (ssim_sum / static_cast<double>(blocks)) : 0.0;
+}
 
 std::vector<uint8_t> make_synthetic_frame(uint32_t w, uint32_t h, float shift_x, float shift_y) {
     std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u);
@@ -46,6 +164,14 @@ double p99(std::vector<double> vals) {
     return vals[idx];
 }
 
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -56,6 +182,7 @@ int main(int argc, char** argv) {
     int iters = 30;
     bool force_warp = false;
     ofg::BackendKind backend = ofg::BackendKind::Auto;
+    std::string frames_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -64,6 +191,7 @@ int main(int argc, char** argv) {
         else if (arg == "--target-fps" && i + 1 < argc) target_fps = std::stod(argv[++i]);
         else if (arg == "--input-fps" && i + 1 < argc) input_fps = std::stod(argv[++i]);
         else if (arg == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
+        else if (arg == "--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
         else if (arg == "--warp") force_warp = true;
         else if (arg == "--backend" && i + 1 < argc) {
             std::string b = argv[++i];
@@ -75,6 +203,83 @@ int main(int argc, char** argv) {
 
     try {
         ofg::D3D11Context ctx(force_warp);
+
+        if (!frames_dir.empty()) {
+            ofg::throw_if_failed(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx failed");
+            struct CoUninitGuard {
+                ~CoUninitGuard() { CoUninitialize(); }
+            } co_guard;
+
+            std::vector<LoadedImage> images;
+            {
+                Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+                ofg::throw_if_failed(
+                    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)),
+                    "CoCreateInstance(WICImagingFactory) failed");
+
+                std::vector<std::filesystem::path> files;
+                for (const auto& entry : std::filesystem::directory_iterator(utf8_to_wide(frames_dir))) {
+                    if (entry.is_regular_file() && has_image_ext(entry.path())) {
+                        files.push_back(entry.path());
+                    }
+                }
+                std::sort(files.begin(), files.end());
+                if (files.size() < 3) {
+                    std::cerr << "ofg-bench --frames-dir requires at least 3 image frames.\n";
+                    return 1;
+                }
+
+                images.reserve(files.size());
+                for (const auto& f : files) {
+                    auto img = load_image_rgba_wic(wic.Get(), f);
+                    if (!images.empty() && (img.width != images[0].width || img.height != images[0].height)) {
+                        std::cerr << "Frame dimensions mismatch in " << f.string() << "\n";
+                        return 1;
+                    }
+                    images.push_back(std::move(img));
+                }
+            }
+
+            width = images[0].width;
+            height = images[0].height;
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
+            interp.initialize(width, height);
+            interp.set_profiling_enabled(true);
+
+            auto in_tex = interp.create_input_texture(width, height);
+            auto out_tex = interp.create_output_texture(width, height);
+
+            std::vector<double> psnrs, ssims, analysis_ms, warp_ms;
+            interp.upload_rgba8(in_tex.Get(), images[0].rgba, width, height);
+            interp.push_frame(in_tex.Get());
+
+            for (size_t idx = 2; idx < images.size(); idx += 2) {
+                interp.upload_rgba8(in_tex.Get(), images[idx].rgba, width, height);
+                interp.push_frame(in_tex.Get());
+                interp.render_phase(0.5f, out_tex.Get());
+
+                auto pred = interp.download_rgba8(out_tex.Get(), width, height);
+                const auto& gt = images[idx - 1].rgba;
+                psnrs.push_back(compute_psnr_rgb(pred, gt));
+                ssims.push_back(compute_luma_ssim(pred, gt, width, height));
+                analysis_ms.push_back(interp.last_timings().analysis_total_ms());
+                warp_ms.push_back(interp.last_timings().pass4_warp_ms);
+            }
+
+            double mean_psnr = std::accumulate(psnrs.begin(), psnrs.end(), 0.0) / std::max<size_t>(1, psnrs.size());
+            double mean_ssim = std::accumulate(ssims.begin(), ssims.end(), 0.0) / std::max<size_t>(1, ssims.size());
+            std::wcout << L"ofg-bench sequence: " << ctx.adapter_info().description
+                       << L" (" << width << L"x" << height << L", " << images.size()
+                       << L" frames, backend=" << (interp.active_backend() == ofg::BackendKind::NvOf ? L"NVOFA" : L"HLSL") << L")\n";
+            std::cout << std::fixed << std::setprecision(3);
+            std::cout << "Evaluated odd frames: " << psnrs.size() << "\n";
+            std::cout << "Mean Odd-Frame PSNR:  " << mean_psnr << " dB\n";
+            std::cout << "Mean Odd-Frame SSIM:  " << mean_ssim << "\n";
+            std::cout << "Median Analysis GPU:  " << median(analysis_ms) << " ms\n";
+            std::cout << "Median Warp GPU:      " << median(warp_ms) << " ms" << std::endl;
+            return 0;
+        }
+
         ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
         interp.initialize(width, height);
         interp.set_profiling_enabled(true);

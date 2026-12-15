@@ -12,6 +12,10 @@ cbuffer FrameParams : register(b0)
     float occ_thresh;
     float hud_diff_thresh;
     float hud_edge_thresh;
+    float cut_hist_thresh;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 SamplerState LinearClamp : register(s0);
