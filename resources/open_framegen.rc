@@ -1,0 +1,4 @@
+#include <winresrc.h>
+
+101 ICON "open_framegen.ico"
+1 24 "app.manifest"

@@ -1,0 +1,703 @@
+#include "app/live_session.h"
+#include "app/user_settings.h"
+#include "app/window_finder.h"
+#include "core/config.h"
+#include "gpu/d3d11_context.h"
+#include "gpu/nvof_probe.h"
+
+#include <commctrl.h>
+#include <roapi.h>
+#include <shellapi.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr UINT kWmTrayIcon = WM_APP + 1;
+constexpr UINT kWmSessionEnded = WM_APP + 2;
+constexpr UINT_PTR kTimerPoll = 1;
+constexpr UINT_PTR kTimerSelfTest = 2;
+constexpr int kPanicHotkeyId = 1;
+
+constexpr int kIdWindowCombo = 1001;
+constexpr int kIdRefreshBtn = 1002;
+constexpr int kIdFilterEdit = 1003;
+constexpr int kIdAutoAttachChk = 1004;
+constexpr int kIdTargetFpsCombo = 1005;
+constexpr int kIdBackendCombo = 1006;
+constexpr int kIdHudCombo = 1007;
+constexpr int kIdVrrClampChk = 1008;
+constexpr int kIdTearingChk = 1009;
+constexpr int kIdStartStopBtn = 1010;
+constexpr int kIdTrayBtn = 1011;
+constexpr int kIdHeaderLbl = 1012;
+constexpr int kIdStatusLbl = 1013;
+
+constexpr UINT kTrayCmdShow = 2001;
+constexpr UINT kTrayCmdToggle = 2002;
+constexpr UINT kTrayCmdExit = 2003;
+
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::wstring get_control_text(HWND ctrl) {
+    int len = GetWindowTextLengthW(ctrl);
+    if (len <= 0) return {};
+    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+    int got = GetWindowTextW(ctrl, buf.data(), len + 1);
+    if (got <= 0) return {};
+    buf.resize(static_cast<size_t>(got));
+    return buf;
+}
+
+struct GuiState {
+    HINSTANCE hinst = nullptr;
+    HWND hwnd = nullptr;
+    HFONT ui_font = nullptr;
+    HFONT bold_font = nullptr;
+    HICON app_icon = nullptr;
+    NOTIFYICONDATAW tray_nid{};
+    bool tray_added = false;
+    bool self_test_mode = false;
+    bool self_test_ok = false;
+
+    HWND lbl_header = nullptr;
+    HWND cmb_windows = nullptr;
+    HWND btn_refresh = nullptr;
+    HWND edt_filter = nullptr;
+    HWND chk_auto_attach = nullptr;
+    HWND cmb_fps = nullptr;
+    HWND cmb_backend = nullptr;
+    HWND cmb_hud = nullptr;
+    HWND chk_vrr_clamp = nullptr;
+    HWND chk_tearing = nullptr;
+    HWND btn_start_stop = nullptr;
+    HWND btn_tray = nullptr;
+    HWND lbl_status = nullptr;
+
+    std::vector<ofg::WindowEntry> listed_windows;
+    ofg::UserSettings settings;
+    std::filesystem::path settings_path;
+
+    std::atomic<bool> session_running{false};
+    bool auto_attach_suppressed = false;
+    ofg::LiveSessionController controller;
+    std::thread session_thread;
+    ofg::LiveSessionStats last_stats{};
+    std::wstring last_error;
+};
+
+int scaled(HWND hwnd, int px) {
+    UINT dpi = GetDpiForWindow(hwnd);
+    return MulDiv(px, static_cast<int>(dpi > 0 ? dpi : 96), 96);
+}
+
+void set_font(HWND child, HFONT font) {
+    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+void populate_window_list(GuiState* st) {
+    SendMessageW(st->cmb_windows, CB_RESETCONTENT, 0, 0);
+    st->listed_windows = ofg::enumerate_capturable_windows();
+    for (const auto& w : st->listed_windows) {
+        LONG width = w.bounds.right - w.bounds.left;
+        LONG height = w.bounds.bottom - w.bounds.top;
+        std::wostringstream oss;
+        oss << w.title << L"  [" << width << L"x" << height << L"]";
+        SendMessageW(st->cmb_windows, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oss.str().c_str()));
+    }
+    if (!st->listed_windows.empty()) {
+        SendMessageW(st->cmb_windows, CB_SETCURSEL, 0, 0);
+    }
+}
+
+ofg::UserSettings read_settings_from_ui(GuiState* st) {
+    ofg::UserSettings s = st->settings;
+    s.window_filter = wide_to_utf8(get_control_text(st->edt_filter));
+    s.auto_attach = (SendMessageW(st->chk_auto_attach, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    s.vrr_clamp = (SendMessageW(st->chk_vrr_clamp, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    s.allow_tearing = (SendMessageW(st->chk_tearing, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    std::wstring fps_txt = get_control_text(st->cmb_fps);
+    if (fps_txt.find(L"Auto") != std::wstring::npos || fps_txt == L"auto") {
+        s.target_fps_mode = "auto";
+    } else if (!fps_txt.empty()) {
+        s.target_fps_mode = wide_to_utf8(fps_txt);
+    }
+
+    LRESULT b_idx = SendMessageW(st->cmb_backend, CB_GETCURSEL, 0, 0);
+    if (b_idx == 1) s.backend = "nvof";
+    else if (b_idx == 2) s.backend = "hlsl";
+    else s.backend = "auto";
+
+    LRESULT h_idx = SendMessageW(st->cmb_hud, CB_GETCURSEL, 0, 0);
+    if (h_idx == 1) s.hud_strength = "strong";
+    else if (h_idx == 2) s.hud_strength = "off";
+    else s.hud_strength = "standard";
+
+    return s;
+}
+
+void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
+    SetWindowTextW(st->edt_filter, utf8_to_wide(s.window_filter).c_str());
+    SendMessageW(st->chk_auto_attach, BM_SETCHECK, s.auto_attach ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chk_vrr_clamp, BM_SETCHECK, s.vrr_clamp ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chk_tearing, BM_SETCHECK, s.allow_tearing ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    if (s.target_fps_mode == "auto") {
+        SendMessageW(st->cmb_fps, CB_SETCURSEL, 4, 0);
+    } else {
+        SetWindowTextW(st->cmb_fps, utf8_to_wide(s.target_fps_mode).c_str());
+    }
+
+    if (s.backend == "nvof") SendMessageW(st->cmb_backend, CB_SETCURSEL, 1, 0);
+    else if (s.backend == "hlsl") SendMessageW(st->cmb_backend, CB_SETCURSEL, 2, 0);
+    else SendMessageW(st->cmb_backend, CB_SETCURSEL, 0, 0);
+
+    if (s.hud_strength == "strong") SendMessageW(st->cmb_hud, CB_SETCURSEL, 1, 0);
+    else if (s.hud_strength == "off") SendMessageW(st->cmb_hud, CB_SETCURSEL, 2, 0);
+    else SendMessageW(st->cmb_hud, CB_SETCURSEL, 0, 0);
+}
+
+ofg::LiveSessionOptions build_session_options(const ofg::UserSettings& s, HWND target_hwnd) {
+    ofg::LiveSessionOptions opts{};
+    opts.target_hwnd = target_hwnd;
+    opts.allow_tearing = s.allow_tearing;
+    opts.install_console_handler = false;
+    opts.register_panic_hotkey = false; // GUI owns Ctrl+Shift+F12 globally
+
+    opts.app_cfg.rate.vrr_ceiling_clamp = s.vrr_clamp;
+    if (s.target_fps_mode == "auto") {
+        opts.app_cfg.rate.auto_display_hz = true;
+    } else {
+        try {
+            double hz = std::stod(s.target_fps_mode);
+            opts.app_cfg.rate.target_fps = std::clamp(hz, 24.0, 500.0);
+        } catch (...) {
+            opts.app_cfg.rate.target_fps = 144.0;
+        }
+    }
+
+    if (s.backend == "nvof") opts.app_cfg.backend = ofg::BackendKind::NvOf;
+    else if (s.backend == "hlsl") opts.app_cfg.backend = ofg::BackendKind::Hlsl;
+    else opts.app_cfg.backend = ofg::BackendKind::Auto;
+
+    if (s.hud_strength == "strong") {
+        opts.app_cfg.shader.hud_diff_thresh = 0.025f;
+        opts.app_cfg.shader.hud_edge_thresh = 0.08f;
+    } else if (s.hud_strength == "off") {
+        opts.app_cfg.shader.hud_diff_thresh = 0.0f;
+        opts.app_cfg.shader.hud_edge_thresh = 999.0f;
+    }
+
+    return opts;
+}
+
+void update_controls_enabled(GuiState* st) {
+    const BOOL editable = st->session_running.load() ? FALSE : TRUE;
+    EnableWindow(st->cmb_windows, editable);
+    EnableWindow(st->btn_refresh, editable);
+    EnableWindow(st->edt_filter, editable);
+    EnableWindow(st->cmb_fps, editable);
+    EnableWindow(st->cmb_backend, editable);
+    EnableWindow(st->cmb_hud, editable);
+    EnableWindow(st->chk_vrr_clamp, editable);
+    EnableWindow(st->chk_tearing, editable);
+    SetWindowTextW(
+        st->btn_start_stop,
+        st->session_running.load() ? L"Stop (Ctrl+Shift+F12)" : L"Start Frame Generation");
+}
+
+void update_status_text(GuiState* st) {
+    if (st->session_running.load()) {
+        std::wostringstream oss;
+        std::wstring backend = utf8_to_wide(st->controller.active_backend());
+        if (backend.empty()) backend = L"...";
+        oss << L"Active [" << backend << L" | "
+            << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz]";
+        if (st->controller.overlay_paused.load()) {
+            oss << L" (Paused: Alt+Tab / Minimized)";
+        } else {
+            oss << L" | Cap: " << st->controller.captured_frames.load()
+                << L" | Pres: " << st->controller.presented_frames.load()
+                << L" | Dt: " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
+        }
+        SetWindowTextW(st->lbl_status, oss.str().c_str());
+        return;
+    }
+
+    if (!st->last_error.empty()) {
+        SetWindowTextW(st->lbl_status, st->last_error.c_str());
+        return;
+    }
+
+    const auto s = read_settings_from_ui(st);
+    if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
+        std::wstring msg = L"Armed: Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"...";
+        SetWindowTextW(st->lbl_status, msg.c_str());
+    } else if (!st->last_stats.exit_reason.empty()) {
+        std::wostringstream oss;
+        oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
+            << L") | Pres: " << st->last_stats.presented_frames
+            << L", P50 dt: " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
+        SetWindowTextW(st->lbl_status, oss.str().c_str());
+    } else {
+        SetWindowTextW(st->lbl_status, L"Idle - select a running window or enable Auto-attach.");
+    }
+}
+
+void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
+    if (st->session_running.load() || !target_hwnd || !IsWindow(target_hwnd)) {
+        return;
+    }
+    if (st->session_thread.joinable()) {
+        st->session_thread.join();
+    }
+
+    st->settings = read_settings_from_ui(st);
+    ofg::save_user_settings(st->settings_path, st->settings);
+    st->last_error.clear();
+    st->controller.reset();
+    st->session_running.store(true);
+    update_controls_enabled(st);
+    update_status_text(st);
+
+    const ofg::LiveSessionOptions opts = build_session_options(st->settings, target_hwnd);
+    HWND gui_hwnd = st->hwnd;
+    st->session_thread = std::thread([st, opts, gui_hwnd]() {
+        try {
+            st->last_stats = ofg::run_live_session(opts, &st->controller);
+        } catch (const std::exception& ex) {
+            st->last_error = L"Error: " + utf8_to_wide(ex.what());
+        }
+        st->session_running.store(false);
+        PostMessageW(gui_hwnd, kWmSessionEnded, 0, 0);
+    });
+}
+
+void stop_active_session(GuiState* st, bool suppress_auto_attach) {
+    if (suppress_auto_attach) {
+        st->auto_attach_suppressed = true;
+    }
+    st->controller.request_stop();
+    if (st->session_thread.joinable()) {
+        st->session_thread.join();
+    }
+    st->session_running.store(false);
+    update_controls_enabled(st);
+    update_status_text(st);
+}
+
+void init_hardware_header(GuiState* st) {
+    try {
+        ofg::D3D11Context ctx(false);
+        const auto& info = ctx.adapter_info();
+        auto nvof = ofg::probe_nvof_support(ctx.device());
+        std::wostringstream oss;
+        oss << info.description
+            << (nvof.hardware_available ? L"  |  NVOFA Ready" : L"  |  HLSL Compute")
+            << (info.allow_tearing_supported ? L"  |  VRR Tearing Supported" : L"");
+        SetWindowTextW(st->lbl_header, oss.str().c_str());
+    } catch (...) {
+        SetWindowTextW(st->lbl_header, L"Direct3D 11 Frame Generation Ready");
+    }
+}
+
+void add_tray_icon(GuiState* st) {
+    if (st->tray_added) return;
+    st->tray_nid.cbSize = sizeof(NOTIFYICONDATAW);
+    st->tray_nid.hWnd = st->hwnd;
+    st->tray_nid.uID = 1;
+    st->tray_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    st->tray_nid.uCallbackMessage = kWmTrayIcon;
+    st->tray_nid.hIcon = st->app_icon;
+    lstrcpynW(st->tray_nid.szTip, L"OpenFrameGen (Ctrl+Shift+F12 to stop)", 128);
+    st->tray_added = (Shell_NotifyIconW(NIM_ADD, &st->tray_nid) == TRUE);
+}
+
+void remove_tray_icon(GuiState* st) {
+    if (st->tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &st->tray_nid);
+        st->tray_added = false;
+    }
+}
+
+void show_tray_menu(GuiState* st) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kTrayCmdShow, L"Show OpenFrameGen");
+    AppendMenuW(
+        menu, MF_STRING, kTrayCmdToggle,
+        st->session_running.load() ? L"Stop Frame Generation" : L"Start Frame Generation");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
+    SetForegroundWindow(st->hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, st->hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+void handle_start_click(GuiState* st) {
+    if (st->session_running.load()) {
+        stop_active_session(st, true);
+        return;
+    }
+
+    st->auto_attach_suppressed = false;
+    st->settings = read_settings_from_ui(st);
+    ofg::save_user_settings(st->settings_path, st->settings);
+
+    HWND target = ofg::find_window_by_title_substr(utf8_to_wide(st->settings.window_filter));
+    if (!target) {
+        LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
+        if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
+            target = st->listed_windows[static_cast<size_t>(sel)].hwnd;
+        }
+    }
+    if (!target || !IsWindow(target)) {
+        st->last_error = L"No matching visible window found. Open the game or click Refresh.";
+        update_status_text(st);
+        return;
+    }
+    start_session_for_hwnd(st, target);
+}
+
+LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<GuiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        st = static_cast<GuiState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        st->hwnd = hwnd;
+
+        auto S = [&](int px) { return scaled(hwnd, px); };
+        st->ui_font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        st->bold_font = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD ex, int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
+                S(x), S(y), S(w), S(h), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), st->hinst, nullptr);
+            set_font(c, st->ui_font);
+            return c;
+        };
+
+        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_LEFT | SS_NOPREFIX, 0, 16, 12, 480, 20, kIdHeaderLbl);
+        set_font(st->lbl_header, st->bold_font);
+
+        mk(L"BUTTON", L"Target Game Window", BS_GROUPBOX, 0, 14, 40, 486, 126, 0);
+        mk(L"STATIC", L"Running:", SS_LEFT, 0, 26, 66, 64, 20, 0);
+        st->cmb_windows = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 96, 62, 304, 220, kIdWindowCombo);
+        st->btn_refresh = mk(L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, 0, 408, 62, 78, 24, kIdRefreshBtn);
+
+        mk(L"STATIC", L"Title Match:", SS_LEFT, 0, 26, 98, 68, 20, 0);
+        st->edt_filter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, 96, 95, 390, 24, kIdFilterEdit);
+        st->chk_auto_attach = mk(L"BUTTON", L"Auto-attach automatically when a matching window opens", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 96, 128, 386, 22, kIdAutoAttachChk);
+
+        mk(L"BUTTON", L"Frame Generation Settings", BS_GROUPBOX, 0, 14, 174, 486, 152, 0);
+        mk(L"STATIC", L"Target FPS:", SS_LEFT, 0, 26, 200, 86, 20, 0);
+        st->cmb_fps = mk(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 118, 196, 130, 160, kIdTargetFpsCombo);
+        for (const wchar_t* opt : {L"120", L"144", L"165", L"240", L"Auto (Display Hz)"}) {
+            SendMessageW(st->cmb_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
+        }
+
+        mk(L"STATIC", L"Engine:", SS_LEFT, 0, 262, 200, 52, 20, 0);
+        st->cmb_backend = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 318, 196, 168, 120, kIdBackendCombo);
+        for (const wchar_t* opt : {L"Auto (NVOFA -> HLSL)", L"NVIDIA NVOFA", L"HLSL Compute"}) {
+            SendMessageW(st->cmb_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
+        }
+
+        mk(L"STATIC", L"HUD Guard:", SS_LEFT, 0, 26, 234, 86, 20, 0);
+        st->cmb_hud = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 230, 130, 120, kIdHudCombo);
+        for (const wchar_t* opt : {L"Standard", L"Strong", L"Off"}) {
+            SendMessageW(st->cmb_hud, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
+        }
+
+        st->chk_vrr_clamp = mk(L"BUTTON", L"VRR Reflex Ceiling (-3 Hz)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 26, 268, 200, 22, kIdVrrClampChk);
+        st->chk_tearing = mk(L"BUTTON", L"Allow Tearing (G-Sync / FreeSync)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 234, 268, 250, 22, kIdTearingChk);
+        mk(L"STATIC", L"Note: Run your game in Borderless Windowed mode capped at 60 FPS for cleanest pacing.", SS_LEFT, 0, 26, 296, 460, 20, 0);
+
+        st->btn_start_stop = mk(L"BUTTON", L"Start Frame Generation", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 14, 338, 326, 34, kIdStartStopBtn);
+        set_font(st->btn_start_stop, st->bold_font);
+        st->btn_tray = mk(L"BUTTON", L"Minimize to Tray", BS_PUSHBUTTON | WS_TABSTOP, 0, 350, 338, 150, 34, kIdTrayBtn);
+
+        st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_NOPREFIX, 0, 16, 384, 484, 22, kIdStatusLbl);
+
+        apply_settings_to_ui(st, st->settings);
+        populate_window_list(st);
+        init_hardware_header(st);
+        update_controls_enabled(st);
+        update_status_text(st);
+
+        if (!st->self_test_mode) {
+            RegisterHotKey(hwnd, kPanicHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
+            add_tray_icon(st);
+            SetTimer(hwnd, kTimerPoll, 500, nullptr);
+        } else {
+            SetTimer(hwnd, kTimerSelfTest, 600, nullptr);
+        }
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        if (!st) break;
+        const int id = LOWORD(wp);
+        const int code = HIWORD(wp);
+        if (id == kIdRefreshBtn) {
+            populate_window_list(st);
+        } else if (id == kIdWindowCombo && code == CBN_SELCHANGE) {
+            LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
+            if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
+                SetWindowTextW(st->edt_filter, st->listed_windows[static_cast<size_t>(sel)].title.c_str());
+                st->auto_attach_suppressed = false;
+                update_status_text(st);
+            }
+        } else if (id == kIdAutoAttachChk) {
+            st->auto_attach_suppressed = false;
+            st->settings = read_settings_from_ui(st);
+            ofg::save_user_settings(st->settings_path, st->settings);
+            update_status_text(st);
+        } else if (id == kIdStartStopBtn) {
+            handle_start_click(st);
+        } else if (id == kIdTrayBtn) {
+            add_tray_icon(st);
+            ShowWindow(hwnd, SW_HIDE);
+        } else if (id == kTrayCmdShow) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        } else if (id == kTrayCmdToggle) {
+            handle_start_click(st);
+        } else if (id == kTrayCmdExit) {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    }
+
+    case WM_HOTKEY:
+        if (st && wp == kPanicHotkeyId) {
+            stop_active_session(st, true);
+            return 0;
+        }
+        break;
+
+    case WM_SIZE:
+        if (st && wp == SIZE_MINIMIZED && !st->self_test_mode) {
+            add_tray_icon(st);
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        break;
+
+    case kWmTrayIcon:
+        if (st) {
+            if (lp == WM_LBUTTONDBLCLK) {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                show_tray_menu(st);
+            }
+        }
+        return 0;
+
+    case kWmSessionEnded:
+        if (st) {
+            if (st->session_thread.joinable()) {
+                st->session_thread.join();
+            }
+            st->session_running.store(false);
+            update_controls_enabled(st);
+            update_status_text(st);
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (!st) break;
+        if (wp == kTimerSelfTest) {
+            KillTimer(hwnd, kTimerSelfTest);
+            st->self_test_ok = (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 0) &&
+                               (GetWindowTextLengthW(st->lbl_header) > 5);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (wp == kTimerPoll) {
+            update_status_text(st);
+            if (!st->session_running.load()) {
+                const auto s = read_settings_from_ui(st);
+                if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
+                    HWND match = ofg::find_window_by_title_substr(utf8_to_wide(s.window_filter));
+                    if (match) {
+                        start_session_for_hwnd(st, match);
+                    }
+                }
+            }
+            return 0;
+        }
+        break;
+
+    case WM_CLOSE:
+        if (st) {
+            if (!st->self_test_mode) {
+                ofg::save_user_settings(st->settings_path, read_settings_from_ui(st));
+            }
+            stop_active_session(st, true);
+            KillTimer(hwnd, kTimerPoll);
+            UnregisterHotKey(hwnd, kPanicHotkeyId);
+            remove_tray_icon(st);
+        }
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        if (st) {
+            if (st->ui_font) DeleteObject(st->ui_font);
+            if (st->bold_font) DeleteObject(st->bold_font);
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    RoInitialize(RO_INIT_MULTITHREADED);
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    bool self_test = false;
+    if (cmd_line && std::wstring(cmd_line).find(L"--self-test-gui") != std::wstring::npos) {
+        self_test = true;
+    }
+
+    HANDLE single_mutex = nullptr;
+    if (!self_test) {
+        single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\OpenFrameGenGuiMutex");
+        if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"OpenFrameGenGuiClass", nullptr);
+            if (existing) {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            CloseHandle(single_mutex);
+            RoUninitialize();
+            return 0;
+        }
+    }
+
+    GuiState state{};
+    state.hinst = hInst;
+    state.self_test_mode = self_test;
+    state.app_icon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    if (!state.app_icon) {
+        state.app_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    if (self_test) {
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        state.settings_path = std::filesystem::path(tmp) / L"ofg_gui_self_test_settings.json";
+        ofg::UserSettings test_s{};
+        test_s.window_filter = "Genshin Impact";
+        test_s.target_fps_mode = "165";
+        test_s.backend = "nvof";
+        test_s.vrr_clamp = true;
+        ofg::save_user_settings(state.settings_path, test_s);
+        state.settings = ofg::load_user_settings(state.settings_path);
+        std::error_code ec;
+        std::filesystem::remove(state.settings_path, ec);
+        if (state.settings.target_fps_mode != "165" || state.settings.backend != "nvof" || !state.settings.vrr_clamp) {
+            RoUninitialize();
+            return 2;
+        }
+    } else {
+        state.settings_path = ofg::default_settings_path();
+        state.settings = ofg::load_user_settings(state.settings_path);
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = gui_wnd_proc;
+    wc.hInstance = hInst;
+    wc.hIcon = state.app_icon;
+    wc.hIconSm = state.app_icon;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"OpenFrameGenGuiClass";
+    RegisterClassExW(&wc);
+
+    const UINT sys_dpi = GetDpiForSystem();
+    const int cw = MulDiv(514, static_cast<int>(sys_dpi), 96);
+    const int ch = MulDiv(418, static_cast<int>(sys_dpi), 96);
+    RECT adj{0, 0, cw, ch};
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRectExForDpi(&adj, style, FALSE, 0, sys_dpi);
+
+    HWND hwnd = CreateWindowExW(
+        0,
+        wc.lpszClassName,
+        L"OpenFrameGen",
+        style,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        adj.right - adj.left,
+        adj.bottom - adj.top,
+        nullptr, nullptr, hInst, &state);
+    if (!hwnd) {
+        if (single_mutex) CloseHandle(single_mutex);
+        RoUninitialize();
+        return 1;
+    }
+
+    ShowWindow(hwnd, self_test ? SW_SHOWNOACTIVATE : nCmdShow);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (single_mutex) {
+        CloseHandle(single_mutex);
+    }
+    RoUninitialize();
+    if (self_test && !state.self_test_ok) {
+        return 3;
+    }
+    return 0;
+}

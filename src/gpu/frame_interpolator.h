@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "gpu/nvof_backend.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -30,7 +31,8 @@ public:
         ID3D11Device* device,
         ID3D11DeviceContext* context,
         const ShaderParamsConfig& shader_cfg = {},
-        const std::wstring& shader_dir = {});
+        const std::wstring& shader_dir = {},
+        BackendKind requested_backend = BackendKind::Auto);
 
     void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
     void set_profiling_enabled(bool enabled) { profiling_enabled_ = enabled; }
@@ -51,6 +53,7 @@ public:
     uint32_t read_cut_flag() const;
 
     const PassTimingsMs& last_timings() const { return last_timings_; }
+    BackendKind active_backend() const { return active_backend_; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     uint64_t frame_count() const { return frame_count_; }
@@ -87,6 +90,10 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     ShaderParamsConfig cfg_{};
+    std::wstring shader_dir_;
+    BackendKind requested_backend_ = BackendKind::Auto;
+    BackendKind active_backend_ = BackendKind::Hlsl;
+    NvOfBackend nvof_;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;

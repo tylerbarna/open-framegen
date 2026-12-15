@@ -21,10 +21,14 @@ FrameInterpolator::FrameInterpolator(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
     const ShaderParamsConfig& shader_cfg,
-    const std::wstring& shader_dir)
-    : device_(device), context_(context), cfg_(shader_cfg) {
-    std::wstring dir = shader_dir.empty() ? default_shader_dir() : shader_dir;
-    std::filesystem::path base(dir);
+    const std::wstring& shader_dir,
+    BackendKind requested_backend)
+    : device_(device),
+      context_(context),
+      cfg_(shader_cfg),
+      shader_dir_(shader_dir.empty() ? default_shader_dir() : shader_dir),
+      requested_backend_(requested_backend) {
+    std::filesystem::path base(shader_dir_);
 
     cs_luma_half_     = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSLumaHalf");
     cs_downsample_2x_ = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSDownsample2x");
@@ -131,6 +135,14 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     occ_conf_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+
+    nvof_.shutdown();
+    active_backend_ = BackendKind::Hlsl;
+    if (requested_backend_ != BackendKind::Hlsl) {
+        if (nvof_.initialize(device_, context_, width_, height_, cbuffer_.Get(), shader_dir_)) {
+            active_backend_ = BackendKind::NvOf;
+        }
+    }
 }
 
 void FrameInterpolator::update_cb(
@@ -227,6 +239,12 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         }
     }
 
+    // Pack luma for NVOFA on every frame so prev_r8_ is ready when frame 2 arrives
+    if (active_backend_ == BackendKind::NvOf) {
+        update_cb(width_, height_, width_, height_, 0u, 0.5f);
+        nvof_.pack_frame_luma(ring_[2].srv.Get());
+    }
+
     ++frame_count_;
     if (frame_count_ < 2) {
         if (profiling_enabled_) {
@@ -253,19 +271,31 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     }
     stamp(2);
 
-    // Pass 1A: Hierarchical optical flow (L=3 -> L=2 -> L=1 -> Median)
-    auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow) {
-        update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
-        ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
-        ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
-        context_->CSSetShaderResources(0, 3, srvs);
-        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        dispatch_2d(cs_flow_level_.Get(), out_flow.w, out_flow.h);
-        clear_cs_bindings();
-    };
-    run_flow_lvl(3, nullptr, flow_l3_);
-    run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_);
-    run_flow_lvl(1, flow_l2_.srv.Get(), flow_l1_);
+    // Pass 1: NVOFA hardware optical flow (or universal HLSL pyramid fallback) -> Median
+    bool used_nvof = false;
+    if (active_backend_ == BackendKind::NvOf) {
+        update_cb(flow_l1_.w, flow_l1_.h, flow_l1_.w, flow_l1_.h, 1u, 0.5f);
+        used_nvof = nvof_.execute(frame_count_ == 2, flow_l1_.uav.Get());
+        if (!used_nvof) {
+            active_backend_ = BackendKind::Hlsl;
+        }
+    }
+
+    if (!used_nvof) {
+        auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow) {
+            update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
+            ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
+            ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
+            context_->CSSetShaderResources(0, 3, srvs);
+            context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            dispatch_2d(cs_flow_level_.Get(), out_flow.w, out_flow.h);
+            clear_cs_bindings();
+        };
+        run_flow_lvl(3, nullptr, flow_l3_);
+        run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_);
+        run_flow_lvl(1, flow_l2_.srv.Get(), flow_l1_);
+    }
+
     {
         update_cb(flow_l1_.w, flow_l1_.h, flow_final_.w, flow_final_.h, 1u, 0.5f);
         ID3D11ShaderResourceView* srvs[] = {flow_l1_.srv.Get()};

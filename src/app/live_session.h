@@ -4,7 +4,9 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace ofg {
@@ -14,6 +16,9 @@ struct LiveSessionOptions {
     AppConfig app_cfg{};
     bool allow_tearing = false;
     bool no_foreground_gate = false;
+    bool profile_gpu = false;
+    bool install_console_handler = true;
+    bool register_panic_hotkey = true;
     double max_seconds = 0.0;
 };
 
@@ -28,9 +33,94 @@ struct LiveSessionStats {
     double median_warp_ms = 0.0;
     double effective_target_hz = 0.0;
     bool border_suppressed = false;
+    std::string active_backend;
     std::string exit_reason;
 };
 
-LiveSessionStats run_live_session(const LiveSessionOptions& opts);
+class LiveSessionController {
+public:
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_requested_.store(false);
+        session_tid_ = 0;
+        stop_event_ = nullptr;
+        captured_frames_.store(0);
+        presented_frames_.store(0);
+        synthesized_frames_.store(0);
+        dropped_frames_.store(0);
+        effective_target_hz_.store(0.0);
+        recent_present_dt_ms_.store(0.0);
+        overlay_paused_.store(false);
+        active_backend_.clear();
+    }
+
+    void attach_session(DWORD tid, HANDLE stop_event) {
+        std::lock_guard<std::mutex> lk(mu_);
+        session_tid_ = tid;
+        stop_event_ = stop_event;
+        if (stop_requested_.load() && stop_event_) {
+            SetEvent(stop_event_);
+            if (session_tid_ != 0) {
+                PostThreadMessageW(session_tid_, WM_QUIT, 0, 0);
+            }
+        }
+    }
+
+    void detach_session() {
+        std::lock_guard<std::mutex> lk(mu_);
+        session_tid_ = 0;
+        stop_event_ = nullptr;
+    }
+
+    void request_stop() {
+        stop_requested_.store(true);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_event_) {
+            SetEvent(stop_event_);
+        }
+        if (session_tid_ != 0) {
+            PostThreadMessageW(session_tid_, WM_QUIT, 0, 0);
+        }
+    }
+
+    bool stop_requested() const { return stop_requested_.load(); }
+
+    void set_backend_name(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_backend_ = name;
+    }
+
+    std::string active_backend() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_backend_;
+    }
+
+    std::atomic<uint64_t> captured_frames{0};
+    std::atomic<uint64_t> presented_frames{0};
+    std::atomic<uint64_t> synthesized_frames{0};
+    std::atomic<uint64_t> dropped_frames{0};
+    std::atomic<double> effective_target_hz{0.0};
+    std::atomic<double> recent_present_dt_ms{0.0};
+    std::atomic<bool> overlay_paused{false};
+
+private:
+    friend LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller);
+
+    mutable std::mutex mu_;
+    std::atomic<bool> stop_requested_{false};
+    DWORD session_tid_ = 0;
+    HANDLE stop_event_ = nullptr;
+
+    std::atomic<uint64_t> captured_frames_{0};
+    std::atomic<uint64_t> presented_frames_{0};
+    std::atomic<uint64_t> synthesized_frames_{0};
+    std::atomic<uint64_t> dropped_frames_{0};
+    std::atomic<double> effective_target_hz_{0.0};
+    std::atomic<double> recent_present_dt_ms_{0.0};
+    std::atomic<bool> overlay_paused_{false};
+    std::string active_backend_;
+};
+
+LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller = nullptr);
 
 } // namespace ofg

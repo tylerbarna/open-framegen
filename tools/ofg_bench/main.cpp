@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     double input_fps = 60.0;
     int iters = 30;
     bool force_warp = false;
+    ofg::BackendKind backend = ofg::BackendKind::Auto;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -64,17 +65,25 @@ int main(int argc, char** argv) {
         else if (arg == "--input-fps" && i + 1 < argc) input_fps = std::stod(argv[++i]);
         else if (arg == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
         else if (arg == "--warp") force_warp = true;
+        else if (arg == "--backend" && i + 1 < argc) {
+            std::string b = argv[++i];
+            if (b == "hlsl") backend = ofg::BackendKind::Hlsl;
+            else if (b == "nvof") backend = ofg::BackendKind::NvOf;
+            else backend = ofg::BackendKind::Auto;
+        }
     }
 
     try {
         ofg::D3D11Context ctx(force_warp);
-        std::wcout << L"ofg-bench adapter: " << ctx.adapter_info().description
-                   << L" (" << width << L"x" << height << L", "
-                   << input_fps << L" -> " << target_fps << L" Hz, " << iters << L" cycles)\n";
-
-        ofg::FrameInterpolator interp(ctx.device(), ctx.context());
+        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
         interp.initialize(width, height);
         interp.set_profiling_enabled(true);
+
+        const char* active_name = (interp.active_backend() == ofg::BackendKind::NvOf) ? "NVOFA" : "HLSL";
+        std::wcout << L"ofg-bench adapter: " << ctx.adapter_info().description
+                   << L" (" << width << L"x" << height << L", "
+                   << input_fps << L" -> " << target_fps << L" Hz, " << iters << L" cycles, backend="
+                   << (interp.active_backend() == ofg::BackendKind::NvOf ? L"NVOFA" : L"HLSL") << L")\n";
 
         auto tex0 = interp.create_input_texture(width, height);
         auto tex1 = interp.create_input_texture(width, height);
@@ -105,17 +114,15 @@ int main(int argc, char** argv) {
             auto jobs = pacer.on_input_frame(arrival);
             interp.push_frame(inputs[i % 3]);
 
-            if (i < 2) continue; // Wait until pacer steady state
+            if (i < 2) continue;
 
             const auto& t = interp.last_timings();
             double this_cycle_warp = 0.0;
-            int warp_count = 0;
             for (const auto& j : jobs) {
                 if (!j.is_passthrough_only) {
                     interp.render_phase(j.alpha, out_tex.Get());
                     p4_ms.push_back(interp.last_timings().pass4_warp_ms);
                     this_cycle_warp += interp.last_timings().pass4_warp_ms;
-                    ++warp_count;
                 }
             }
             copy_ms.push_back(t.copy_ms);
@@ -127,9 +134,10 @@ int main(int argc, char** argv) {
         }
 
         std::cout << std::fixed << std::setprecision(3);
+        std::cout << "Backend:              " << active_name << "\n";
         std::cout << "Median Copy:          " << median(copy_ms) << " ms\n";
         std::cout << "Median Pass 0 (Cut):  " << median(p0_ms) << " ms\n";
-        std::cout << "Median Pass 1A (Flow):" << median(p1_ms) << " ms\n";
+        std::cout << "Median Pass 1 (Flow): " << median(p1_ms) << " ms\n";
         std::cout << "Median Pass 2 (Occ):  " << median(p2_ms) << " ms\n";
         std::cout << "Median Pass 3 (HUD):  " << median(p3_ms) << " ms\n";
         std::cout << "Median Pass 4 (Warp): " << median(p4_ms) << " ms / synthetic frame\n";

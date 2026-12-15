@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +29,16 @@ std::wstring exe_dir() {
     return p.parent_path().wstring();
 }
 
+bool try_read_binary(const std::filesystem::path& path, std::vector<uint8_t>& out_bytes) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return false;
+    const auto sz = ifs.tellg();
+    if (sz <= 0) return false;
+    out_bytes.resize(static_cast<size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out_bytes.data()), sz));
+}
+
 } // namespace
 
 std::wstring default_shader_dir() {
@@ -48,6 +59,17 @@ Microsoft::WRL::ComPtr<ID3D11ComputeShader> compile_compute_shader(
     ID3D11Device* device,
     const std::wstring& hlsl_path,
     const char* entry_point) {
+    std::filesystem::path hlsl(hlsl_path);
+    std::filesystem::path cso_path = hlsl.parent_path() / (std::string(entry_point) + ".cso");
+
+    std::vector<uint8_t> cso_bytes;
+    if (try_read_binary(cso_path, cso_bytes)) {
+        Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+        if (SUCCEEDED(device->CreateComputeShader(cso_bytes.data(), cso_bytes.size(), nullptr, &shader))) {
+            return shader;
+        }
+    }
+
     UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
 #if defined(_DEBUG)
     flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;

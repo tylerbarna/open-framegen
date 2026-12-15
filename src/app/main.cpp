@@ -25,11 +25,11 @@ std::wstring utf8_to_wide(const std::string& s) {
 
 void print_help() {
     std::cout
-        << "open-framegen v0.1.0 (M1-M3 live WGC + HLSL + DirectComposition overlay)\n"
+        << "open-framegen v0.1.0 (M1-M5 WGC + NVOFA/HLSL + DirectComposition)\n"
         << "Usage:\n"
         << "  open-framegen --probe [--warp]\n"
         << "  open-framegen --list-windows\n"
-        << "  open-framegen --window-title \"Genshin Impact\" --target-fps 144\n"
+        << "  open-framegen --window-title \"Genshin Impact\" --target-fps 144 [--backend auto|nvof|hlsl]\n"
         << "  open-framegen --hwnd 0x12345 --target-fps auto [--vrr-clamp --allow-tearing]\n\n"
         << "Options:\n"
         << "  --probe                 Inspect active D3D11 adapter, tearing support, shaders, and NVOFA\n"
@@ -38,8 +38,11 @@ void print_help() {
         << "  --hwnd <hex_or_dec>     Explicit target window HWND\n"
         << "  --target-fps <hz|auto>  Target output FPS (e.g. 120, 144, 165, 240, or auto)\n"
         << "  --multiplier <m>        Multiplier relative to input FPS (e.g. 2.0, 2.4, 2.75)\n"
+        << "  --backend <mode>        Motion backend: auto (default), nvof, or hlsl\n"
+        << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / Independent Flip)\n"
+        << "  --profile-gpu           Collect per-frame GPU timestamp queries (adds minor sync cost)\n"
         << "  --max-seconds <sec>     Automatically stop after <sec> seconds (0 = until closed/hotkey)\n"
         << "  --no-foreground-gate    Keep overlay active even when target window is not foreground\n"
         << "  --warp                  Force Microsoft WARP D3D11 software adapter\n"
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
     bool list_windows = false;
     bool allow_tearing = false;
     bool no_fg_gate = false;
+    bool profile_gpu = false;
     double max_seconds = 0.0;
     std::string window_title_substr;
     HWND explicit_hwnd = nullptr;
@@ -79,6 +83,8 @@ int main(int argc, char** argv) {
             allow_tearing = true;
         } else if (arg == "--no-foreground-gate") {
             no_fg_gate = true;
+        } else if (arg == "--profile-gpu") {
+            profile_gpu = true;
         } else if (arg == "--max-seconds" && i + 1 < argc) {
             max_seconds = std::stod(argv[++i]);
         } else if (arg == "--window-title" && i + 1 < argc) {
@@ -94,6 +100,20 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--multiplier" && i + 1 < argc) {
             cfg.rate.multiplier = std::stod(argv[++i]);
+        } else if (arg == "--backend" && i + 1 < argc) {
+            std::string b = argv[++i];
+            if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
+            else if (b == "nvof") cfg.backend = ofg::BackendKind::NvOf;
+            else cfg.backend = ofg::BackendKind::Auto;
+        } else if (arg == "--hud" && i + 1 < argc) {
+            std::string h = argv[++i];
+            if (h == "strong") {
+                cfg.shader.hud_diff_thresh = 0.025f;
+                cfg.shader.hud_edge_thresh = 0.08f;
+            } else if (h == "off") {
+                cfg.shader.hud_diff_thresh = 0.0f;
+                cfg.shader.hud_edge_thresh = 999.0f;
+            }
         }
     }
 
@@ -126,9 +146,10 @@ int main(int argc, char** argv) {
             auto nvof = ofg::probe_nvof_support(ctx.device());
             std::cout << "NVOFA probe: " << nvof.detail << "\n";
 
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), cfg.shader);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), cfg.shader, {}, cfg.backend);
             interp.initialize(256, 256);
-            std::cout << "HLSL cs_5_0 pipeline compiled and initialized cleanly.\n";
+            std::cout << "Active motion backend: "
+                      << (interp.active_backend() == ofg::BackendKind::NvOf ? "NVOFA" : "HLSL") << "\n";
             std::cout << "Effective target FPS for 60 Hz input: "
                       << ofg::FramePacer::effective_target_fps(cfg.rate, 60.0) << " Hz\n";
             RoUninitialize();
@@ -156,6 +177,7 @@ int main(int argc, char** argv) {
         opts.app_cfg = cfg;
         opts.allow_tearing = allow_tearing;
         opts.no_foreground_gate = no_fg_gate;
+        opts.profile_gpu = profile_gpu;
         opts.max_seconds = max_seconds;
 
         std::cout << "Starting open-framegen live session (panic hotkey: Ctrl+Shift+F12)..." << std::endl;
@@ -163,6 +185,7 @@ int main(int argc, char** argv) {
 
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "Session exited (" << stats.exit_reason << "):\n"
+                  << "  active_backend      = " << stats.active_backend << "\n"
                   << "  effective_target_hz = " << stats.effective_target_hz << "\n"
                   << "  border_suppressed   = " << (stats.border_suppressed ? "yes" : "no") << "\n"
                   << "  captured_frames     = " << stats.captured_frames << "\n"

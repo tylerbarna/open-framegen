@@ -55,9 +55,17 @@ bool rects_equal(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+const char* backend_label(BackendKind b) {
+    switch (b) {
+    case BackendKind::NvOf: return "NVOFA";
+    case BackendKind::Hlsl: return "HLSL";
+    default: return "Auto";
+    }
+}
+
 } // namespace
 
-LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
+LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
     if (!opts.target_hwnd || !IsWindow(opts.target_hwnd)) {
         throw std::runtime_error("Target HWND is invalid or closed");
     }
@@ -82,9 +90,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd && !IsIconic(opts.target_hwnd));
     overlay.set_visible(initial_active);
 
-    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader);
+    FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend);
     interp.initialize(overlay.width(), overlay.height(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    interp.set_profiling_enabled(true);
+    interp.set_profiling_enabled(opts.profile_gpu);
     auto out_tex = interp.create_output_texture(overlay.width(), overlay.height());
 
     FramePacer pacer(cfg.rate);
@@ -94,12 +102,19 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
     HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE render_done_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> stop_requested{controller && controller->stop_requested()};
     std::atomic<bool> capture_active{initial_active};
     std::atomic<bool> resize_pending{false};
     std::atomic<uint64_t> heartbeat_us{clock.now_us()};
     const uint64_t start_us = clock.now_us();
     const DWORD main_tid = GetCurrentThreadId();
+
+    if (controller) {
+        controller->attach_session(main_tid, stop_event);
+        controller->set_backend_name(backend_label(interp.active_backend()));
+        controller->effective_target_hz.store(FramePacer::effective_target_fps(cfg.rate, 60.0));
+        controller->overlay_paused.store(!initial_active);
+    }
 
     std::mutex exit_mu;
     std::string exit_reason = "completed";
@@ -110,14 +125,19 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         }
     };
 
-    g_ctrl_triggered.store(false);
-    g_ctrl_main_tid.store(main_tid);
-    g_ctrl_stop_event.store(stop_event);
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    const BOOL hotkey_ok = RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
+    if (opts.install_console_handler) {
+        g_ctrl_triggered.store(false);
+        g_ctrl_main_tid.store(main_tid);
+        g_ctrl_stop_event.store(stop_event);
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    }
+    const BOOL hotkey_ok = opts.register_panic_hotkey
+        ? RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12)
+        : FALSE;
 
     LiveSessionStats stats{};
     stats.border_suppressed = capture.is_borderless_suppressed();
+    stats.active_backend = backend_label(interp.active_backend());
     std::vector<double> present_dts_ms;
     std::vector<double> analysis_times_ms;
     std::vector<double> warp_times_ms;
@@ -128,6 +148,14 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
         while (!stop_requested.load()) {
             DWORD rc = WaitForSingleObject(stop_event, 250);
             if (rc == WAIT_OBJECT_0 || stop_requested.load()) {
+                break;
+            }
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+                PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
                 break;
             }
             uint64_t now = clock.now_us();
@@ -165,6 +193,12 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
 
         while (!stop_requested.load()) {
             heartbeat_us.store(clock.now_us());
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                break;
+            }
 
             if (!capture_active.load()) {
                 pacer.reset();
@@ -188,16 +222,28 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
                     pacer.reset();
                     has_prev_present = false;
                     resize_pending.store(true);
+                    if (controller) {
+                        controller->set_backend_name(backend_label(interp.active_backend()));
+                    }
                 }
 
                 interp.push_frame(cf.texture);
                 ++stats.captured_frames;
-                if (interp.frame_count() >= 2) {
+                if (controller) {
+                    controller->captured_frames.store(stats.captured_frames);
+                    controller->set_backend_name(backend_label(interp.active_backend()));
+                }
+                if (opts.profile_gpu && interp.frame_count() >= 2) {
                     analysis_times_ms.push_back(interp.last_timings().analysis_total_ms());
                 }
 
                 const uint64_t arrival_us = clock.now_us();
                 auto jobs = pacer.on_input_frame(arrival_us, cf.system_relative_us);
+                if (controller) {
+                    controller->effective_target_hz.store(
+                        FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps()));
+                }
+
                 for (size_t idx = 0; idx < jobs.size(); ++idx) {
                     if (stop_requested.load() || !capture_active.load()) {
                         break;
@@ -205,16 +251,16 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
                     heartbeat_us.store(clock.now_us());
                     const auto& job = jobs[idx];
 
-                    // Drop stale synthetic frames if GPU/capture ran >2 ms past deadline (keeps latency bounded).
                     if (!job.is_passthrough_only &&
                         idx + 1 < jobs.size() &&
                         clock.now_us() > job.present_deadline_us + 2000ULL) {
                         ++stats.dropped_frames;
+                        if (controller) controller->dropped_frames.store(stats.dropped_frames);
                         continue;
                     }
 
                     interp.render_phase(job.alpha, out_tex.Get());
-                    if (!job.is_passthrough_only && interp.frame_count() >= 2) {
+                    if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         warp_times_ms.push_back(interp.last_timings().pass4_warp_ms);
                     }
 
@@ -234,13 +280,19 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
 
                     uint64_t present_now = clock.now_us();
                     if (has_prev_present && present_now >= prev_present_us) {
-                        present_dts_ms.push_back(static_cast<double>(present_now - prev_present_us) / 1000.0);
+                        double dt_ms = static_cast<double>(present_now - prev_present_us) / 1000.0;
+                        present_dts_ms.push_back(dt_ms);
+                        if (controller) controller->recent_present_dt_ms.store(dt_ms);
                     }
                     prev_present_us = present_now;
                     has_prev_present = true;
                     ++stats.presented_frames;
                     if (!job.is_passthrough_only) {
                         ++stats.synthesized_frames;
+                    }
+                    if (controller) {
+                        controller->presented_frames.store(stats.presented_frames);
+                        controller->synthesized_frames.store(stats.synthesized_frames);
                     }
                 }
             });
@@ -265,7 +317,13 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
             break;
         }
         if (msg.message == WM_TIMER && msg.wParam == timer_id) {
-            if (g_ctrl_triggered.load()) {
+            if (controller && controller->stop_requested()) {
+                set_exit_reason("stopped_by_user");
+                stop_requested.store(true);
+                SetEvent(stop_event);
+                break;
+            }
+            if (opts.install_console_handler && g_ctrl_triggered.load()) {
                 set_exit_reason("ctrl_c");
                 stop_requested.store(true);
                 SetEvent(stop_event);
@@ -286,6 +344,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
             if (should_active != capture_active.load()) {
                 capture_active.store(should_active);
                 overlay.set_visible(should_active);
+                if (controller) controller->overlay_paused.store(!should_active);
             }
             if (should_active && (!rects_equal(cur_bounds, next_bounds) || resize_pending.exchange(false))) {
                 cur_bounds = next_bounds;
@@ -314,19 +373,25 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts) {
     capture.stop();
     overlay.destroy();
 
+    if (controller) {
+        controller->detach_session();
+    }
     if (timer_id != 0) {
         KillTimer(nullptr, timer_id);
     }
     if (hotkey_ok) {
         UnregisterHotKey(nullptr, 1);
     }
-    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-    g_ctrl_main_tid.store(0);
-    g_ctrl_stop_event.store(nullptr);
+    if (opts.install_console_handler) {
+        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        g_ctrl_main_tid.store(0);
+        g_ctrl_stop_event.store(nullptr);
+    }
 
     if (render_done_event) CloseHandle(render_done_event);
     if (stop_event) CloseHandle(stop_event);
 
+    stats.active_backend = backend_label(interp.active_backend());
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());
     stats.p50_present_dt_ms = percentile(present_dts_ms, 0.50);
     stats.p95_present_dt_ms = percentile(present_dts_ms, 0.95);
