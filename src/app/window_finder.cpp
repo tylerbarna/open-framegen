@@ -414,6 +414,7 @@ bool is_excluded_non_game_window(HWND hwnd, const std::wstring& exe_name) {
         L"wallpaper64.exe",
         L"wezterm-gui.exe",
         L"alacritty.exe",
+        L"tailscale-ipn.exe",
     };
 
     for (const wchar_t* ex : kExcludedExes) {

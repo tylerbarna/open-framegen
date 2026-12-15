@@ -73,13 +73,14 @@ try {
         $onlyProfiles = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notlike "profiles/community/*" }).Count -eq 0)
         $onlyDocs = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notmatch '(\.md$|^docs/)' }).Count -eq 0)
         $onlyInfra = $changedFiles.Count -gt 0 -and (@($changedFiles | Where-Object { $_ -notmatch '^(\.github/|packaging/|scripts/|CMakeLists\.txt$)' }).Count -eq 0)
+        $isReleaseBump = ($subj -match '^(Prepare release|Bump )\b') -and ($changedFiles.Count -gt 0) -and (@($changedFiles | Where-Object { $_ -notmatch '^(CMakeLists\.txt|CHANGELOG\.md)$' }).Count -eq 0)
 
         $entry = "- $subj ($shortSha)"
         if ($onlyProfiles) {
             $Profiles += $entry
         } elseif ($onlyDocs) {
             $Docs += $entry
-        } elseif ($onlyInfra) {
+        } elseif ($onlyInfra -or $isReleaseBump) {
             $PackagingCi += $entry
         } elseif ($subj -match '^(Fix|Harden|Guard|Prevent|Resolve|Repair|Correct|Avoid)\b') {
             $Fixes += $entry

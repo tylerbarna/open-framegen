@@ -39,6 +39,7 @@ public:
     bool is_advanced_mode() const;
     void set_advanced_mode(bool adv);
     std::string selected_target_fps_mode() const;
+    void apply_to_main();
     bool verify_self_test_state() const;
     HWND hwnd() const;
 

@@ -329,7 +329,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             std::string gpu_name;
             try {
-                ofg::D3D11Context d3d(false);
+                ofg::D3D11Context d3d(cfg.force_warp, cfg.adapter_index, cfg.adapter_filter);
                 gpu_name = wide_to_utf8(d3d.adapter_info().description);
             } catch (...) {
             }

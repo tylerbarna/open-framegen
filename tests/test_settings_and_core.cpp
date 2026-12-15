@@ -344,6 +344,7 @@ int main() {
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"powerpnt.exe"), "powerpnt excluded");
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"XboxPcApp.exe"), "XboxPcApp excluded");
         ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"vlc.exe"), "vlc excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"tailscale-ipn.exe"), "tailscale-ipn excluded");
         ASSERT_TRUE(!ofg::is_excluded_non_game_window(nullptr, L"ofg-test-target.exe"), "test target not excluded");
         const auto wins = ofg::enumerate_capturable_windows();
         (void)wins;
@@ -367,6 +368,14 @@ int main() {
         ASSERT_TRUE(game_sel.candidates.size() == 2, "both non-excluded candidates retained");
         ASSERT_TRUE(game_sel.recommended_index == 0 && game_sel.candidates[0].exe_name == L"eldenring.exe",
                     "registered/borderless game ranked first and recommended");
+
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 7, L"profile_game.exe", L"Profile Game", {0, 0, 1280, 720}, false});
+        const auto prof_sel = ofg::filter_and_rank_window_candidates(
+            raw_cands,
+            {L"eldenring.exe"},
+            [](const ofg::WindowEntry& w) { return w.exe_name == L"profile_game.exe"; });
+        ASSERT_TRUE(prof_sel.recommended_index == 0 && prof_sel.candidates[0].exe_name == L"profile_game.exe",
+                    "matched profile outranks registered game");
 
         const auto pref_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"}, {}, L"Notepad");
         ASSERT_TRUE(pref_sel.recommended_index == 0 && pref_sel.candidates[0].exe_name == L"notepad.exe",

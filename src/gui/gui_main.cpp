@@ -538,16 +538,22 @@ void populate_profile_list(GuiState* st, const std::string& select_name = {}) {
     SendMessageW(st->cmb_profiles, CB_SETCURSEL, static_cast<WPARAM>(sel_idx), 0);
 }
 
-bool read_validated_target_fps(const GuiState* st, std::string& out_normalized, std::wstring& out_raw_text) {
+bool read_validated_target_fps(
+    const GuiState* st,
+    std::string& out_normalized,
+    std::wstring& out_raw_text,
+    bool from_selchange = false) {
     std::wstring fps_txt;
-    LRESULT fps_sel = SendMessageW(st->cmb_fps, CB_GETCURSEL, 0, 0);
-    if (fps_sel != CB_ERR) {
-        LRESULT len = SendMessageW(st->cmb_fps, CB_GETLBTEXTLEN, static_cast<WPARAM>(fps_sel), 0);
-        if (len > 0) {
-            fps_txt.resize(static_cast<size_t>(len) + 1, L'\0');
-            LRESULT got = SendMessageW(st->cmb_fps, CB_GETLBTEXT, static_cast<WPARAM>(fps_sel), reinterpret_cast<LPARAM>(fps_txt.data()));
-            if (got > 0) fps_txt.resize(static_cast<size_t>(got));
-            else fps_txt.clear();
+    if (from_selchange) {
+        LRESULT fps_sel = SendMessageW(st->cmb_fps, CB_GETCURSEL, 0, 0);
+        if (fps_sel != CB_ERR) {
+            LRESULT len = SendMessageW(st->cmb_fps, CB_GETLBTEXTLEN, static_cast<WPARAM>(fps_sel), 0);
+            if (len > 0) {
+                fps_txt.resize(static_cast<size_t>(len) + 1, L'\0');
+                LRESULT got = SendMessageW(st->cmb_fps, CB_GETLBTEXT, static_cast<WPARAM>(fps_sel), reinterpret_cast<LPARAM>(fps_txt.data()));
+                if (got > 0) fps_txt.resize(static_cast<size_t>(got));
+                else fps_txt.clear();
+            }
         }
     }
     if (fps_txt.empty()) {
@@ -573,7 +579,7 @@ bool read_validated_target_fps(const GuiState* st, std::string& out_normalized, 
     return true;
 }
 
-ofg::UserSettings read_settings_from_ui(GuiState* st) {
+ofg::UserSettings read_settings_from_ui(GuiState* st, bool fps_from_selchange = false) {
     ofg::UserSettings s = st->settings;
     s.window_filter = wide_to_utf8(get_control_text(st->edt_filter));
     s.auto_attach = get_toggle(st, kIdAutoAttachChk);
@@ -584,7 +590,7 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
 
     std::string validated_fps;
     std::wstring raw_fps;
-    if (read_validated_target_fps(st, validated_fps, raw_fps)) {
+    if (read_validated_target_fps(st, validated_fps, raw_fps, fps_from_selchange)) {
         s.target_fps_mode = validated_fps;
     }
 
@@ -970,7 +976,9 @@ void handle_start_click(GuiState* st) {
     }
     if (!target || !IsWindow(target)) {
         if (st->settings.window_filter.empty() && wsel <= 0) {
-            st->last_error = L"Select a game window, enter Title Match, or enable Auto-attach first.";
+            st->last_error = st->settings.auto_attach
+                ? L"No game window selected. Pick a window, enter Title Match, or launch a game for Auto-attach."
+                : L"Select a game window, enter Title Match, or enable Auto-attach first.";
         } else {
             st->last_error = L"No matching visible window found. Open the app or click Refresh.";
         }
@@ -1834,17 +1842,18 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->last_error.clear();
             }
             st->info_notice.clear();
+            const bool fps_from_selchange = (id == kIdTargetFpsCombo && code == CBN_SELCHANGE);
             if (id == kIdTargetFpsCombo) {
                 std::string valid_fps;
                 std::wstring raw_fps;
-                if (!read_validated_target_fps(st, valid_fps, raw_fps)) {
+                if (!read_validated_target_fps(st, valid_fps, raw_fps, fps_from_selchange)) {
                     st->last_error = L"Invalid Target Rate \"" + raw_fps + L"\" (use Auto, 24-500, or 1.1x-8.0x).";
                     update_status_text(st);
                     return 0;
                 }
                 st->last_error.clear();
             }
-            st->settings = read_settings_from_ui(st);
+            st->settings = read_settings_from_ui(st, fps_from_selchange);
             if (id == kIdAdapterCombo && !st->self_test_mode) {
                 init_hardware_header(st);
             }
@@ -1989,8 +1998,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerSelfTest) {
             KillTimer(hwnd, kTimerSelfTest);
             bool test_wnd_ok = false;
+            bool test_apply_roundtrip_ok = false;
             if (st->test_window) {
-                if (st->test_window->open(hwnd, st->hinst, st->app_icon, st->settings, nullptr, true)) {
+                auto on_self_test_apply = [st](const ofg::UserSettings& updated) {
+                    st->settings = updated;
+                    apply_settings_to_ui(st, st->settings);
+                };
+                if (st->test_window->open(hwnd, st->hinst, st->app_icon, st->settings, on_self_test_apply, true)) {
                     st->test_window->set_advanced_mode(true);
                     const bool adv_ok = st->test_window->is_advanced_mode();
                     st->test_window->set_advanced_mode(false);
@@ -1999,24 +2013,43 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     custom_s.target_fps_mode = "2.5x";
                     st->test_window->sync_settings(custom_s);
                     const bool custom_mult_ok = (st->test_window->selected_target_fps_mode() == "2.5x");
+                    st->test_window->apply_to_main();
+                    test_apply_roundtrip_ok = (st->settings.target_fps_mode == "2.5x") &&
+                                              (read_settings_from_ui(st).target_fps_mode == "2.5x");
+
                     custom_s.target_fps_mode = "180";
                     st->test_window->sync_settings(custom_s);
                     const bool custom_hz_ok = (st->test_window->selected_target_fps_mode() == "180");
+                    custom_s.target_fps_mode = "Auto (Display Hz)";
+                    st->test_window->sync_settings(custom_s);
+                    const bool auto_label_ok = (st->test_window->selected_target_fps_mode() == "auto");
+                    st->settings.target_fps_mode = "2x";
+                    apply_settings_to_ui(st, st->settings);
                     st->test_window->sync_settings(st->settings);
 
-                    test_wnd_ok = adv_ok && custom_mult_ok && custom_hz_ok && st->test_window->verify_self_test_state();
+                    test_wnd_ok = adv_ok && custom_mult_ok && custom_hz_ok && auto_label_ok && st->test_window->verify_self_test_state();
                     st->test_window->close();
                 }
             }
-            // Verify invalid custom Target Rate text does not overwrite persisted target_fps_mode.
+            // Verify invalid custom Target Rate text is rejected and valid custom edit text overrides prior selection.
             const std::string saved_fps = st->settings.target_fps_mode;
             SetWindowTextW(st->cmb_fps, L"invalid-rate");
+            std::string tmp_valid_fps;
+            std::wstring tmp_raw_fps;
+            const bool invalid_direct_rejected = !read_validated_target_fps(st, tmp_valid_fps, tmp_raw_fps);
             const auto checked_invalid = read_settings_from_ui(st);
-            const bool invalid_fps_rejected = (checked_invalid.target_fps_mode == saved_fps);
+            const bool invalid_fps_rejected = invalid_direct_rejected && (checked_invalid.target_fps_mode == saved_fps);
+            SetWindowTextW(st->cmb_fps, L"180");
+            const bool valid_custom_edit_ok =
+                read_validated_target_fps(st, tmp_valid_fps, tmp_raw_fps) &&
+                tmp_valid_fps == "180" &&
+                (read_settings_from_ui(st).target_fps_mode == "180");
             apply_settings_to_ui(st, st->settings);
 
             st->self_test_ok = test_wnd_ok &&
+                               test_apply_roundtrip_ok &&
                                invalid_fps_rejected &&
+                               valid_custom_edit_ok &&
                                (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 1) &&
                                (SendMessageW(st->cmb_profiles, CB_GETCOUNT, 0, 0) >= 2) &&
                                (SendMessageW(st->cmb_fps, CB_GETCOUNT, 0, 0) >= 8) &&
