@@ -63,6 +63,7 @@ LRESULT CALLBACK target_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int main(int argc, char** argv) {
+    SetDllDirectoryW(L"");
     double seconds = 3.5;
     double fps = 60.0;
     for (int i = 1; i < argc; ++i) {

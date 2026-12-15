@@ -428,18 +428,51 @@ struct TestWindow::Impl {
     }
 
     std::string read_target_fps_str() const {
-        LRESULT sel = SendMessageW(cmb_tgt_fps, CB_GETCURSEL, 0, 0);
-        switch (sel) {
-        case 0: return "auto";
-        case 1: return "120";
-        case 2: return "144";
-        case 3: return "165";
-        case 4: return "240";
-        case 5: return "2x";
-        case 6: return "3x";
-        case 7: return "4x";
-        default: return "auto";
+        if (!cmb_tgt_fps) {
+            return base_settings.target_fps_mode.empty() ? std::string("auto") : base_settings.target_fps_mode;
         }
+        LRESULT sel = SendMessageW(cmb_tgt_fps, CB_GETCURSEL, 0, 0);
+        if (sel == CB_ERR) {
+            return base_settings.target_fps_mode.empty() ? std::string("auto") : base_settings.target_fps_mode;
+        }
+        LRESULT len = SendMessageW(cmb_tgt_fps, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+        if (len <= 0) {
+            return "auto";
+        }
+        std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+        LRESULT got = SendMessageW(cmb_tgt_fps, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(text.data()));
+        if (got <= 0) {
+            return "auto";
+        }
+        text.resize(static_cast<size_t>(got));
+        std::string val = wide_to_utf8(text);
+        const size_t paren = val.find(" (");
+        if (paren != std::string::npos) {
+            val = val.substr(0, paren);
+        }
+        while (!val.empty() && val.back() == ' ') {
+            val.pop_back();
+        }
+        if (_stricmp(val.c_str(), "auto") == 0) {
+            return "auto";
+        }
+        return val;
+    }
+
+    void apply_current_settings() {
+        ofg::UserSettings next = base_settings;
+        next.target_fps_mode = read_target_fps_str();
+        next.quality = read_quality_str();
+        next.vrr_clamp = get_toggle(kIdTestVrrChk);
+        next.allow_tearing = get_toggle(kIdTestTearingChk);
+        next.show_fps_overlay = get_toggle(kIdTestFpsHudChk);
+        ofg::apply_shader_params_to_settings(next, shader_cfg);
+        base_settings = next;
+        if (on_apply) {
+            on_apply(next);
+        }
+        notice_msg = L"Applied tuned settings to main configuration.";
+        update_live_label();
     }
 
     std::string read_quality_str() const {
@@ -1184,19 +1217,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             impl->notice_msg = L"Tuning parameters reset to defaults.";
             impl->update_live_label();
         } else if (id == kIdTuneApply && code == BN_CLICKED) {
-            ofg::UserSettings next = impl->base_settings;
-            next.target_fps_mode = impl->read_target_fps_str();
-            next.quality = impl->read_quality_str();
-            next.vrr_clamp = impl->get_toggle(kIdTestVrrChk);
-            next.allow_tearing = impl->get_toggle(kIdTestTearingChk);
-            next.show_fps_overlay = impl->get_toggle(kIdTestFpsHudChk);
-            ofg::apply_shader_params_to_settings(next, impl->shader_cfg);
-            impl->base_settings = next;
-            if (impl->on_apply) {
-                impl->on_apply(next);
-            }
-            impl->notice_msg = L"Applied tuned settings to main configuration.";
-            impl->update_live_label();
+            impl->apply_current_settings();
         } else if ((id == kIdTestVrrChk || id == kIdTestTearingChk || id == kIdTestFpsHudChk ||
                     id == kIdTestFullscreenChk || id == kIdTestBypassChk || id == kIdCutsChk) &&
                    code == BN_CLICKED) {
@@ -1422,14 +1443,39 @@ void TestWindow::sync_settings(const ofg::UserSettings& s) {
     impl_->set_toggle(kIdTestTearingChk, impl_->chk_tearing, s.allow_tearing);
     impl_->set_toggle(kIdTestFpsHudChk, impl_->chk_fps_hud, s.show_fps_overlay);
 
+    SendMessageW(impl_->cmb_tgt_fps, CB_RESETCONTENT, 0, 0);
+    for (const wchar_t* t : {L"Auto", L"120", L"144", L"165", L"240", L"2x", L"3x", L"4x"}) {
+        SendMessageW(impl_->cmb_tgt_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    }
+
     int tgt_idx = 0;
-    if (s.target_fps_mode == "120") tgt_idx = 1;
-    else if (s.target_fps_mode == "144") tgt_idx = 2;
-    else if (s.target_fps_mode == "165") tgt_idx = 3;
-    else if (s.target_fps_mode == "240") tgt_idx = 4;
-    else if (s.target_fps_mode == "2x") tgt_idx = 5;
-    else if (s.target_fps_mode == "3x") tgt_idx = 6;
-    else if (s.target_fps_mode == "4x") tgt_idx = 7;
+    ofg::TargetRateConfig rate_chk{};
+    std::string mode_norm = s.target_fps_mode;
+    const size_t mode_paren = mode_norm.find(" (");
+    if (mode_paren != std::string::npos) {
+        mode_norm = mode_norm.substr(0, mode_paren);
+    }
+    while (!mode_norm.empty() && mode_norm.back() == ' ') {
+        mode_norm.pop_back();
+    }
+    if (!ofg::parse_target_fps_mode(s.target_fps_mode, rate_chk)) {
+        tgt_idx = 0;
+    } else if (rate_chk.auto_display_hz) {
+        tgt_idx = 0;
+    } else if (mode_norm == "120") tgt_idx = 1;
+    else if (mode_norm == "144") tgt_idx = 2;
+    else if (mode_norm == "165") tgt_idx = 3;
+    else if (mode_norm == "240") tgt_idx = 4;
+    else if (_stricmp(mode_norm.c_str(), "2x") == 0) tgt_idx = 5;
+    else if (_stricmp(mode_norm.c_str(), "3x") == 0) tgt_idx = 6;
+    else if (_stricmp(mode_norm.c_str(), "4x") == 0) tgt_idx = 7;
+    else {
+        const std::wstring custom_w = utf8_to_wide(mode_norm);
+        LRESULT added = SendMessageW(impl_->cmb_tgt_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(custom_w.c_str()));
+        if (added != CB_ERR) {
+            tgt_idx = static_cast<int>(added);
+        }
+    }
     SendMessageW(impl_->cmb_tgt_fps, CB_SETCURSEL, static_cast<WPARAM>(tgt_idx), 0);
 
     int q_idx = 0;
@@ -1477,6 +1523,16 @@ void TestWindow::set_advanced_mode(bool adv) {
     if (!impl_->hwnd || !IsWindow(impl_->hwnd)) return;
     impl_->advanced_mode = adv;
     impl_->apply_mode_layout();
+}
+
+std::string TestWindow::selected_target_fps_mode() const {
+    return impl_->read_target_fps_str();
+}
+
+void TestWindow::apply_to_main() {
+    if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+        impl_->apply_current_settings();
+    }
 }
 
 bool TestWindow::verify_self_test_state() const {

@@ -6,15 +6,22 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate community profiles
+        shell: pwsh
+        run: ./scripts/validate_profiles.ps1
 
       - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
@@ -29,14 +36,17 @@ jobs:
           OFG_FORCE_WARP: "1"
         run: ctest --test-dir build --output-on-failure
 
-      - name: Verify CLI version, probe on WARP, and GUI startup smoke test
+      - name: Verify CLI commands and GUI startup smoke test
         shell: pwsh
         run: |
           build\open-framegen.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           build\open-framegen.exe --probe --warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Wait on WIN32 GUI subsystem executable and verify exit code 0
+          build\open-framegen.exe --list-windows | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build\open-framegen.exe --list-profiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $guiProc = Start-Process -FilePath "build\OpenFrameGen.exe" -ArgumentList "--self-test-gui" -PassThru
           $null = $guiProc.Handle
           if (-not $guiProc.WaitForExit(15000)) {
@@ -47,6 +57,9 @@ jobs:
             throw "build\OpenFrameGen.exe --self-test-gui exited with $($guiProc.ExitCode)"
           }
 
-      - name: Build portable ZIP package
+      - name: Build portable ZIP package and verify release notes generator
         shell: pwsh
-        run: ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
+        run: |
+          ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
+          ./scripts/generate_release_notes.ps1 -TagName "v0.2.0" -DistDir "$PWD\dist" -OutFile "$PWD\dist\preview_notes.md"
+          Get-Content "$PWD\dist\preview_notes.md"

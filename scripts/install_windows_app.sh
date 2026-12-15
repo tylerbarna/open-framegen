@@ -33,6 +33,10 @@ fi
 cp -f "${BUILD_DIR}/shaders/"*.cso "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsl "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsli "${INSTALL_DIR}/shaders/"
+if [[ -d "${BUILD_DIR}/profiles/community" ]]; then
+    mkdir -p "${INSTALL_DIR}/profiles/community"
+    cp -f "${BUILD_DIR}/profiles/community/"*.json "${INSTALL_DIR}/profiles/community/"
+fi
 
 VBS_WSL="/tmp/ofg_create_lnk_$$.vbs"
 trap 'rm -f "$VBS_WSL"' EXIT

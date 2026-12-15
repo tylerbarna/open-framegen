@@ -1,5 +1,7 @@
 #include "app/live_session.h"
+#include "app/updater.h"
 #include "app/user_settings.h"
+#include "app/window_finder.h"
 #include "capture/dxgi_dup_capture.h"
 #include "core/qpc_clock.h"
 #include "gpu/d3d11_context.h"
@@ -8,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -49,7 +52,7 @@ int main() {
         ASSERT_TRUE(!ofg::parse_quality_preset("ultra_bogus", qp), "quality bogus");
     }
 
-    // 2. UserSettings JSON round-trip with escaped characters & profiles
+    // 2. UserSettings JSON round-trip with escaped characters, exe_name, & profiles
     {
         wchar_t tmp[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tmp);
@@ -58,28 +61,32 @@ int main() {
         std::filesystem::remove(p, ec);
 
         ofg::UserSettings s{};
+        ASSERT_TRUE(s.target_fps_mode == "auto" && s.window_filter.empty(), "clean first-run defaults");
         s.window_filter = "Game \"Alpha\" \\ Test";
         s.target_fps_mode = "2.5x";
         s.backend = "hlsl";
         s.quality = "balanced";
-        s.adapter = "NVIDIA GeForce RTX 2080";
+        s.adapter = "Sample GPU Adapter";
         s.hud_strength = "strong";
         s.vrr_clamp = true;
         s.allow_tearing = true;
         s.auto_attach = true;
+        s.auto_detect_games = false;
         s.show_fps_overlay = true;
         s.start_minimized = true;
+        s.check_updates_on_startup = true;
 
         ofg::WindowProfile p1{};
         p1.name = "Short";
-        p1.window_filter = "Genshin";
+        p1.window_filter = "Sample";
         p1.target_fps_mode = "144";
         p1.backend = "nvof";
         ofg::upsert_profile(s, p1);
 
         ofg::WindowProfile p2{};
         p2.name = "Specific";
-        p2.window_filter = "Genshin Impact";
+        p2.window_filter = "Sample Game";
+        p2.exe_name = "sample_game.exe";
         p2.target_fps_mode = "165";
         p2.backend = "auto";
         p2.quality = "performance";
@@ -93,16 +100,74 @@ int main() {
         ASSERT_TRUE(loaded.window_filter == s.window_filter, "escaped window_filter roundtrip");
         ASSERT_TRUE(loaded.target_fps_mode == "2.5x", "target_fps_mode roundtrip");
         ASSERT_TRUE(loaded.quality == "balanced", "quality roundtrip");
-        ASSERT_TRUE(loaded.adapter == "NVIDIA GeForce RTX 2080", "adapter roundtrip");
-        ASSERT_TRUE(loaded.vrr_clamp && loaded.allow_tearing && loaded.auto_attach, "bool flags roundtrip");
-        ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized, "hud/minimized flags roundtrip");
+        ASSERT_TRUE(loaded.adapter == "Sample GPU Adapter", "adapter roundtrip");
+        ASSERT_TRUE(loaded.vrr_clamp && loaded.allow_tearing && loaded.auto_attach && !loaded.auto_detect_games, "bool flags roundtrip");
+        ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized && loaded.check_updates_on_startup, "hud/minimized/updates flags roundtrip");
         ASSERT_TRUE(loaded.profiles.size() == 2, "profiles count");
 
-        const auto* matched = ofg::find_matching_profile(loaded, "Genshin Impact - Luna");
+        const auto* matched = ofg::find_matching_profile(loaded, "Sample Game - DX11");
         ASSERT_TRUE(matched != nullptr && matched->name == "Specific" && matched->quality == "performance", "longest-match profile");
+
+        // Exact exe_name match takes priority even if title differs
+        const auto* matched_exe = ofg::find_matching_profile(loaded, "Unrelated Window Title", "SAMPLE_GAME.EXE");
+        ASSERT_TRUE(matched_exe != nullptr && matched_exe->name == "Specific", "exe_name priority match");
+
+        // Export & re-parse community JSON
+        const std::string exported = ofg::export_profile_json(*matched_exe, "Reference GPU", "2560x1440", 60);
+        ofg::WindowProfile reparsed{};
+        ASSERT_TRUE(ofg::parse_profile_json(exported, reparsed), "parse exported profile");
+        ASSERT_TRUE(reparsed.name == "Specific" && reparsed.exe_name == "sample_game.exe", "exported profile roundtrip");
+        ASSERT_TRUE(exported.find("\"resolution\": \"2560x1440\"") != std::string::npos, "explicit resolution exported");
+        ASSERT_TRUE(exported.find("\"source_fps\": 60") != std::string::npos, "explicit source_fps exported");
+
+        const std::string exported_default = ofg::export_profile_json(*matched_exe, "Reference GPU");
+        ASSERT_TRUE(exported_default.find("\"resolution\": \"1920x1080\"") == std::string::npos, "no misleading hardcoded 1920x1080");
+        ASSERT_TRUE(exported_default.find("\"source_fps\": 0") != std::string::npos, "unset source_fps defaults to 0");
+
+        ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "SAMPLE_GAME.EXE") != nullptr, "find_profile_by_query matches exe_name");
+        ASSERT_TRUE(ofg::find_profile_by_query(loaded.profiles, "specific") != nullptr, "find_profile_by_query matches name");
+
+        // Invalid target_fps_mode on disk falls back safely to auto
+        {
+            std::filesystem::path bad_p = std::filesystem::path(tmp) / L"ofg_test_bad_fps.json";
+            {
+                std::ofstream ofs(bad_p, std::ios::trunc);
+                ofs << R"({"target_fps_mode":"not_a_rate","window_filter":"MyGame"})";
+            }
+            const ofg::UserSettings sanitized = ofg::load_user_settings(bad_p);
+            std::filesystem::remove(bad_p, ec);
+            ASSERT_TRUE(sanitized.target_fps_mode == "auto", "invalid target_fps_mode on disk resets to auto");
+        }
 
         ASSERT_TRUE(ofg::remove_profile(loaded, "Specific"), "remove_profile");
         ASSERT_TRUE(loaded.profiles.size() == 1, "profiles count after remove");
+    }
+
+    // 2b. Community profiles loading, template exclusion, and user-override precedence
+    {
+        const auto comm_dir = ofg::default_community_profiles_dir();
+        const auto comm = ofg::load_community_profiles(comm_dir);
+        ASSERT_TRUE(!comm.empty(), "community profiles loaded");
+        bool saw_test_target = false;
+        bool saw_template = false;
+        for (const auto& cp : comm) {
+            ASSERT_TRUE(cp.is_community, "community flag set");
+            if (cp.exe_name == "ofg-test-target.exe") saw_test_target = true;
+            if (cp.name == "Example Game") saw_template = true;
+        }
+        ASSERT_TRUE(saw_test_target, "bundled ofg-test-target community profile loaded");
+        ASSERT_TRUE(!saw_template, "_template.json excluded at runtime");
+
+        ofg::UserSettings u{};
+        ofg::WindowProfile override_p{};
+        override_p.name = "My Custom Test Target";
+        override_p.window_filter = "ofg-test-target-window";
+        override_p.exe_name = "ofg-test-target.exe";
+        override_p.target_fps_mode = "240";
+        ofg::upsert_profile(u, override_p);
+        const auto merged = ofg::merged_profiles(u, comm);
+        const auto* m = ofg::find_matching_profile_in_list(merged, "ofg-test-target-window", "ofg-test-target.exe");
+        ASSERT_TRUE(m != nullptr && !m->is_community && m->target_fps_mode == "240", "user profile overrides community profile");
     }
 
     // 3. LiveSessionController::reset resets public counters
@@ -217,7 +282,6 @@ int main() {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         ASSERT_TRUE(SUCCEEDED(ctx.context()->Map(stg_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Map hdr stg");
         const uint8_t* p = static_cast<const uint8_t*>(mapped.pData);
-        // BGRA8: B~0, G~136 (0.25^(1/2.2)*255), R=255, A=255
         const uint8_t b0 = p[0], g0 = p[1], r0 = p[2], a0 = p[3];
         ctx.context()->Unmap(stg_tex.Get(), 0);
         ASSERT_TRUE(b0 <= 2 && g0 >= 125 && g0 <= 145 && r0 >= 253 && a0 == 255, "R16G16B16A16_FLOAT converted pixel values");
@@ -267,6 +331,316 @@ int main() {
             filter_threw = true;
         }
         ASSERT_TRUE(filter_threw, "explicit unmatched adapter_filter throws");
+    }
+
+    // 8. Window exclusion rules & Toolhelp32 enumeration
+    {
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"chrome.exe"), "chrome excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"EXPLORER.EXE"), "explorer excluded case-insensitive");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"mstsc.exe"), "mstsc excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"NVIDIA Overlay.exe"), "NVIDIA Overlay excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"SteelSeriesGGClient.exe"), "SteelSeriesGGClient excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"Code.exe"), "VS Code excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"powerpnt.exe"), "powerpnt excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"XboxPcApp.exe"), "XboxPcApp excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"vlc.exe"), "vlc excluded");
+        ASSERT_TRUE(ofg::is_excluded_non_game_window(nullptr, L"Discord.exe"), "Discord excluded");
+        ASSERT_TRUE(!ofg::is_excluded_non_game_window(nullptr, L"ofg-test-target.exe"), "test target not excluded");
+        const auto wins = ofg::enumerate_capturable_windows();
+        (void)wins;
+
+        // Candidate filtering & ranking: exclude desktop/overlay/browser windows and avoid blind index-0 selection
+        std::vector<ofg::WindowEntry> raw_cands;
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 1, L"explorer.exe", L"Program Manager", {0, 0, 1920, 1080}, true});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 2, L"NVIDIA Overlay.exe", L"NVIDIA GeForce Overlay", {0, 0, 1920, 1080}, true});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 3, L"OpenFrameGen.exe", L"OpenFrameGen", {0, 0, 580, 564}, false});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 4, L"chrome.exe", L"Browser Tab", {0, 0, 1280, 720}, false});
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 5, L"notepad.exe", L"Untitled - Notepad", {0, 0, 800, 600}, false});
+
+        const auto no_game_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"});
+        ASSERT_TRUE(no_game_sel.candidates.size() == 1 && no_game_sel.candidates[0].exe_name == L"notepad.exe",
+                    "excluded desktop/overlay/self/browser windows filtered out");
+        ASSERT_TRUE(no_game_sel.recommended_index == -1,
+                    "unregistered non-game window is not blindly auto-selected");
+
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 6, L"eldenring.exe", L"ELDEN RING", {0, 0, 2560, 1440}, true});
+        const auto game_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"});
+        ASSERT_TRUE(game_sel.candidates.size() == 2, "both non-excluded candidates retained");
+        ASSERT_TRUE(game_sel.recommended_index == 0 && game_sel.candidates[0].exe_name == L"eldenring.exe",
+                    "registered/borderless game ranked first and recommended");
+
+        raw_cands.push_back(ofg::WindowEntry{nullptr, 7, L"profile_game.exe", L"Profile Game", {0, 0, 1280, 720}, false});
+        const auto prof_sel = ofg::filter_and_rank_window_candidates(
+            raw_cands,
+            {L"eldenring.exe"},
+            [](const ofg::WindowEntry& w) { return w.exe_name == L"profile_game.exe"; });
+        ASSERT_TRUE(prof_sel.recommended_index == 0 && prof_sel.candidates[0].exe_name == L"profile_game.exe",
+                    "matched profile outranks registered game");
+
+        const auto pref_sel = ofg::filter_and_rank_window_candidates(raw_cands, {L"eldenring.exe"}, {}, L"Notepad");
+        ASSERT_TRUE(pref_sel.recommended_index == 0 && pref_sel.candidates[0].exe_name == L"notepad.exe",
+                    "explicit preferred_filter promotes matching candidate");
+    }
+
+    // 9. Updater SemVer, release JSON parsing, trusted URL validation, and CNG SHA-256 verification
+    {
+        const auto v020 = ofg::parse_semver("v0.2.0");
+        const auto v021 = ofg::parse_semver("0.2.1");
+        const auto v0100 = ofg::parse_semver("0.10.0");
+        ASSERT_TRUE(v020.valid && v021.valid && v0100.valid, "valid semver");
+        ASSERT_TRUE(ofg::compare_semver(v020, v021) < 0, "0.2.0 < 0.2.1");
+        ASSERT_TRUE(ofg::compare_semver(v021, v0100) < 0, "0.2.1 < 0.10.0");
+        ASSERT_TRUE(ofg::compare_semver(v020, ofg::parse_semver("0.2.0")) == 0, "0.2.0 == 0.2.0");
+        ASSERT_TRUE(!ofg::parse_semver("invalid").valid, "invalid semver rejected");
+
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "github.com allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://api.github.com/repos/tylerbarna/open-framegen/releases/latest"), "api.github.com repo allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://objects.githubusercontent.com/some/path"), "objects.githubusercontent.com allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://release-assets.githubusercontent.com/some/path"), "release-assets.githubusercontent.com allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://github.com:443/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "explicit :443 allowed");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("http://github.com/tylerbarna/open-framegen/releases"), "http rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://example.com/evil.exe"), "non-github domain rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/other/repo/releases/download/v1.0/app.zip"), "other github repo rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://api.github.com/repos/other/repo/releases/latest"), "other api.github repo rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com@evil.com/tylerbarna/open-framegen/releases"), "userinfo @ rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com:8443/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "non-443 port rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/../../other/repo"), "dot-dot path traversal rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/\\evil"), "backslash rejected");
+
+        // Release page URL validation & fallback sanitization
+        ASSERT_TRUE(ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen"), "repo root release URL allowed");
+        ASSERT_TRUE(ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen/releases/tag/v0.3.0"), "release tag URL allowed");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen-evil/releases"), "lookalike repo prefix rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen@evil.com"), "userinfo suffix rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen/../other/evil"), "release page traversal rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("javascript:alert(1)"), "non-https release URL rejected");
+        ASSERT_TRUE(
+            ofg::sanitize_release_page_url("https://evil.example.com/phish") ==
+                "https://github.com/tylerbarna/open-framegen/releases",
+            "untrusted release URL falls back safely");
+
+        // Redirect URL resolution & validation
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "/tylerbarna/open-framegen/releases/tag/v0.3.0") ==
+                "https://github.com/tylerbarna/open-framegen/releases/tag/v0.3.0",
+            "origin-relative redirect resolved");
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip",
+                "//objects.githubusercontent.com/github-production-release-asset/123") ==
+                "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "protocol-relative redirect resolved");
+        ASSERT_TRUE(
+            !ofg::is_trusted_github_asset_url(ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "http://objects.githubusercontent.com/downgrade")),
+            "http downgrade redirect rejected");
+        ASSERT_TRUE(
+            !ofg::is_trusted_github_asset_url(ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "https://evil.example.com/payload.exe")),
+            "untrusted host redirect rejected");
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url("https://github.com/tylerbarna/open-framegen/releases/latest", "relative/no-slash").empty(),
+            "ambiguous relative redirect rejected");
+
+        const std::string mock_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "html_url": "https://github.com/tylerbarna/open-framegen/releases/tag/v0.3.0",
+            "body": "Performance improvements",
+            "assets": [
+                {
+                    "name": "OpenFrameGen-v0.3.0-win64-Setup.exe",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/OpenFrameGen-v0.3.0-win64-Setup.exe"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-win64.zip",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-win64.zip"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-win64-SHA256.txt",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-win64-SHA256.txt"
+                },
+                {
+                    "name": "evil.exe",
+                    "browser_download_url": "https://evil.example.org/evil.exe"
+                }
+            ]
+        })";
+
+        ofg::UpdateCheckResult upd{};
+        ASSERT_TRUE(ofg::parse_github_release_json(mock_release, "0.2.0", upd), "parse mock release");
+        ASSERT_TRUE(upd.success && upd.update_available, "update available 0.2.0 -> 0.3.0");
+        ASSERT_TRUE(upd.latest_version == "0.3.0", "latest_version 0.3.0");
+        ASSERT_TRUE(upd.installer_name == "OpenFrameGen-v0.3.0-win64-Setup.exe", "installer asset parsed");
+        ASSERT_TRUE(upd.zip_name == "open-framegen-v0.3.0-win64.zip", "zip asset parsed");
+        ASSERT_TRUE(!upd.sha256_url.empty(), "sha256 asset parsed");
+
+        ofg::UpdateCheckResult same{};
+        ASSERT_TRUE(ofg::parse_github_release_json(mock_release, "0.3.0", same) && !same.update_available, "0.3.0 up-to-date");
+
+        ofg::UpdateCheckResult draft_res{};
+        ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":true})", "0.2.0", draft_res), "draft rejected");
+        ofg::UpdateCheckResult pre_res{};
+        ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":false,"prerelease":true})", "0.2.0", pre_res), "prerelease rejected");
+
+        const std::string malicious_url_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "html_url": "https://github.com/tylerbarna/open-framegen-phish/releases/tag/v0.3.0",
+            "assets": []
+        })";
+        ofg::UpdateCheckResult mal_url_res{};
+        ASSERT_TRUE(ofg::parse_github_release_json(malicious_url_release, "0.2.0", mal_url_res), "malicious html_url release parsed");
+        ASSERT_TRUE(
+            mal_url_res.release_url == "https://github.com/tylerbarna/open-framegen/releases",
+            "malicious html_url sanitized to canonical releases page");
+
+        const std::string traversal_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "..\\..\\evil-win64.zip",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/evil-win64.zip"
+                }
+            ]
+        })";
+        ofg::UpdateCheckResult trav_res{};
+        ASSERT_TRUE(ofg::parse_github_release_json(traversal_release, "0.2.0", trav_res) && trav_res.zip_url.empty(), "path traversal asset name ignored");
+
+        const std::string manifest =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  open-framegen-v0.3.0-win64.zip\n"
+            "0000000000000000000000000000000000000000000000000000000000000000 *dist/OpenFrameGen-v0.3.0-win64-Setup.exe\n";
+        ASSERT_TRUE(
+            ofg::parse_sha256_manifest(manifest, "open-framegen-v0.3.0-win64.zip") ==
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "parse_sha256_manifest");
+        ASSERT_TRUE(
+            ofg::parse_sha256_manifest(manifest, "OpenFrameGen-v0.3.0-win64-Setup.exe") ==
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            "parse_sha256_manifest binary mode + path");
+
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        std::filesystem::path sha_file = std::filesystem::path(tmp) / L"ofg_sha256_test.bin";
+        {
+            std::ofstream ofs(sha_file, std::ios::binary | std::ios::trunc);
+            ofs.write("abc", 3);
+        }
+        std::string computed_hex;
+        std::string sha_err;
+        ASSERT_TRUE(ofg::compute_file_sha256_hex(sha_file, computed_hex, sha_err), "compute_file_sha256_hex");
+        std::error_code ec;
+        std::filesystem::remove(sha_file, ec);
+        ASSERT_TRUE(
+            computed_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "SHA-256 of 'abc' matches NIST vector");
+
+        // Inno Setup directory matching & portable/installer helper script generation
+        ASSERT_TRUE(
+            ofg::is_inno_install_dir_match(
+                L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen\\",
+                std::filesystem::path(L"c:/users/demo/appdata/local/programs/openframegen")),
+            "Inno InstallLocation matches current exe dir ignoring case, slash, trailing backslash");
+        ASSERT_TRUE(
+            !ofg::is_inno_install_dir_match(
+                L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen\\",
+                std::filesystem::path(L"D:\\Portable\\OpenFrameGen")),
+            "Portable install dir does not match separate Inno Setup InstallLocation");
+        ASSERT_TRUE(
+            !ofg::is_inno_install_dir_match(L"", std::filesystem::path(L"C:\\OpenFrameGen")),
+            "Empty Inno InstallLocation rejected");
+
+        const std::string zip_ps = ofg::build_update_helper_script(false, true);
+        ASSERT_TRUE(zip_ps.find("param(") != std::string::npos, "portable script uses param()");
+        ASSERT_TRUE(zip_ps.find("$env:OFG_UPDATE_ASSET_PATH") != std::string::npos, "portable script reads env/param without path interpolation");
+        ASSERT_TRUE(zip_ps.find("Stop-Process -Force") != std::string::npos, "portable script stops sibling processes");
+        ASSERT_TRUE(zip_ps.find("'ofg-bench'") != std::string::npos, "portable script includes ofg-bench");
+        ASSERT_TRUE(zip_ps.find("Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force") != std::string::npos,
+                    "portable script uses -LiteralPath for Expand-Archive");
+        ASSERT_TRUE(zip_ps.find("Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n") != std::string::npos,
+                    "portable script keeps Copy-Item -LiteralPath terminating on error");
+        ASSERT_TRUE(zip_ps.find("MessageBox]::Show") != std::string::npos && zip_ps.find("exit 1") != std::string::npos,
+                    "portable script surfaces error and exits non-zero on failure");
+
+        const std::string setup_ps = ofg::build_update_helper_script(true, false);
+        ASSERT_TRUE(setup_ps.find("$proc.ExitCode -ne 0") != std::string::npos, "installer script checks exit code");
+        ASSERT_TRUE(setup_ps.find("MessageBox]::Show") == std::string::npos, "non-GUI CLI update skips MessageBox");
+
+        // PowerShell 5.1 end-to-end check with curly apostrophes (U+2018/U+2019), ASCII ', and [ ] brackets
+        {
+            wchar_t sys_dir[MAX_PATH]{};
+            const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+            ASSERT_TRUE(sys_len > 0 && sys_len < MAX_PATH, "GetSystemDirectoryW");
+            const std::filesystem::path ps_exe =
+                std::filesystem::path(std::wstring(sys_dir, sys_len)) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+            const std::filesystem::path ps_root =
+                std::filesystem::path(tmp) / L"ofg_ps51_\u2018curly\u2019_'apos'_[1]";
+            const std::filesystem::path ps_src = ps_root / L"src_[a]";
+            const std::filesystem::path ps_dst = ps_root / L"dst_[b]";
+            std::filesystem::remove_all(ps_root, ec);
+            std::filesystem::create_directories(ps_src, ec);
+            std::filesystem::create_directories(ps_dst, ec);
+            {
+                std::ofstream ofs(ps_src / L"payload_[1].txt", std::ios::binary | std::ios::trunc);
+                ofs << "ok";
+            }
+
+            const std::filesystem::path ps_script = ps_root / L"check_paths.ps1";
+            {
+                std::ofstream ps(ps_script, std::ios::binary | std::ios::trunc);
+                static constexpr char kBom[3] = {'\xEF', '\xBB', '\xBF'};
+                ps.write(kBom, 3);
+                ps << "param(\n"
+                   << "  [string]$SrcDir = $env:OFG_TEST_SRC,\n"
+                   << "  [string]$DstDir = $env:OFG_TEST_DST\n"
+                   << ")\n"
+                   << "$ErrorActionPreference = 'Stop'\n"
+                   << "if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) { throw 'Missing SrcDir' }\n"
+                   << "Get-ChildItem -LiteralPath $SrcDir -Force | ForEach-Object {\n"
+                   << "  Copy-Item -LiteralPath $_.FullName -Destination $DstDir -Recurse -Force\n"
+                   << "}\n"
+                   << "if (-not (Test-Path -LiteralPath (Join-Path $DstDir 'payload_[1].txt') -PathType Leaf)) { throw 'Copy failed' }\n";
+            }
+
+            SetEnvironmentVariableW(L"OFG_TEST_SRC", ps_src.c_str());
+            SetEnvironmentVariableW(L"OFG_TEST_DST", ps_dst.c_str());
+            std::wstring cmd = ofg::build_powershell_file_command_line(ps_exe, ps_script);
+            ASSERT_TRUE(cmd.find(L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ") != std::wstring::npos,
+                        "build_powershell_file_command_line format");
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            const BOOL launched = CreateProcessW(
+                ps_exe.c_str(),
+                cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                ps_root.c_str(),
+                &si,
+                &pi);
+            SetEnvironmentVariableW(L"OFG_TEST_SRC", nullptr);
+            SetEnvironmentVariableW(L"OFG_TEST_DST", nullptr);
+            ASSERT_TRUE(launched != FALSE, "CreateProcessW PowerShell 5.1 curly/bracket path launch");
+            WaitForSingleObject(pi.hProcess, 15000);
+            DWORD ps_exit = 99;
+            GetExitCodeProcess(pi.hProcess, &ps_exit);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            const bool copied_ok = std::filesystem::exists(ps_dst / L"payload_[1].txt", ec);
+            std::filesystem::remove_all(ps_root, ec);
+            ASSERT_TRUE(ps_exit == 0 && copied_ok, "PowerShell 5.1 handled curly apostrophes and [ ] brackets cleanly");
+        }
     }
 
     std::cout << "test_settings_and_core passed\n";

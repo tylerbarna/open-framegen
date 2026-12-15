@@ -4,18 +4,68 @@ param(
     [switch]$RemoveSettings
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
+
+function Resolve-SafeInstallDir([string]$RawDir) {
+    if ([string]::IsNullOrWhiteSpace($RawDir)) {
+        throw "Refusing to uninstall: InstallDir is empty."
+    }
+    $full = [System.IO.Path]::GetFullPath($RawDir)
+    if ($full.StartsWith("\\")) {
+        throw "Refusing to uninstall from UNC path '$full'."
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $norm = $full.TrimEnd('\')
+    if ($full.Length -le 3 -or [string]::IsNullOrWhiteSpace($norm) -or ($root -and $norm -ieq $root.TrimEnd('\'))) {
+        throw "Refusing to uninstall from drive root '$full'."
+    }
+
+    $ProtectedEnvDirs = @(
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:SystemRoot,
+        $env:WINDIR,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        $env:TEMP,
+        $env:TMP
+    )
+    foreach ($p in $ProtectedEnvDirs) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            $normProtected = [System.IO.Path]::GetFullPath($p).TrimEnd('\')
+            if ($norm -ieq $normProtected) {
+                throw "Refusing to uninstall from protected system or user directory '$norm'."
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $programsDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs")).TrimEnd('\')
+        if ($norm -ieq $programsDir) {
+            throw "Refusing to uninstall from protected directory '$norm'."
+        }
+    }
+
+    return $norm
+}
+
 if (-not $InstallDir) {
-    if (Test-Path (Join-Path $PSScriptRoot "OpenFrameGen.exe")) {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "OpenFrameGen.exe") -PathType Leaf) {
         $InstallDir = $PSScriptRoot
     } else {
         $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\OpenFrameGen"
     }
 }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-if ($InstallDir.Length -gt 3) {
-    $InstallDir = $InstallDir.TrimEnd('\')
+$InstallDir = Resolve-SafeInstallDir $InstallDir
+
+$HasExeMarker = Test-Path -LiteralPath (Join-Path $InstallDir "OpenFrameGen.exe") -PathType Leaf
+$HasUninstallMarker = Test-Path -LiteralPath (Join-Path $InstallDir "Uninstall.ps1") -PathType Leaf
+if (-not ($HasExeMarker -or $HasUninstallMarker)) {
+    throw "Refusing to uninstall from '$InstallDir': expected OpenFrameGen.exe or Uninstall.ps1 marker was not found."
 }
+
+$ErrorActionPreference = "SilentlyContinue"
 Write-Host "Uninstalling OpenFrameGen from $InstallDir..."
 
 foreach ($p in @("OpenFrameGen", "open-framegen", "ofg-bench")) {
@@ -24,8 +74,8 @@ foreach ($p in @("OpenFrameGen", "open-framegen", "ofg-bench")) {
 Start-Sleep -Milliseconds 300
 
 $ShortcutPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OpenFrameGen.lnk"
-if (Test-Path $ShortcutPath) {
-    Remove-Item -Path $ShortcutPath -Force
+if (Test-Path -LiteralPath $ShortcutPath) {
+    Remove-Item -LiteralPath $ShortcutPath -Force
 }
 
 $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
@@ -69,21 +119,34 @@ public static class OfgNativeMethods {
 }
 
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrameGen"
-if (Test-Path $UninstallKey) {
-    Remove-Item -Path $UninstallKey -Recurse -Force
+if (Test-Path -LiteralPath $UninstallKey) {
+    Remove-Item -LiteralPath $UninstallKey -Recurse -Force
 }
 
 if ($RemoveSettings) {
     $SettingsDir = Join-Path $env:APPDATA "OpenFrameGen"
-    if (Test-Path $SettingsDir) {
-        Remove-Item -Path $SettingsDir -Recurse -Force
+    if (Test-Path -LiteralPath $SettingsDir) {
+        Remove-Item -LiteralPath $SettingsDir -Recurse -Force
     }
 }
 
-if (Test-Path $InstallDir) {
-    Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ine "Uninstall.ps1" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    # Defer directory deletion from $env:TEMP using cmd.exe so the child process starts fast and holds no CWD lock
-    Start-Process -FilePath "cmd.exe" -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @("/d", "/c", "ping -n 2 127.0.0.1 >nul & rmdir /s /q `"$InstallDir`"")
+if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+    Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ine "Uninstall.ps1" } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    # Defer directory deletion from $env:TEMP using explicit cmd.exe and environment variable handoff
+    $CmdExe = Join-Path $env:SystemRoot "System32\cmd.exe"
+    $PrevUninstallDir = $env:OFG_UNINSTALL_DIR
+    $env:OFG_UNINSTALL_DIR = $InstallDir
+    try {
+        Start-Process -FilePath $CmdExe -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @("/d", "/c", 'ping -n 2 127.0.0.1 >nul & rmdir /s /q "%OFG_UNINSTALL_DIR%"')
+    } finally {
+        if ($null -eq $PrevUninstallDir) {
+            Remove-Item Env:OFG_UNINSTALL_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:OFG_UNINSTALL_DIR = $PrevUninstallDir
+        }
+    }
 }
 
 Write-Host "OpenFrameGen uninstalled."

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "name": "Example Game",
+  "window_filter": "Example Game",
+  "exe_name": "ExampleGame.exe",
+  "target_fps_mode": "144",
+  "backend": "auto",
+  "quality": "auto",
+  "hud_strength": "standard",
+  "vrr_clamp": true,
+  "allow_tearing": true,
+  "show_fps_overlay": false,
+  "cut_mad_thresh": 0.2200,
+  "cut_hist_thresh": 0.5500,
+  "occ_thresh": 3.0000,
+  "hud_diff_thresh": 0.0150,
+  "hud_edge_thresh": 0.1200,
+  "notes": "Cap in-game framerate to 60 FPS in Borderless Windowed mode.",
+  "tested_hardware": [
+    {
+      "gpu": "NVIDIA GeForce RTX 2080",
+      "resolution": "2560x1440",
+      "source_fps": 60
+    }
+  ]
+}

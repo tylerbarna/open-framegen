@@ -11,6 +11,7 @@
 [Setup]
 AppId={{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}
 AppName=OpenFrameGen
+AppMutex=Local\OpenFrameGenGuiMutex
 AppVersion={#MyAppVersion}
 AppVerName=OpenFrameGen v{#MyAppVersion}
 AppPublisher=OpenFrameGen Contributors
@@ -21,7 +22,6 @@ DefaultGroupName=OpenFrameGen
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
 OutputBaseFilename=OpenFrameGen-v{#MyAppVersion}-win64-Setup
 SetupIconFile=..\resources\open_framegen.ico
@@ -48,6 +48,7 @@ Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\shaders\*"; DestDir: "{app}\shaders"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\profiles\*"; DestDir: "{app}\profiles"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\OpenFrameGen"; Filename: "{app}\OpenFrameGen.exe"
@@ -57,7 +58,7 @@ Name: "{autodesktop}\OpenFrameGen"; Filename: "{app}\OpenFrameGen.exe"; Tasks: d
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:GetPathWithApp}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-Filename: "{app}\OpenFrameGen.exe"; Description: "{cm:LaunchProgram,OpenFrameGen}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\OpenFrameGen.exe"; Description: "{cm:LaunchProgram,OpenFrameGen}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function NormalizePathEntry(const S: string): string;

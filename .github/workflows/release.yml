@@ -4,6 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      tag_name:
+        description: "Release git tag (e.g. v0.2.0)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Existing release git tag to build & publish (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,12 +23,21 @@ permissions:
 jobs:
   build-release:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout release ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate community profiles
+        shell: pwsh
+        run: ./scripts/validate_profiles.ps1
 
       - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
@@ -35,11 +56,23 @@ jobs:
         shell: pwsh
         run: ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
 
+      - name: Generate release patch notes
+        shell: pwsh
+        run: |
+          ./scripts/generate_release_notes.ps1 `
+            -TagName "$env:RELEASE_TAG" `
+            -TargetRef "$env:RELEASE_TAG" `
+            -DistDir "$PWD\dist" `
+            -OutFile "$PWD\dist\release_notes.md"
+
       - name: Upload GitHub Release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: OpenFrameGen ${{ inputs.tag_name || github.ref_name }}
+          body_path: dist/release_notes.md
+          generate_release_notes: false
           files: |
             dist/*.zip
             dist/*.exe
             dist/*-SHA256.txt
-          generate_release_notes: true
