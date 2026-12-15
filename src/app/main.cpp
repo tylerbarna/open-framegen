@@ -1,5 +1,6 @@
 #include "app/live_session.h"
 #include "app/system_check.h"
+#include "app/updater.h"
 #include "app/user_settings.h"
 #include "app/window_finder.h"
 #include "core/config.h"
@@ -11,9 +12,12 @@
 #include <roapi.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #ifndef OFG_VERSION_STRING
 #define OFG_VERSION_STRING "0.2.0"
@@ -73,13 +77,20 @@ void print_help() {
         << "  open-framegen --probe [--adapter <idx|name>] [--warp]\n"
         << "  open-framegen --check [--adapter <idx|name>] [--target-fps <hz|auto>] [--quality <preset>] [--backend <mode>] [--warp]\n"
         << "  open-framegen --list-windows\n"
+        << "  open-framegen --list-profiles\n"
+        << "  open-framegen --export-profile <name>\n"
+        << "  open-framegen --check-update | --update\n"
         << "  open-framegen --window-title \"Game\" --target-fps 144 [--backend auto|nvof|hlsl] [--quality auto|quality|balanced|performance]\n"
         << "  open-framegen --hwnd 0x12345 --target-fps auto [--vrr-clamp --allow-tearing]\n\n"
         << "Options:\n"
         << "  --probe                 Inspect D3D11 adapters, UMA/iGPU, tearing support, shaders, and NVOFA\n"
         << "  --check                 Run CPU, timer, display, GPU, and pipeline timing compatibility checks\n"
-        << "  --list-windows          List visible capturable windows and their sizes\n"
-        << "  --window-title <substr> Case-insensitive substring match for target window\n"
+        << "  --list-windows          List visible capturable windows, executables, and sizes\n"
+        << "  --list-profiles         List saved user profiles and bundled community profiles\n"
+        << "  --export-profile <name> Print a saved profile formatted for community profile PRs\n"
+        << "  --check-update          Check GitHub Releases for a newer version\n"
+        << "  --update                Download, SHA-256 verify, and apply the latest release\n"
+        << "  --window-title <substr> Case-insensitive window title substring or executable name\n"
         << "  --hwnd <hex_or_dec>     Explicit target window HWND\n"
         << "  --target-fps <hz|auto>  Target output FPS (e.g. 120, 144, 165, 240, 2x, or auto)\n"
         << "  --multiplier <m>        Multiplier relative to input FPS (e.g. 2.0, 2.4, 2.75)\n"
@@ -91,7 +102,7 @@ void print_help() {
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / FreeSync / G-Sync)\n"
         << "  --show-fps              Draw compact on-screen FPS / backend / frame-time HUD\n"
-        << "  --profile <name>        Load saved window profile from settings.json\n"
+        << "  --profile <name>        Load saved or community profile\n"
         << "  --profile-gpu           Collect per-frame GPU timestamp queries (adds minor sync cost)\n"
         << "  --max-seconds <sec>     Automatically stop after <sec> seconds (0 = until closed/hotkey)\n"
         << "  --no-foreground-gate    Keep overlay active even when target window is not foreground\n"
@@ -118,6 +129,9 @@ int wmain(int argc, wchar_t** argv) {
     bool probe = false;
     bool run_check = false;
     bool list_windows = false;
+    bool list_profiles = false;
+    bool check_update = false;
+    bool apply_update = false;
     bool allow_tearing = false;
     bool show_fps_overlay = false;
     bool no_fg_gate = false;
@@ -125,10 +139,15 @@ int wmain(int argc, wchar_t** argv) {
     double max_seconds = 0.0;
     std::string window_title_substr;
     std::string profile_name;
+    std::string export_profile_name;
     HWND explicit_hwnd = nullptr;
     bool explicit_rate = false;
 
     try {
+        const auto settings = ofg::load_user_settings(ofg::default_settings_path());
+        const auto community = ofg::load_community_profiles(ofg::default_community_profiles_dir());
+        const auto all_profiles = ofg::merged_profiles(settings, community);
+
         // First pass: check if --profile was provided so explicit CLI flags override profile values
         for (int i = 1; i < argc; ++i) {
             if (args_u8[i] == "--profile" && i + 1 < argc) {
@@ -136,24 +155,24 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (!profile_name.empty()) {
-            const auto settings = ofg::load_user_settings(ofg::default_settings_path());
             const ofg::WindowProfile* matched = nullptr;
-            for (const auto& p : settings.profiles) {
+            for (const auto& p : all_profiles) {
                 if (_stricmp(p.name.c_str(), profile_name.c_str()) == 0 ||
-                    _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0) {
+                    _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0 ||
+                    (!p.exe_name.empty() && _stricmp(p.exe_name.c_str(), profile_name.c_str()) == 0)) {
                     matched = &p;
                     break;
                 }
             }
             if (!matched) {
-                matched = ofg::find_matching_profile(settings, profile_name);
+                matched = ofg::find_matching_profile_in_list(all_profiles, profile_name, profile_name);
             }
             if (!matched) {
-                std::cerr << "Saved profile \"" << profile_name << "\" not found in settings.json.\n";
+                std::cerr << "Saved or community profile \"" << profile_name << "\" not found.\n";
                 RoUninitialize();
                 return 1;
             }
-            window_title_substr = matched->window_filter;
+            window_title_substr = !matched->exe_name.empty() ? matched->exe_name : matched->window_filter;
             ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
             explicit_rate = true;
             cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
@@ -183,6 +202,14 @@ int wmain(int argc, wchar_t** argv) {
                 run_check = true;
             } else if (arg == "--list-windows") {
                 list_windows = true;
+            } else if (arg == "--list-profiles") {
+                list_profiles = true;
+            } else if (arg == "--export-profile" && i + 1 < argc) {
+                export_profile_name = args_u8[++i];
+            } else if (arg == "--check-update") {
+                check_update = true;
+            } else if (arg == "--update") {
+                apply_update = true;
             } else if (arg == "--warp") {
                 cfg.force_warp = true;
             } else if (arg == "--vrr-clamp") {
@@ -268,6 +295,7 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("Unknown or incomplete argument: " + arg);
             }
         }
+
         if (list_windows) {
             auto windows = ofg::enumerate_capturable_windows();
             std::cout << "Capturable windows (" << windows.size() << "):\n";
@@ -275,8 +303,83 @@ int wmain(int argc, wchar_t** argv) {
                 LONG width = w.bounds.right - w.bounds.left;
                 LONG height = w.bounds.bottom - w.bounds.top;
                 std::cout << "  HWND=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd)
-                          << std::dec << " [" << width << "x" << height << "] "
-                          << wide_to_utf8(w.title) << "\n";
+                          << std::dec << " [" << width << "x" << height;
+                if (!w.exe_name.empty()) {
+                    std::cout << " | " << wide_to_utf8(w.exe_name);
+                }
+                if (w.is_borderless_fullscreen) {
+                    std::cout << " | BorderlessFS";
+                }
+                std::cout << "] " << wide_to_utf8(w.title) << "\n";
+            }
+            RoUninitialize();
+            return 0;
+        }
+
+        if (list_profiles) {
+            std::cout << "Available profiles (" << all_profiles.size() << "):\n";
+            for (const auto& p : all_profiles) {
+                std::cout << "  [" << (p.is_community ? "Community" : "User") << "] "
+                          << p.name << " (filter=\"" << p.window_filter << "\"";
+                if (!p.exe_name.empty()) {
+                    std::cout << ", exe=\"" << p.exe_name << "\"";
+                }
+                std::cout << ", target=" << p.target_fps_mode
+                          << ", quality=" << p.quality << ")\n";
+            }
+            RoUninitialize();
+            return 0;
+        }
+
+        if (!export_profile_name.empty()) {
+            const ofg::WindowProfile* matched = nullptr;
+            for (const auto& p : all_profiles) {
+                if (_stricmp(p.name.c_str(), export_profile_name.c_str()) == 0 ||
+                    _stricmp(p.window_filter.c_str(), export_profile_name.c_str()) == 0) {
+                    matched = &p;
+                    break;
+                }
+            }
+            if (!matched) {
+                std::cerr << "Profile \"" << export_profile_name << "\" not found.\n";
+                RoUninitialize();
+                return 1;
+            }
+            std::string gpu_name;
+            try {
+                ofg::D3D11Context d3d(false);
+                gpu_name = wide_to_utf8(d3d.adapter_info().description);
+            } catch (...) {
+            }
+            std::cout << ofg::export_profile_json(*matched, gpu_name);
+            RoUninitialize();
+            return 0;
+        }
+
+        if (check_update || apply_update) {
+            const auto res = ofg::check_for_updates(OFG_VERSION_STRING);
+            if (!res.success) {
+                std::cerr << "Update check failed: " << res.error << "\n";
+                RoUninitialize();
+                return 1;
+            }
+            std::cout << "Current version: v" << res.current_version << "\n"
+                      << "Latest release:  v" << res.latest_version << "\n"
+                      << "Release URL:     " << res.release_url << "\n";
+            if (!res.update_available) {
+                std::cout << "You are already running the latest release.\n";
+                RoUninitialize();
+                return 0;
+            }
+            std::cout << "Update available: v" << res.latest_version << "\n";
+            if (apply_update) {
+                const auto apply = ofg::download_and_apply_update(res, false);
+                if (!apply.launched) {
+                    std::cerr << "Update failed: " << apply.error << "\n";
+                    RoUninitialize();
+                    return 1;
+                }
+                std::cout << apply.message << "\n";
             }
             RoUninitialize();
             return 0;

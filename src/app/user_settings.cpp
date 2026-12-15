@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -31,13 +32,21 @@ std::string trim_ascii(const std::string& s) {
 std::string json_escape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 8);
-    for (char c : in) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else out += c;
+    for (unsigned char uc : in) {
+        if (uc == '\\') out += "\\\\";
+        else if (uc == '"') out += "\\\"";
+        else if (uc == '\n') out += "\\n";
+        else if (uc == '\r') out += "\\r";
+        else if (uc == '\t') out += "\\t";
+        else if (uc == '\b') out += "\\b";
+        else if (uc == '\f') out += "\\f";
+        else if (uc < 0x20u) {
+            char buf[7]{};
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(uc));
+            out += buf;
+        } else {
+            out += static_cast<char>(uc);
+        }
     }
     return out;
 }
@@ -204,6 +213,15 @@ std::vector<std::string> extract_json_object_array(const std::string& json, cons
     return objs;
 }
 
+std::filesystem::path exe_directory() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::path(std::wstring(buf, len)).parent_path();
+}
+
 } // namespace
 
 std::filesystem::path default_settings_path() {
@@ -213,6 +231,135 @@ std::filesystem::path default_settings_path() {
         return std::filesystem::path(std::wstring(buf, n)) / L"OpenFrameGen" / L"settings.json";
     }
     return std::filesystem::path("settings.json");
+}
+
+std::filesystem::path default_community_profiles_dir() {
+    const std::filesystem::path exe_dir = exe_directory();
+    const std::filesystem::path candidates[] = {
+        exe_dir / L"profiles" / L"community",
+        exe_dir / L"profiles",
+        std::filesystem::current_path() / L"profiles" / L"community",
+        std::filesystem::current_path() / L"profiles",
+    };
+    std::error_code ec;
+    for (const auto& cand : candidates) {
+        if (std::filesystem::exists(cand, ec) && std::filesystem::is_directory(cand, ec)) {
+            return cand;
+        }
+    }
+    return exe_dir / L"profiles";
+}
+
+bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof) {
+    WindowProfile p{};
+    p.name = trim_ascii(extract_json_string(json_obj, "name", ""));
+    p.window_filter = trim_ascii(extract_json_string(json_obj, "window_filter", ""));
+    p.exe_name = trim_ascii(extract_json_string(json_obj, "exe_name", ""));
+    p.target_fps_mode = trim_ascii(extract_json_string(json_obj, "target_fps_mode", "144"));
+    p.backend = to_lower_ascii(trim_ascii(extract_json_string(json_obj, "backend", "auto")));
+    p.quality = to_lower_ascii(trim_ascii(extract_json_string(json_obj, "quality", "auto")));
+    p.hud_strength = to_lower_ascii(trim_ascii(extract_json_string(json_obj, "hud_strength", "standard")));
+    p.vrr_clamp = extract_json_bool(json_obj, "vrr_clamp", false);
+    p.allow_tearing = extract_json_bool(json_obj, "allow_tearing", false);
+    p.show_fps_overlay = extract_json_bool(json_obj, "show_fps_overlay", false);
+    p.shader_params.cut_mad_thresh = extract_json_float(json_obj, "cut_mad_thresh", p.shader_params.cut_mad_thresh);
+    p.shader_params.cut_hist_thresh = extract_json_float(json_obj, "cut_hist_thresh", p.shader_params.cut_hist_thresh);
+    p.shader_params.occ_thresh = extract_json_float(json_obj, "occ_thresh", p.shader_params.occ_thresh);
+    p.shader_params.hud_diff_thresh = extract_json_float(json_obj, "hud_diff_thresh", p.shader_params.hud_diff_thresh);
+    p.shader_params.hud_edge_thresh = extract_json_float(json_obj, "hud_edge_thresh", p.shader_params.hud_edge_thresh);
+    p.shader_params = clamp_shader_params(p.shader_params);
+    p.notes = trim_ascii(extract_json_string(json_obj, "notes", ""));
+
+    if (p.window_filter.empty() && p.exe_name.empty()) {
+        return false;
+    }
+    if (p.name.empty()) {
+        p.name = !p.window_filter.empty() ? p.window_filter : p.exe_name;
+    }
+    TargetRateConfig rate_chk{};
+    if (!parse_target_fps_mode(p.target_fps_mode, rate_chk)) {
+        p.target_fps_mode = "144";
+    }
+    if (p.backend != "auto" && p.backend != "nvof" && p.backend != "hlsl") {
+        p.backend = "auto";
+    }
+    QualityPreset q_chk = QualityPreset::Auto;
+    if (!parse_quality_preset(p.quality, q_chk)) {
+        p.quality = "auto";
+    }
+    if (p.hud_strength != "standard" && p.hud_strength != "strong" &&
+        p.hud_strength != "off" && p.hud_strength != "custom") {
+        p.hud_strength = "standard";
+    }
+
+    out_prof = std::move(p);
+    return true;
+}
+
+std::vector<WindowProfile> load_community_profiles(const std::filesystem::path& dir) {
+    std::vector<WindowProfile> out;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+        return out;
+    }
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const auto ext = to_lower_ascii(entry.path().extension().string());
+        const auto stem = to_lower_ascii(entry.path().stem().string());
+        if (ext != ".json") continue;
+        if (stem == "schema" || (!stem.empty() && stem[0] == '_')) continue;
+        files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+
+    for (const auto& fp : files) {
+        std::ifstream ifs(fp);
+        if (!ifs.is_open()) continue;
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        WindowProfile p{};
+        if (parse_profile_json(oss.str(), p)) {
+            p.is_community = true;
+            out.push_back(std::move(p));
+        }
+    }
+    return out;
+}
+
+std::string export_profile_json(const WindowProfile& prof, const std::string& tested_gpu) {
+    const ShaderParamsConfig pp = clamp_shader_params(prof.shader_params);
+    const std::string gpu_entry = tested_gpu.empty() ? std::string("Your GPU Model Here") : tested_gpu;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4)
+        << "{\n"
+        << "  \"schema_version\": 1,\n"
+        << "  \"name\": \"" << json_escape(prof.name.empty() ? prof.window_filter : prof.name) << "\",\n"
+        << "  \"window_filter\": \"" << json_escape(prof.window_filter) << "\",\n"
+        << "  \"exe_name\": \"" << json_escape(prof.exe_name) << "\",\n"
+        << "  \"target_fps_mode\": \"" << json_escape(prof.target_fps_mode) << "\",\n"
+        << "  \"backend\": \"" << json_escape(prof.backend) << "\",\n"
+        << "  \"quality\": \"" << json_escape(prof.quality) << "\",\n"
+        << "  \"hud_strength\": \"" << json_escape(prof.hud_strength) << "\",\n"
+        << "  \"vrr_clamp\": " << (prof.vrr_clamp ? "true" : "false") << ",\n"
+        << "  \"allow_tearing\": " << (prof.allow_tearing ? "true" : "false") << ",\n"
+        << "  \"show_fps_overlay\": " << (prof.show_fps_overlay ? "true" : "false") << ",\n"
+        << "  \"cut_mad_thresh\": " << pp.cut_mad_thresh << ",\n"
+        << "  \"cut_hist_thresh\": " << pp.cut_hist_thresh << ",\n"
+        << "  \"occ_thresh\": " << pp.occ_thresh << ",\n"
+        << "  \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
+        << "  \"hud_edge_thresh\": " << pp.hud_edge_thresh << ",\n"
+        << "  \"notes\": \"" << json_escape(prof.notes) << "\",\n"
+        << "  \"tested_hardware\": [\n"
+        << "    {\n"
+        << "      \"gpu\": \"" << json_escape(gpu_entry) << "\",\n"
+        << "      \"resolution\": \"1920x1080\",\n"
+        << "      \"source_fps\": 60\n"
+        << "    }\n"
+        << "  ]\n"
+        << "}\n";
+    return oss.str();
 }
 
 UserSettings load_user_settings(const std::filesystem::path& path) {
@@ -234,8 +381,10 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.vrr_clamp = extract_json_bool(raw, "vrr_clamp", s.vrr_clamp);
     s.allow_tearing = extract_json_bool(raw, "allow_tearing", s.allow_tearing);
     s.auto_attach = extract_json_bool(raw, "auto_attach", s.auto_attach);
+    s.auto_detect_games = extract_json_bool(raw, "auto_detect_games", s.auto_detect_games);
     s.show_fps_overlay = extract_json_bool(raw, "show_fps_overlay", s.show_fps_overlay);
     s.start_minimized = extract_json_bool(raw, "start_minimized", s.start_minimized);
+    s.check_updates_on_startup = extract_json_bool(raw, "check_updates_on_startup", s.check_updates_on_startup);
     s.shader_params.cut_mad_thresh = extract_json_float(raw, "cut_mad_thresh", s.shader_params.cut_mad_thresh);
     s.shader_params.cut_hist_thresh = extract_json_float(raw, "cut_hist_thresh", s.shader_params.cut_hist_thresh);
     s.shader_params.occ_thresh = extract_json_float(raw, "occ_thresh", s.shader_params.occ_thresh);
@@ -245,23 +394,8 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
 
     for (const auto& obj : extract_json_object_array(raw, "profiles")) {
         WindowProfile p{};
-        p.name = extract_json_string(obj, "name", "");
-        p.window_filter = extract_json_string(obj, "window_filter", "");
-        p.target_fps_mode = extract_json_string(obj, "target_fps_mode", "144");
-        p.backend = extract_json_string(obj, "backend", "auto");
-        p.quality = extract_json_string(obj, "quality", "auto");
-        p.hud_strength = extract_json_string(obj, "hud_strength", "standard");
-        p.vrr_clamp = extract_json_bool(obj, "vrr_clamp", false);
-        p.allow_tearing = extract_json_bool(obj, "allow_tearing", false);
-        p.show_fps_overlay = extract_json_bool(obj, "show_fps_overlay", false);
-        p.shader_params.cut_mad_thresh = extract_json_float(obj, "cut_mad_thresh", p.shader_params.cut_mad_thresh);
-        p.shader_params.cut_hist_thresh = extract_json_float(obj, "cut_hist_thresh", p.shader_params.cut_hist_thresh);
-        p.shader_params.occ_thresh = extract_json_float(obj, "occ_thresh", p.shader_params.occ_thresh);
-        p.shader_params.hud_diff_thresh = extract_json_float(obj, "hud_diff_thresh", p.shader_params.hud_diff_thresh);
-        p.shader_params.hud_edge_thresh = extract_json_float(obj, "hud_edge_thresh", p.shader_params.hud_edge_thresh);
-        p.shader_params = clamp_shader_params(p.shader_params);
-        if (!p.window_filter.empty()) {
-            if (p.name.empty()) p.name = p.window_filter;
+        if (parse_profile_json(obj, p)) {
+            p.is_community = false;
             s.profiles.push_back(std::move(p));
         }
     }
@@ -290,8 +424,10 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"vrr_clamp\": " << (s.vrr_clamp ? "true" : "false") << ",\n"
         << "  \"allow_tearing\": " << (s.allow_tearing ? "true" : "false") << ",\n"
         << "  \"auto_attach\": " << (s.auto_attach ? "true" : "false") << ",\n"
+        << "  \"auto_detect_games\": " << (s.auto_detect_games ? "true" : "false") << ",\n"
         << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
         << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n"
+        << "  \"check_updates_on_startup\": " << (s.check_updates_on_startup ? "true" : "false") << ",\n"
         << "  \"cut_mad_thresh\": " << sp.cut_mad_thresh << ",\n"
         << "  \"cut_hist_thresh\": " << sp.cut_hist_thresh << ",\n"
         << "  \"occ_thresh\": " << sp.occ_thresh << ",\n"
@@ -307,6 +443,7 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
             ofs << "    {\n"
                 << "      \"name\": \"" << json_escape(p.name) << "\",\n"
                 << "      \"window_filter\": \"" << json_escape(p.window_filter) << "\",\n"
+                << "      \"exe_name\": \"" << json_escape(p.exe_name) << "\",\n"
                 << "      \"target_fps_mode\": \"" << json_escape(p.target_fps_mode) << "\",\n"
                 << "      \"backend\": \"" << json_escape(p.backend) << "\",\n"
                 << "      \"quality\": \"" << json_escape(p.quality) << "\",\n"
@@ -329,13 +466,56 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
     return ofs.good();
 }
 
-const WindowProfile* find_matching_profile(const UserSettings& s, const std::string& window_title) {
+std::vector<WindowProfile> merged_profiles(
+    const UserSettings& s,
+    const std::vector<WindowProfile>& community_profiles) {
+    std::vector<WindowProfile> merged = s.profiles;
+    for (const auto& cp : community_profiles) {
+        const std::string c_name = to_lower_ascii(cp.name);
+        const std::string c_exe = to_lower_ascii(cp.exe_name);
+        const std::string c_filt = to_lower_ascii(cp.window_filter);
+        bool overridden = false;
+        for (const auto& up : s.profiles) {
+            if (!c_name.empty() && to_lower_ascii(up.name) == c_name) {
+                overridden = true;
+                break;
+            }
+            if (!c_exe.empty() && to_lower_ascii(up.exe_name) == c_exe) {
+                overridden = true;
+                break;
+            }
+            if (!c_filt.empty() && to_lower_ascii(up.window_filter) == c_filt) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) {
+            merged.push_back(cp);
+        }
+    }
+    return merged;
+}
+
+const WindowProfile* find_matching_profile_in_list(
+    const std::vector<WindowProfile>& profiles,
+    const std::string& window_title,
+    const std::string& exe_name) {
+    const std::string exe_l = to_lower_ascii(trim_ascii(exe_name));
+    if (!exe_l.empty()) {
+        for (const auto& p : profiles) {
+            const std::string p_exe = to_lower_ascii(trim_ascii(p.exe_name));
+            if (!p_exe.empty() && p_exe == exe_l) {
+                return &p;
+            }
+        }
+    }
+
     const std::string title_l = to_lower_ascii(window_title);
     if (title_l.empty()) return nullptr;
 
     const WindowProfile* best = nullptr;
     size_t best_len = 0;
-    for (const auto& p : s.profiles) {
+    for (const auto& p : profiles) {
         const std::string filt_l = to_lower_ascii(p.window_filter);
         if (!filt_l.empty() && title_l.find(filt_l) != std::string::npos) {
             if (filt_l.size() > best_len) {
@@ -347,18 +527,28 @@ const WindowProfile* find_matching_profile(const UserSettings& s, const std::str
     return best;
 }
 
+const WindowProfile* find_matching_profile(
+    const UserSettings& s,
+    const std::string& window_title,
+    const std::string& exe_name) {
+    return find_matching_profile_in_list(s.profiles, window_title, exe_name);
+}
+
 void upsert_profile(UserSettings& s, const WindowProfile& prof) {
-    if (prof.window_filter.empty()) return;
+    if (prof.window_filter.empty() && prof.exe_name.empty()) return;
     WindowProfile normalized = prof;
+    normalized.is_community = false;
     if (normalized.name.empty()) {
-        normalized.name = normalized.window_filter;
+        normalized.name = !normalized.window_filter.empty() ? normalized.window_filter : normalized.exe_name;
     }
     const std::string name_l = to_lower_ascii(normalized.name);
     const std::string filt_l = to_lower_ascii(normalized.window_filter);
+    const std::string exe_l = to_lower_ascii(normalized.exe_name);
 
     for (auto& existing : s.profiles) {
         if (to_lower_ascii(existing.name) == name_l ||
-            to_lower_ascii(existing.window_filter) == filt_l) {
+            (!filt_l.empty() && to_lower_ascii(existing.window_filter) == filt_l) ||
+            (!exe_l.empty() && to_lower_ascii(existing.exe_name) == exe_l)) {
             existing = normalized;
             return;
         }
@@ -369,7 +559,9 @@ void upsert_profile(UserSettings& s, const WindowProfile& prof) {
 bool remove_profile(UserSettings& s, const std::string& name) {
     const std::string needle = to_lower_ascii(name);
     for (auto it = s.profiles.begin(); it != s.profiles.end(); ++it) {
-        if (to_lower_ascii(it->name) == needle || to_lower_ascii(it->window_filter) == needle) {
+        if (to_lower_ascii(it->name) == needle ||
+            (!it->window_filter.empty() && to_lower_ascii(it->window_filter) == needle) ||
+            (!it->exe_name.empty() && to_lower_ascii(it->exe_name) == needle)) {
             s.profiles.erase(it);
             return true;
         }
@@ -378,7 +570,11 @@ bool remove_profile(UserSettings& s, const std::string& name) {
 }
 
 void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof) {
-    s.window_filter = prof.window_filter;
+    if (!prof.window_filter.empty()) {
+        s.window_filter = prof.window_filter;
+    } else if (!prof.exe_name.empty()) {
+        s.window_filter = prof.exe_name;
+    }
     s.target_fps_mode = prof.target_fps_mode;
     s.backend = prof.backend;
     s.quality = prof.quality;
@@ -389,10 +585,11 @@ void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof) {
     s.shader_params = prof.shader_params;
 }
 
-WindowProfile profile_from_settings(const UserSettings& s, const std::string& name) {
+WindowProfile profile_from_settings(const UserSettings& s, const std::string& name, const std::string& exe_name) {
     WindowProfile p{};
-    p.name = name.empty() ? s.window_filter : name;
+    p.name = name.empty() ? (s.window_filter.empty() ? exe_name : s.window_filter) : name;
     p.window_filter = s.window_filter;
+    p.exe_name = exe_name;
     p.target_fps_mode = s.target_fps_mode;
     p.backend = s.backend;
     p.quality = s.quality;
@@ -401,6 +598,7 @@ WindowProfile profile_from_settings(const UserSettings& s, const std::string& na
     p.allow_tearing = s.allow_tearing;
     p.show_fps_overlay = s.show_fps_overlay;
     p.shader_params = s.shader_params;
+    p.is_community = false;
     return p;
 }
 

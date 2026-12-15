@@ -11,6 +11,7 @@ namespace ofg {
 struct WindowProfile {
     std::string name;
     std::string window_filter;
+    std::string exe_name;
     std::string target_fps_mode = "144";
     std::string backend = "auto";
     std::string quality = "auto";
@@ -19,6 +20,8 @@ struct WindowProfile {
     bool allow_tearing = false;
     bool show_fps_overlay = false;
     ShaderParamsConfig shader_params{};
+    std::string notes;
+    bool is_community = false;
 };
 
 struct UserSettings {
@@ -31,21 +34,42 @@ struct UserSettings {
     bool vrr_clamp = false;
     bool allow_tearing = false;
     bool auto_attach = false;
+    bool auto_detect_games = true;
     bool show_fps_overlay = false;
     bool start_minimized = false;
+    bool check_updates_on_startup = false;
     ShaderParamsConfig shader_params{};
     std::vector<WindowProfile> profiles;
 };
 
 std::filesystem::path default_settings_path();
+std::filesystem::path default_community_profiles_dir();
+
 UserSettings load_user_settings(const std::filesystem::path& path);
 bool save_user_settings(const std::filesystem::path& path, const UserSettings& s);
 
-const WindowProfile* find_matching_profile(const UserSettings& s, const std::string& window_title);
+std::vector<WindowProfile> load_community_profiles(const std::filesystem::path& dir);
+bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof);
+std::string export_profile_json(const WindowProfile& prof, const std::string& tested_gpu = {});
+
+std::vector<WindowProfile> merged_profiles(
+    const UserSettings& s,
+    const std::vector<WindowProfile>& community_profiles);
+
+const WindowProfile* find_matching_profile(
+    const UserSettings& s,
+    const std::string& window_title,
+    const std::string& exe_name = {});
+
+const WindowProfile* find_matching_profile_in_list(
+    const std::vector<WindowProfile>& profiles,
+    const std::string& window_title,
+    const std::string& exe_name = {});
+
 void upsert_profile(UserSettings& s, const WindowProfile& prof);
 bool remove_profile(UserSettings& s, const std::string& name);
 void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof);
-WindowProfile profile_from_settings(const UserSettings& s, const std::string& name = {});
+WindowProfile profile_from_settings(const UserSettings& s, const std::string& name = {}, const std::string& exe_name = {});
 
 // Parses "auto", "144", "2x", "2.5x (Input)", etc. into TargetRateConfig.
 bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate);

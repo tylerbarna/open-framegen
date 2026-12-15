@@ -1,4 +1,5 @@
 #include "app/live_session.h"
+#include "app/updater.h"
 #include "app/user_settings.h"
 #include "app/window_finder.h"
 #include "core/config.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cwctype>
 #include <filesystem>
 #include <iomanip>
 #include <memory>
@@ -37,6 +39,8 @@ namespace {
 
 constexpr UINT kWmTrayIcon = WM_APP + 1;
 constexpr UINT kWmSessionEnded = WM_APP + 2;
+constexpr UINT kWmUpdateCheckDone = WM_APP + 3;
+constexpr UINT kWmUpdateApplyDone = WM_APP + 4;
 constexpr UINT_PTR kTimerPoll = 1;
 constexpr UINT_PTR kTimerSelfTest = 2;
 constexpr int kPanicHotkeyId = 1;
@@ -63,10 +67,12 @@ constexpr int kIdStartMinChk = 1018;
 constexpr int kIdQualityCombo = 1019;
 constexpr int kIdAdapterCombo = 1020;
 constexpr int kIdTestModeBtn = 1021;
+constexpr int kIdUpdatesBtn = 1022;
 
 constexpr UINT kTrayCmdShow = 2001;
 constexpr UINT kTrayCmdToggle = 2002;
-constexpr UINT kTrayCmdExit = 2003;
+constexpr UINT kTrayCmdCheckUpdates = 2003;
+constexpr UINT kTrayCmdExit = 2004;
 
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -147,6 +153,7 @@ struct GuiState {
     HWND chk_start_minimized = nullptr;
     HWND btn_start_stop = nullptr;
     HWND btn_test_mode = nullptr;
+    HWND btn_updates = nullptr;
     HWND btn_tray = nullptr;
     HWND lbl_status = nullptr;
     std::vector<LayoutItem> layout_items;
@@ -157,11 +164,19 @@ struct GuiState {
 
     std::vector<ofg::WindowEntry> listed_windows;
     std::vector<ofg::AdapterCandidate> listed_adapters;
+    std::vector<ofg::WindowProfile> community_profiles;
+    std::vector<ofg::WindowProfile> displayed_profiles;
+    std::vector<std::wstring> registered_game_exes;
     ofg::UserSettings settings;
     std::filesystem::path settings_path;
 
     std::atomic<bool> session_running{false};
     std::atomic<bool> auto_attach_suppressed{false};
+    std::atomic<bool> update_check_running{false};
+    bool update_check_interactive = false;
+    ofg::UpdateCheckResult last_update_result{};
+    ofg::UpdateApplyResult last_update_apply{};
+    std::thread update_thread;
     uint32_t session_gen = 0;
     bool suppress_ui_events = false;
     ofg::LiveSessionController controller;
@@ -437,7 +452,11 @@ void populate_window_list(GuiState* st) {
         LONG width = w.bounds.right - w.bounds.left;
         LONG height = w.bounds.bottom - w.bounds.top;
         std::wostringstream oss;
-        oss << w.title << L"  [" << width << L"x" << height << L"]";
+        oss << w.title << L"  [";
+        if (!w.exe_name.empty()) {
+            oss << w.exe_name << L" \u00B7 ";
+        }
+        oss << width << L"x" << height << L"]";
         SendMessageW(st->cmb_windows, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(oss.str().c_str()));
     }
     if (!st->listed_windows.empty()) {
@@ -472,10 +491,16 @@ void populate_adapter_list(GuiState* st, const std::string& selected_adapter) {
 void populate_profile_list(GuiState* st, const std::string& select_name = {}) {
     SendMessageW(st->cmb_profiles, CB_RESETCONTENT, 0, 0);
     SendMessageW(st->cmb_profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(Global / Custom)"));
+    st->displayed_profiles = ofg::merged_profiles(st->settings, st->community_profiles);
     int sel_idx = 0;
-    for (size_t i = 0; i < st->settings.profiles.size(); ++i) {
-        const auto& p = st->settings.profiles[i];
-        std::wstring label = utf8_to_wide(p.name + "  [" + p.target_fps_mode + "]");
+    for (size_t i = 0; i < st->displayed_profiles.size(); ++i) {
+        const auto& p = st->displayed_profiles[i];
+        std::string label_u8 = p.name;
+        if (p.is_community) {
+            label_u8 += "  [Community]";
+        }
+        label_u8 += "  [" + p.target_fps_mode + "]";
+        std::wstring label = utf8_to_wide(label_u8);
         SendMessageW(st->cmb_profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         if (!select_name.empty() && _stricmp(p.name.c_str(), select_name.c_str()) == 0) {
             sel_idx = static_cast<int>(i + 1);
@@ -696,8 +721,12 @@ void update_status_text(GuiState* st) {
         next_sev = StatusSeverity::Idle;
     } else {
         const auto s = read_settings_from_ui(st);
-        if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
-            next_text = L"Armed \u00B7 Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"";
+        if (s.auto_attach && !st->auto_attach_suppressed.load()) {
+            if (!s.window_filter.empty()) {
+                next_text = L"Armed \u00B7 Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"";
+            } else {
+                next_text = L"Armed \u00B7 Auto-detecting active games & profiles";
+            }
             next_sev = StatusSeverity::Armed;
         } else if (!st->last_stats.exit_reason.empty()) {
             std::wostringstream oss;
@@ -840,6 +869,7 @@ void show_tray_menu(GuiState* st) {
     AppendMenuW(
         menu, MF_STRING, kTrayCmdToggle,
         st->session_running.load() ? L"Stop Frame Generation" : L"Start Frame Generation");
+    AppendMenuW(menu, MF_STRING, kTrayCmdCheckUpdates, L"Check for Updates...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
     SetForegroundWindow(st->hwnd);
@@ -859,6 +889,15 @@ void handle_start_click(GuiState* st) {
     ofg::save_user_settings(st->settings_path, st->settings);
 
     HWND target = ofg::find_window_by_title_substr(utf8_to_wide(st->settings.window_filter));
+    if (!target) {
+        LRESULT psel = SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0);
+        if (psel > 0 && static_cast<size_t>(psel - 1) < st->displayed_profiles.size()) {
+            const auto& prof = st->displayed_profiles[static_cast<size_t>(psel - 1)];
+            if (!prof.exe_name.empty()) {
+                target = ofg::find_window_by_exe_name(utf8_to_wide(prof.exe_name));
+            }
+        }
+    }
     if (!target) {
         LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
         if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
@@ -890,7 +929,9 @@ void draw_owner_button(const GuiState* st, const DRAWITEMSTRUCT* dis) {
     const bool focused = (dis->itemState & ODS_FOCUS) != 0;
 
     // Parent card or canvas background behind rounded corners
-    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTestModeBtn || id == kIdTrayBtn) ? st->theme.bg_canvas : st->theme.bg_card;
+    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTestModeBtn || id == kIdUpdatesBtn || id == kIdTrayBtn)
+        ? st->theme.bg_canvas
+        : st->theme.bg_card;
     HBRUSH pbr = CreateSolidBrush(parent_bg);
     RECT local_rc{0, 0, w, h};
     FillRect(mem, &local_rc, pbr);
@@ -1108,6 +1149,251 @@ void paint_main_surface(GuiState* st, HDC hdc, const RECT& client) {
     DeleteDC(mem);
 }
 
+std::wstring to_lower_w_gui(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
+}
+
+bool is_registered_game_exe(const GuiState* st, const std::wstring& exe_name) {
+    if (!st || exe_name.empty()) return false;
+    const std::wstring needle = to_lower_w_gui(exe_name);
+    return std::binary_search(st->registered_game_exes.begin(), st->registered_game_exes.end(), needle);
+}
+
+void start_update_check(GuiState* st, bool interactive) {
+    if (!st || st->self_test_mode || st->update_check_running.load()) {
+        return;
+    }
+    if (st->update_thread.joinable()) {
+        st->update_thread.join();
+    }
+    st->update_check_interactive = interactive;
+    st->update_check_running.store(true);
+    if (interactive && st->btn_updates) {
+        EnableWindow(st->btn_updates, FALSE);
+        InvalidateRect(st->btn_updates, nullptr, FALSE);
+    }
+    if (interactive) {
+        st->last_error.clear();
+        st->info_notice = L"Checking GitHub Releases for updates...";
+        update_status_text(st);
+    }
+
+    HWND gui_hwnd = st->hwnd;
+    st->update_thread = std::thread([st, gui_hwnd]() {
+        st->last_update_result = ofg::check_for_updates(OFG_VERSION_STRING);
+        st->update_check_running.store(false);
+        if (gui_hwnd && IsWindow(gui_hwnd)) {
+            PostMessageW(gui_hwnd, kWmUpdateCheckDone, 0, 0);
+        }
+    });
+}
+
+void handle_update_check_done(GuiState* st) {
+    if (!st) return;
+    if (st->update_thread.joinable()) {
+        st->update_thread.join();
+    }
+    if (st->btn_updates) {
+        EnableWindow(st->btn_updates, TRUE);
+        InvalidateRect(st->btn_updates, nullptr, FALSE);
+    }
+
+    const auto& res = st->last_update_result;
+    if (!res.success) {
+        if (st->update_check_interactive) {
+            std::wstring msg = L"Could not check for updates.\n\n" + utf8_to_wide(res.error);
+            st->info_notice = L"Update check failed: " + utf8_to_wide(res.error);
+            update_status_text(st);
+            MessageBoxW(st->hwnd, msg.c_str(), L"OpenFrameGen Updates", MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+
+    if (!res.update_available) {
+        if (st->update_check_interactive) {
+            std::wstring msg = L"OpenFrameGen v" + utf8_to_wide(res.current_version) + L" is up to date.";
+            st->info_notice = msg;
+            update_status_text(st);
+            MessageBoxW(st->hwnd, msg.c_str(), L"OpenFrameGen Updates", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+
+    st->info_notice = L"Update available: v" + utf8_to_wide(res.latest_version);
+    update_status_text(st);
+    if (!st->update_check_interactive) {
+        return;
+    }
+
+    const bool can_self_update =
+        !res.sha256_url.empty() && (!res.installer_url.empty() || !res.zip_url.empty());
+
+    std::wstring content =
+        L"A newer release is available: v" + utf8_to_wide(res.latest_version) +
+        L" (installed: v" + utf8_to_wide(res.current_version) + L").";
+    if (!res.release_notes.empty()) {
+        std::string snippet = res.release_notes;
+        if (snippet.size() > 420) {
+            snippet = snippet.substr(0, 420) + "...";
+        }
+        content += L"\n\n" + utf8_to_wide(snippet);
+    }
+
+    TASKDIALOG_BUTTON buttons[3]{};
+    UINT btn_count = 0;
+    constexpr int kBtnInstall = 101;
+    constexpr int kBtnOpenWeb = 102;
+    constexpr int kBtnClose = 103;
+    if (can_self_update) {
+        buttons[btn_count++] = {kBtnInstall, L"Download and Install (SHA-256 Verified)"};
+    }
+    buttons[btn_count++] = {kBtnOpenWeb, L"Open Release Page"};
+    buttons[btn_count++] = {kBtnClose, L"Later"};
+
+    TASKDIALOGCONFIG tdc{};
+    tdc.cbSize = sizeof(tdc);
+    tdc.hwndParent = st->hwnd;
+    tdc.hInstance = st->hinst;
+    tdc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS;
+    tdc.pszWindowTitle = L"OpenFrameGen Updates";
+    tdc.pszMainInstruction = L"Update Available";
+    tdc.pszContent = content.c_str();
+    tdc.pButtons = buttons;
+    tdc.cButtons = btn_count;
+    tdc.nDefaultButton = can_self_update ? kBtnInstall : kBtnOpenWeb;
+
+    int clicked = 0;
+    if (SUCCEEDED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr))) {
+        if (clicked == kBtnInstall) {
+            if (st->update_check_running.load()) {
+                return;
+            }
+            if (st->update_thread.joinable()) {
+                st->update_thread.join();
+            }
+            st->update_check_running.store(true);
+            if (st->btn_updates) {
+                EnableWindow(st->btn_updates, FALSE);
+                InvalidateRect(st->btn_updates, nullptr, FALSE);
+            }
+            st->info_notice = L"Downloading and verifying update v" + utf8_to_wide(res.latest_version) + L"...";
+            update_status_text(st);
+
+            const ofg::UpdateCheckResult res_copy = res;
+            HWND gui_hwnd = st->hwnd;
+            st->update_thread = std::thread([st, res_copy, gui_hwnd]() {
+                st->last_update_apply = ofg::download_and_apply_update(res_copy, true);
+                st->update_check_running.store(false);
+                if (gui_hwnd && IsWindow(gui_hwnd)) {
+                    PostMessageW(gui_hwnd, kWmUpdateApplyDone, 0, 0);
+                }
+            });
+        } else if (clicked == kBtnOpenWeb) {
+            ShellExecuteW(nullptr, L"open", utf8_to_wide(res.release_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
+}
+
+void handle_update_apply_done(GuiState* st) {
+    if (!st) return;
+    if (st->update_thread.joinable()) {
+        st->update_thread.join();
+    }
+    if (st->btn_updates) {
+        EnableWindow(st->btn_updates, TRUE);
+        InvalidateRect(st->btn_updates, nullptr, FALSE);
+    }
+    if (st->last_update_apply.launched) {
+        PostMessageW(st->hwnd, WM_CLOSE, 0, 0);
+    } else {
+        std::wstring err_w = L"Failed to apply update:\n\n" + utf8_to_wide(st->last_update_apply.error);
+        st->last_error = L"Update failed: " + utf8_to_wide(st->last_update_apply.error);
+        update_status_text(st);
+        MessageBoxW(st->hwnd, err_w.c_str(), L"OpenFrameGen Updates", MB_OK | MB_ICONERROR);
+    }
+}
+
+void try_auto_attach(GuiState* st) {
+    if (!st || st->session_running.load() || st->auto_attach_suppressed.load()) {
+        return;
+    }
+    const auto s = read_settings_from_ui(st);
+    if (!s.auto_attach) {
+        return;
+    }
+
+    auto attach_with_optional_profile = [&](const ofg::WindowEntry& entry, bool preserve_filter) {
+        const std::string title_u8 = wide_to_utf8(entry.title);
+        const std::string exe_u8 = wide_to_utf8(entry.exe_name);
+        if (const auto* prof = ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8)) {
+            ofg::UserSettings next = s;
+            ofg::apply_profile_to_settings(next, *prof);
+            if (preserve_filter) {
+                next.window_filter = s.window_filter;
+            }
+            st->settings = next;
+            apply_settings_to_ui(st, st->settings);
+            populate_profile_list(st, prof->name);
+        }
+        start_session_for_hwnd(st, entry.hwnd);
+    };
+
+    if (!s.window_filter.empty()) {
+        HWND match = ofg::find_window_by_title_substr(utf8_to_wide(s.window_filter));
+        if (match) {
+            ofg::WindowEntry entry{};
+            if (ofg::get_capturable_window_entry(match, entry)) {
+                attach_with_optional_profile(entry, true);
+            } else {
+                start_session_for_hwnd(st, match);
+            }
+        }
+        return;
+    }
+
+    // Zero-config auto-detect: inspect foreground window first, then saved/community profiles.
+    HWND fg = GetForegroundWindow();
+    ofg::WindowEntry fg_entry{};
+    if (fg && ofg::get_capturable_window_entry(fg, fg_entry) &&
+        !ofg::is_excluded_non_game_window(fg_entry.hwnd, fg_entry.exe_name)) {
+        const std::string title_u8 = wide_to_utf8(fg_entry.title);
+        const std::string exe_u8 = wide_to_utf8(fg_entry.exe_name);
+        if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
+            attach_with_optional_profile(fg_entry, true);
+            return;
+        }
+        if (s.auto_detect_games) {
+            const LONG fg_w = fg_entry.bounds.right - fg_entry.bounds.left;
+            const LONG fg_h = fg_entry.bounds.bottom - fg_entry.bounds.top;
+            if (fg_w >= 320 && fg_h >= 240) {
+                const bool known_game = is_registered_game_exe(st, fg_entry.exe_name);
+                const bool borderless_or_d3d = fg_entry.is_borderless_fullscreen || ofg::is_d3d_fullscreen_active();
+                if (known_game || borderless_or_d3d) {
+                    attach_with_optional_profile(fg_entry, true);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (!st->displayed_profiles.empty()) {
+        for (const auto& w : ofg::enumerate_capturable_windows()) {
+            if (ofg::is_excluded_non_game_window(w.hwnd, w.exe_name)) {
+                continue;
+            }
+            const std::string title_u8 = wide_to_utf8(w.title);
+            const std::string exe_u8 = wide_to_utf8(w.exe_name);
+            if (ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8) != nullptr) {
+                attach_with_optional_profile(w, true);
+                return;
+            }
+        }
+    }
+}
+
 LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<GuiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -1183,14 +1469,14 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         mk(L"STATIC", L"Title Match:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 125, 84, 24, 0);
         st->edt_filter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 0, 125, 129, 416, 18, kIdFilterEdit);
-        SendMessageW(st->edt_filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Substring match (e.g. Elden Ring, Cyberpunk)"));
+        SendMessageW(st->edt_filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Optional title or .exe match (leave blank to auto-detect games)"));
 
         mk(L"STATIC", L"Profile:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 158, 84, 24, 0);
         st->cmb_profiles = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 118, 158, 260, 200, kIdProfileCombo);
         st->btn_save_profile = mk_owner_btn(L"Save", 384, 158, 80, 25, kIdSaveProfileBtn);
         st->btn_del_profile = mk_owner_btn(L"Delete", 468, 158, 80, 25, kIdDelProfileBtn);
 
-        st->chk_auto_attach = mk_owner_btn(L"Auto-attach when a matching window opens", 30, 192, 514, 22, kIdAutoAttachChk);
+        st->chk_auto_attach = mk_owner_btn(L"Auto-attach (matches profile, title, or active borderless game)", 30, 192, 514, 22, kIdAutoAttachChk);
 
         // Card 2: Frame Generation & GPU
         mk(L"STATIC", L"Target Rate:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 272, 84, 24, 0);
@@ -1227,9 +1513,10 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mk(L"STATIC", L"Tip: Cap games at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) in Borderless Windowed.", SS_LEFT | SS_NOPREFIX, 0, 30, 424, 518, 16, 0, 3);
 
         // Action Row
-        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 274, 38, kIdStartStopBtn, true);
-        st->btn_test_mode = mk_owner_btn(L"Test & Tune...", 298, 458, 128, 38, kIdTestModeBtn);
-        st->btn_tray = mk_owner_btn(L"Minimize to Tray", 434, 458, 130, 38, kIdTrayBtn);
+        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 228, 38, kIdStartStopBtn, true);
+        st->btn_test_mode = mk_owner_btn(L"Test & Tune...", 252, 458, 110, 38, kIdTestModeBtn);
+        st->btn_updates = mk_owner_btn(L"Updates", 370, 458, 82, 38, kIdUpdatesBtn);
+        st->btn_tray = mk_owner_btn(L"Hide to Tray", 460, 458, 104, 38, kIdTrayBtn);
         st->test_window = std::make_unique<TestWindow>();
 
         // Status Bar Label (next to painted indicator dot)
@@ -1240,16 +1527,21 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         populate_window_list(st);
         populate_adapter_list(st, st->settings.adapter);
         apply_settings_to_ui(st, st->settings);
-        const auto* init_prof = ofg::find_matching_profile(st->settings, st->settings.window_filter);
+        const auto merged_init = ofg::merged_profiles(st->settings, st->community_profiles);
+        const auto* init_prof = ofg::find_matching_profile_in_list(merged_init, st->settings.window_filter);
         populate_profile_list(st, init_prof ? init_prof->name : std::string{});
         init_hardware_header(st);
         update_controls_enabled(st);
         update_status_text(st);
 
         if (!st->self_test_mode) {
+            st->registered_game_exes = ofg::query_registered_game_exes();
             RegisterHotKey(hwnd, kPanicHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
             add_tray_icon(st);
             SetTimer(hwnd, kTimerPoll, 500, nullptr);
+            if (st->settings.check_updates_on_startup) {
+                start_update_check(st, false);
+            }
         } else {
             SetTimer(hwnd, kTimerSelfTest, 600, nullptr);
         }
@@ -1337,22 +1629,26 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int code = HIWORD(wp);
         if (id == kIdRefreshBtn && code == BN_CLICKED) {
             populate_window_list(st);
+            if (!st->self_test_mode) {
+                st->registered_game_exes = ofg::query_registered_game_exes();
+            }
         } else if (id == kIdWindowCombo && code == CBN_SELCHANGE) {
             LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
             if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
-                const std::wstring& title_w = st->listed_windows[static_cast<size_t>(sel)].title;
-                const std::string title_u8 = wide_to_utf8(title_w);
-                if (const auto* prof = ofg::find_matching_profile(st->settings, title_u8)) {
+                const auto& win = st->listed_windows[static_cast<size_t>(sel)];
+                const std::string title_u8 = wide_to_utf8(win.title);
+                const std::string exe_u8 = wide_to_utf8(win.exe_name);
+                if (const auto* prof = ofg::find_matching_profile_in_list(st->displayed_profiles, title_u8, exe_u8)) {
                     ofg::UserSettings next = read_settings_from_ui(st);
                     ofg::apply_profile_to_settings(next, *prof);
                     st->settings = next;
                     apply_settings_to_ui(st, st->settings);
                     populate_profile_list(st, prof->name);
-                    st->info_notice = L"Loaded saved profile: " + utf8_to_wide(prof->name);
+                    st->info_notice = L"Loaded profile: " + utf8_to_wide(prof->name);
                 } else {
                     const bool prev_sup = st->suppress_ui_events;
                     st->suppress_ui_events = true;
-                    SetWindowTextW(st->edt_filter, title_w.c_str());
+                    SetWindowTextW(st->edt_filter, win.title.c_str());
                     st->suppress_ui_events = prev_sup;
                     SendMessageW(st->cmb_profiles, CB_SETCURSEL, 0, 0);
                     st->info_notice.clear();
@@ -1363,8 +1659,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (id == kIdProfileCombo && code == CBN_SELCHANGE) {
             LRESULT sel = SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0);
-            if (sel > 0 && static_cast<size_t>(sel - 1) < st->settings.profiles.size()) {
-                const auto prof = st->settings.profiles[static_cast<size_t>(sel - 1)];
+            if (sel > 0 && static_cast<size_t>(sel - 1) < st->displayed_profiles.size()) {
+                const auto prof = st->displayed_profiles[static_cast<size_t>(sel - 1)];
                 ofg::UserSettings next = read_settings_from_ui(st);
                 ofg::apply_profile_to_settings(next, prof);
                 st->settings = next;
@@ -1380,7 +1676,17 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_status_text(st);
                 return 0;
             }
-            ofg::WindowProfile p = ofg::profile_from_settings(st->settings);
+            std::string matched_exe;
+            LRESULT wsel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
+            if (wsel != CB_ERR && static_cast<size_t>(wsel) < st->listed_windows.size()) {
+                const auto& w = st->listed_windows[static_cast<size_t>(wsel)];
+                const std::wstring title_l = to_lower_w_gui(w.title);
+                const std::wstring filt_l = to_lower_w_gui(utf8_to_wide(st->settings.window_filter));
+                if (!filt_l.empty() && title_l.find(filt_l) != std::wstring::npos) {
+                    matched_exe = wide_to_utf8(w.exe_name);
+                }
+            }
+            ofg::WindowProfile p = ofg::profile_from_settings(st->settings, {}, matched_exe);
             ofg::upsert_profile(st->settings, p);
             ofg::save_user_settings(st->settings_path, st->settings);
             populate_profile_list(st, p.name);
@@ -1390,18 +1696,22 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == kIdDelProfileBtn && code == BN_CLICKED) {
             LRESULT sel = SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0);
             std::string target_name;
-            if (sel > 0 && static_cast<size_t>(sel - 1) < st->settings.profiles.size()) {
-                target_name = st->settings.profiles[static_cast<size_t>(sel - 1)].name;
+            bool sel_is_community = false;
+            if (sel > 0 && static_cast<size_t>(sel - 1) < st->displayed_profiles.size()) {
+                target_name = st->displayed_profiles[static_cast<size_t>(sel - 1)].name;
+                sel_is_community = st->displayed_profiles[static_cast<size_t>(sel - 1)].is_community;
             } else {
                 target_name = wide_to_utf8(get_control_text(st->edt_filter));
             }
-            if (!target_name.empty() && ofg::remove_profile(st->settings, target_name)) {
+            if (sel_is_community) {
+                st->info_notice = L"Community profiles are read-only; click Save to create a custom override.";
+            } else if (!target_name.empty() && ofg::remove_profile(st->settings, target_name)) {
                 ofg::save_user_settings(st->settings_path, st->settings);
                 populate_profile_list(st);
                 st->last_error.clear();
                 st->info_notice = L"Deleted profile \"" + utf8_to_wide(target_name) + L"\"";
             } else {
-                st->info_notice = L"Select a saved profile to delete.";
+                st->info_notice = L"Select a saved user profile to delete.";
             }
             update_status_text(st);
         } else if (id == kIdFilterEdit && code == EN_CHANGE) {
@@ -1465,6 +1775,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     },
                     st->self_test_mode);
             }
+        } else if (id == kIdUpdatesBtn && code == BN_CLICKED) {
+            start_update_check(st, true);
         } else if (id == kIdTrayBtn && code == BN_CLICKED) {
             add_tray_icon(st);
             ShowWindow(hwnd, SW_HIDE);
@@ -1473,6 +1785,10 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetForegroundWindow(hwnd);
         } else if (id == kTrayCmdToggle) {
             handle_start_click(st);
+        } else if (id == kTrayCmdCheckUpdates) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            start_update_check(st, true);
         } else if (id == kTrayCmdExit) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
         }
@@ -1519,6 +1835,18 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             update_controls_enabled(st);
             update_status_text(st);
+        }
+        return 0;
+
+    case kWmUpdateCheckDone:
+        if (st) {
+            handle_update_check_done(st);
+        }
+        return 0;
+
+    case kWmUpdateApplyDone:
+        if (st) {
+            handle_update_apply_done(st);
         }
         return 0;
 
@@ -1570,29 +1898,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             update_status_text(st);
             const bool test_open = (st->test_window && st->test_window->is_open());
             if (!st->session_running.load() && !test_open) {
-                const auto s = read_settings_from_ui(st);
-                if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
-                    HWND match = ofg::find_window_by_title_substr(utf8_to_wide(s.window_filter));
-                    if (match) {
-                        int tlen = GetWindowTextLengthW(match);
-                        if (tlen > 0) {
-                            std::wstring tw(static_cast<size_t>(tlen) + 1, L'\0');
-                            int got = GetWindowTextW(match, tw.data(), tlen + 1);
-                            if (got > 0) {
-                                tw.resize(static_cast<size_t>(got));
-                                if (const auto* prof = ofg::find_matching_profile(st->settings, wide_to_utf8(tw))) {
-                                    ofg::UserSettings next = s;
-                                    ofg::apply_profile_to_settings(next, *prof);
-                                    next.window_filter = s.window_filter;
-                                    st->settings = next;
-                                    apply_settings_to_ui(st, st->settings);
-                                    populate_profile_list(st, prof->name);
-                                }
-                            }
-                        }
-                        start_session_for_hwnd(st, match);
-                    }
-                }
+                try_auto_attach(st);
             }
             return 0;
         }
@@ -1602,6 +1908,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st) {
             if (!st->self_test_mode) {
                 ofg::save_user_settings(st->settings_path, read_settings_from_ui(st));
+            }
+            if (st->update_thread.joinable()) {
+                st->update_thread.join();
             }
             if (st->test_window) {
                 st->test_window->close();
@@ -1698,7 +2007,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         GetTempPathW(MAX_PATH, tmp);
         state.settings_path = std::filesystem::path(tmp) / L"ofg_gui_self_test_settings.json";
         ofg::UserSettings test_s{};
-        test_s.window_filter = "Genshin Impact";
+        test_s.window_filter = "Sample Game";
         test_s.target_fps_mode = "2x";
         test_s.backend = "nvof";
         test_s.quality = "balanced";
@@ -1707,8 +2016,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         test_s.start_minimized = true;
 
         ofg::WindowProfile p{};
-        p.name = "Genshin Impact";
-        p.window_filter = "Genshin Impact";
+        p.name = "Sample Game";
+        p.window_filter = "Sample Game";
+        p.exe_name = "sample_game.exe";
         p.target_fps_mode = "165";
         p.backend = "nvof";
         p.quality = "balanced";
@@ -1728,7 +2038,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         ofg::QualityPreset q_check = ofg::QualityPreset::Auto;
         bool q_ok = ofg::parse_quality_preset("performance", q_check) &&
                     q_check == ofg::QualityPreset::Performance;
-        const auto* matched = ofg::find_matching_profile(state.settings, "Genshin Impact - 6.0");
+        const auto* matched = ofg::find_matching_profile(state.settings, "Sample Game - DX11", "sample_game.exe");
 
         if (state.settings.target_fps_mode != "2x" ||
             state.settings.backend != "nvof" ||
@@ -1745,6 +2055,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     } else {
         state.settings_path = ofg::default_settings_path();
         state.settings = ofg::load_user_settings(state.settings_path);
+        state.community_profiles = ofg::load_community_profiles(ofg::default_community_profiles_dir());
     }
 
     const wchar_t* wnd_class_name = self_test ? L"OpenFrameGenGuiSelfTestClass" : L"OpenFrameGenGuiClass";
