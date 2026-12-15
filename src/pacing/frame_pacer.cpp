@@ -120,6 +120,7 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
             exact_2x_active_ = true;
         }
     }
+    const bool was_initialized = clock_initialized_;
     if (exact_2x_active_ != prev_exact_2x) {
         clock_initialized_ = false;
     }
@@ -129,7 +130,12 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     const double arr_d = static_cast<double>(arrival_us);
 
     if (!clock_initialized_) {
-        next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        if (exact_2x && !prev_exact_2x && was_initialized) {
+            // Previous non-2x window already scheduled up to arr_d; continue smoothly at arr_d + t_out_us.
+            next_present_us_ = arr_d + t_out_us;
+        } else {
+            next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        }
         clock_initialized_ = true;
     } else {
         // Only pull forward if capture slipped > 0.25 output periods behind

@@ -198,6 +198,7 @@ std::string wide_to_utf8(const std::wstring& w) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
     uint32_t width = 2560;
     uint32_t height = 1440;
     double target_fps = 144.0;
@@ -278,7 +279,7 @@ int wmain(int argc, wchar_t** argv) {
                 auto gt_odd = load_image_rgba_wic(wic.Get(), files[idx - 1]);
                 if (curr_even.width != width || curr_even.height != height ||
                     gt_odd.width != width || gt_odd.height != height) {
-                    std::wcerr << L"Frame dimensions mismatch near " << files[idx].wstring() << L"\n";
+                    std::cerr << "Frame dimensions mismatch near " << wide_to_utf8(files[idx].wstring()) << "\n";
                     return 1;
                 }
 
@@ -302,9 +303,9 @@ int wmain(int argc, wchar_t** argv) {
 
             double mean_psnr = std::accumulate(psnrs.begin(), psnrs.end(), 0.0) / std::max<size_t>(1, psnrs.size());
             double mean_ssim = std::accumulate(ssims.begin(), ssims.end(), 0.0) / std::max<size_t>(1, ssims.size());
-            std::wcout << L"ofg-bench sequence: " << ctx.adapter_info().description
-                       << L" (" << width << L"x" << height << L", " << files.size()
-                       << L" frames, backend=" << (interp.active_backend() == ofg::BackendKind::NvOf ? L"NVOFA" : L"HLSL") << L")\n";
+            std::cout << "ofg-bench sequence: " << wide_to_utf8(ctx.adapter_info().description)
+                      << " (" << width << "x" << height << ", " << files.size()
+                      << " frames, backend=" << (interp.active_backend() == ofg::BackendKind::NvOf ? "NVOFA" : "HLSL") << ")\n";
             std::cout << std::fixed << std::setprecision(3);
             std::cout << "Evaluated odd frames: " << psnrs.size() << "\n";
             std::cout << "Mean Odd-Frame PSNR:  " << mean_psnr << " dB\n";
@@ -325,10 +326,10 @@ int wmain(int argc, wchar_t** argv) {
         interp.set_profiling_enabled(true);
 
         const char* active_name = (interp.active_backend() == ofg::BackendKind::NvOf) ? "NVOFA" : "HLSL";
-        std::wcout << L"ofg-bench adapter: " << ctx.adapter_info().description
-                   << L" (" << width << L"x" << height << L", "
-                   << input_fps << L" -> " << target_fps << L" Hz, " << iters << L" cycles, backend="
-                   << (interp.active_backend() == ofg::BackendKind::NvOf ? L"NVOFA" : L"HLSL") << L")\n";
+        std::cout << "ofg-bench adapter: " << wide_to_utf8(ctx.adapter_info().description)
+                  << " (" << width << "x" << height << ", "
+                  << input_fps << " -> " << target_fps << " Hz, " << iters << " cycles, backend="
+                  << active_name << ")\n";
 
         auto tex0 = interp.create_input_texture(width, height);
         auto tex1 = interp.create_input_texture(width, height);

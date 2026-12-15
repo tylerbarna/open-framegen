@@ -4,7 +4,7 @@ set -euo pipefail
 resolve_win_dir() {
     local var_name="$1"
     local val
-    val="$(cd /mnt/c/Windows && /mnt/c/Windows/System32/cmd.exe /q /c "echo %${var_name}%" 2>/dev/null | tr -d '\r\n')"
+    val="$(cd /mnt/c/Windows && /mnt/c/Windows/System32/cmd.exe /q /c "echo %${var_name}%" < /dev/null 2>/dev/null | tr -d '\r\n')"
     if [[ -n "$val" && "$val" != "%${var_name}%" ]]; then
         wslpath -u "$val"
     fi

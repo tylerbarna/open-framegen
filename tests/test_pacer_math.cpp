@@ -152,6 +152,52 @@ int main() {
         }
     }
 
+    // Verify false -> true transition into exact_2x does not emit a dt=0 duplicate frame
+    {
+        ofg::TargetRateConfig cfg120{};
+        cfg120.target_fps = 120.0;
+        ofg::FramePacer p_trans(cfg120);
+        uint64_t t_us = 0;
+        uint64_t prev_deadline = 0;
+        bool has_prev_deadline = false;
+        // Start slightly off 60 Hz (16500 us = 60.6 Hz -> exact_2x = false)
+        for (int i = 0; i < 12; ++i) {
+            auto jobs = p_trans.on_input_frame(t_us);
+            for (const auto& j : jobs) {
+                if (has_prev_deadline && (j.present_deadline_us - prev_deadline) < 4000ULL) {
+                    std::cerr << "Unexpected duplicate/short dt during non-2x warmup: "
+                              << (j.present_deadline_us - prev_deadline) << " us\n";
+                    return 1;
+                }
+                prev_deadline = j.present_deadline_us;
+                has_prev_deadline = true;
+            }
+            t_us += 16500ULL;
+        }
+        // Shift smoothly to 60.0 Hz (16667 us) until exact_2x activates
+        bool entered_2x = false;
+        for (int i = 0; i < 30; ++i) {
+            auto jobs = p_trans.on_input_frame(t_us);
+            for (const auto& j : jobs) {
+                if (has_prev_deadline && (j.present_deadline_us - prev_deadline) < 4000ULL) {
+                    std::cerr << "Duplicate/short dt on exact_2x transition at iter " << i
+                              << ": dt=" << (j.present_deadline_us - prev_deadline) << " us\n";
+                    return 1;
+                }
+                prev_deadline = j.present_deadline_us;
+                has_prev_deadline = true;
+            }
+            if (p_trans.exact_2x_active()) {
+                entered_2x = true;
+            }
+            t_us += 16667ULL;
+        }
+        if (!entered_2x) {
+            std::cerr << "Failed to enter exact_2x after stabilizing at 60.0 Hz\n";
+            return 1;
+        }
+    }
+
     std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall/overload guard, 2x hysteresis)\n";
     return 0;
 }

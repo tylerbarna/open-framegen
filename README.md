@@ -62,7 +62,7 @@ bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + 
 
 3. **Invariant 3: Strict VRAM Residency**
    - Every captured frame, luma pyramid mip, motion-vector field, confidence mask, HUD mask, and swapchain surface remains in GPU VRAM as `ID3D11Texture2D` resources.
-   - Zero `D3D11_USAGE_STAGING` CPU readbacks occur anywhere in the real-time render or pacing loop.
+   - Zero pixel/surface `D3D11_USAGE_STAGING` CPU readbacks occur anywhere in the real-time render or pacing loop (only a 4-byte non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` scalar cut-flag read is used when `NVOFA` is active to reset temporal hints across scene cuts).
 
 ---
 

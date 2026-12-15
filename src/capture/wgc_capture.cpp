@@ -364,21 +364,20 @@ bool WgcCapture::consume_latest_frame(const std::function<void(const CapturedFra
                             needs_recreate = true;
                             new_size = sz;
                         }
-                    } else {
-                        uint32_t out_w = 0;
-                        uint32_t out_h = 0;
-                        if (ID3D11Texture2D* ready_tex = impl_->prepare_texture(device_, tex.Get(), sz, out_w, out_h)) {
-                            uint64_t rel_us = ts.Duration > 0 ? static_cast<uint64_t>(ts.Duration / 10) : 0ULL;
-                            CapturedFrame cf{
-                                ready_tex,
-                                rel_us,
-                                arrival_qpc_us,
-                                out_w,
-                                out_h
-                            };
-                            consumer(cf);
-                            consumed = true;
-                        }
+                    }
+                    uint32_t out_w = 0;
+                    uint32_t out_h = 0;
+                    if (ID3D11Texture2D* ready_tex = impl_->prepare_texture(device_, tex.Get(), sz, out_w, out_h)) {
+                        uint64_t rel_us = ts.Duration > 0 ? static_cast<uint64_t>(ts.Duration / 10) : 0ULL;
+                        CapturedFrame cf{
+                            ready_tex,
+                            rel_us,
+                            arrival_qpc_us,
+                            out_w,
+                            out_h
+                        };
+                        consumer(cf);
+                        consumed = true;
                     }
                 }
             }

@@ -1,13 +1,16 @@
 #include "app/live_session.h"
 #include "app/user_settings.h"
+#include "capture/dxgi_dup_capture.h"
 #include "core/qpc_clock.h"
 #include "gpu/d3d11_context.h"
 #include "gpu/frame_interpolator.h"
 
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <thread>
+#include <vector>
 #include <windows.h>
 
 #define ASSERT_TRUE(cond, msg)                                                      \
@@ -152,6 +155,78 @@ int main() {
         ASSERT_TRUE(interp.frame_count() == 2, "frame_count before reset");
         interp.reset_temporal_state();
         ASSERT_TRUE(interp.frame_count() == 0, "frame_count after reset_temporal_state");
+    }
+
+    // 6. DxgiDupCapture PSBlit conversion from R16G16B16A16_FLOAT (scRGB HDR) & R10G10B10A2_UNORM -> B8G8R8A8_UNORM
+    {
+        ofg::D3D11Context ctx(true);
+        constexpr uint32_t kW = 16;
+        constexpr uint32_t kH = 16;
+
+        D3D11_TEXTURE2D_DESC dst_desc{};
+        dst_desc.Width = kW;
+        dst_desc.Height = kH;
+        dst_desc.MipLevels = 1;
+        dst_desc.ArraySize = 1;
+        dst_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        dst_desc.SampleDesc.Count = 1;
+        dst_desc.Usage = D3D11_USAGE_DEFAULT;
+        dst_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_TEXTURE2D_DESC stg_desc = dst_desc;
+        stg_desc.Usage = D3D11_USAGE_STAGING;
+        stg_desc.BindFlags = 0;
+        stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> stg_tex;
+        ASSERT_TRUE(SUCCEEDED(ctx.device()->CreateTexture2D(&dst_desc, nullptr, &dst_tex)), "CreateTexture2D dst");
+        ASSERT_TRUE(SUCCEEDED(ctx.device()->CreateTexture2D(&stg_desc, nullptr, &stg_tex)), "CreateTexture2D stg");
+
+        // 6a. R16G16B16A16_FLOAT (R=1.0=0x3C00, G=0.25=0x3400, B=0.0=0x0000, A=1.0=0x3C00)
+        std::vector<uint16_t> hdr_pixels(static_cast<size_t>(kW) * kH * 4u, 0u);
+        for (size_t i = 0; i < hdr_pixels.size(); i += 4) {
+            hdr_pixels[i + 0] = 0x3C00u; // R = 1.0
+            hdr_pixels[i + 1] = 0x3400u; // G = 0.25
+            hdr_pixels[i + 2] = 0x0000u; // B = 0.0
+            hdr_pixels[i + 3] = 0x3C00u; // A = 1.0
+        }
+        D3D11_TEXTURE2D_DESC hdr_desc = dst_desc;
+        hdr_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdr_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA hdr_init{hdr_pixels.data(), kW * 8u, 0u};
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> hdr_tex;
+        ASSERT_TRUE(SUCCEEDED(ctx.device()->CreateTexture2D(&hdr_desc, &hdr_init, &hdr_tex)), "CreateTexture2D hdr");
+        ASSERT_TRUE(ofg::DxgiDupCapture::convert_surface_for_test(ctx.device(), ctx.context(), hdr_tex.Get(), dst_tex.Get()),
+                    "PSBlit R16G16B16A16_FLOAT");
+
+        ctx.context()->CopyResource(stg_tex.Get(), dst_tex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        ASSERT_TRUE(SUCCEEDED(ctx.context()->Map(stg_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Map hdr stg");
+        const uint8_t* p = static_cast<const uint8_t*>(mapped.pData);
+        // BGRA8: B~0, G~136 (0.25^(1/2.2)*255), R=255, A=255
+        const uint8_t b0 = p[0], g0 = p[1], r0 = p[2], a0 = p[3];
+        ctx.context()->Unmap(stg_tex.Get(), 0);
+        ASSERT_TRUE(b0 <= 2 && g0 >= 125 && g0 <= 145 && r0 >= 253 && a0 == 255, "R16G16B16A16_FLOAT converted pixel values");
+
+        // 6b. R10G10B10A2_UNORM (R=1.0=1023, G=0.5=512, B=0.0=0, A=1.0=3)
+        const uint32_t packed_10 = (3u << 30) | (0u << 20) | (512u << 10) | 1023u;
+        std::vector<uint32_t> p10(static_cast<size_t>(kW) * kH, packed_10);
+        D3D11_TEXTURE2D_DESC p10_desc = dst_desc;
+        p10_desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        p10_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA p10_init{p10.data(), kW * 4u, 0u};
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> p10_tex;
+        ASSERT_TRUE(SUCCEEDED(ctx.device()->CreateTexture2D(&p10_desc, &p10_init, &p10_tex)), "CreateTexture2D r10g10b10a2");
+        ASSERT_TRUE(ofg::DxgiDupCapture::convert_surface_for_test(ctx.device(), ctx.context(), p10_tex.Get(), dst_tex.Get()),
+                    "PSBlit R10G10B10A2_UNORM");
+
+        ctx.context()->CopyResource(stg_tex.Get(), dst_tex.Get());
+        ASSERT_TRUE(SUCCEEDED(ctx.context()->Map(stg_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "Map p10 stg");
+        p = static_cast<const uint8_t*>(mapped.pData);
+        const uint8_t b1 = p[0], g1 = p[1], r1 = p[2], a1 = p[3];
+        ctx.context()->Unmap(stg_tex.Get(), 0);
+        ASSERT_TRUE(b1 <= 2 && g1 >= 124 && g1 <= 132 && r1 >= 253 && a1 == 255, "R10G10B10A2_UNORM converted pixel values");
     }
 
     std::cout << "test_settings_and_core passed\n";

@@ -18,6 +18,13 @@ public:
     HANDLE frame_event() const override;
     bool consume_latest_frame(const std::function<void(const CapturedFrame&)>& consumer) override;
 
+    // Converts a desktop/HDR/10-bit surface to B8G8R8A8_UNORM via the internal PSBlit pipeline (for unit tests).
+    static bool convert_surface_for_test(
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        ID3D11Texture2D* src_tex,
+        ID3D11Texture2D* dst_bgra8_rtv_tex);
+
 private:
     struct Impl;
     ID3D11Device* device_ = nullptr;

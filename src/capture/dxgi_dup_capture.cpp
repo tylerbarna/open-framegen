@@ -34,7 +34,9 @@ struct VSOut {
 
 VSOut VSBlit(uint vid : SV_VertexID) {
     VSOut o;
-    float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);
+    // Clockwise in screen space so front-face survives even without CULL_NONE:
+    // (-1,-1) -> (-1,3) -> (3,-1)
+    float2 p = float2((vid == 2) ? 3.0f : -1.0f, (vid == 1) ? 3.0f : -1.0f);
     o.pos = float4(p, 0.0f, 1.0f);
     o.uv = float2((p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f);
     return o;
@@ -95,6 +97,131 @@ uint64_t query_qpc_us(uint64_t freq_hz) {
     return qpc_to_us(cnt.QuadPart, freq_hz);
 }
 
+struct BlitPipeline {
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_blit;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_blit;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> blit_cb;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> point_clamp;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_cull_none;
+
+    bool init(ID3D11Device* dev) {
+        if (vs_blit && ps_blit && blit_cb && point_clamp && rs_cull_none) {
+            return true;
+        }
+        if (!dev) return false;
+        Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> err;
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "VSBlit", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
+            return false;
+        }
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "PSBlit", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps_blob, &err))) {
+            return false;
+        }
+        if (FAILED(dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_blit))) {
+            return false;
+        }
+        if (FAILED(dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_blit))) {
+            return false;
+        }
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(DupBlitCB);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev->CreateBuffer(&cbd, nullptr, &blit_cb))) {
+            return false;
+        }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(dev->CreateSamplerState(&sd, &point_clamp))) {
+            return false;
+        }
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        return SUCCEEDED(dev->CreateRasterizerState(&rd, &rs_cull_none));
+    }
+
+    void reset() {
+        vs_blit.Reset();
+        ps_blit.Reset();
+        blit_cb.Reset();
+        point_clamp.Reset();
+        rs_cull_none.Reset();
+    }
+
+    bool draw(
+        ID3D11Device* dev,
+        ID3D11DeviceContext* ctx,
+        ID3D11Texture2D* src_tex,
+        const D3D11_TEXTURE2D_DESC& ddesc,
+        ID3D11RenderTargetView* dst_rtv,
+        UINT src_x, UINT src_y, UINT copy_w, UINT copy_h,
+        UINT dst_x, UINT dst_y) {
+        if (!init(dev) || !ctx || !src_tex || !dst_rtv || ddesc.Width == 0 || ddesc.Height == 0 || copy_w == 0 || copy_h == 0) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> src_srv;
+        if (FAILED(dev->CreateShaderResourceView(src_tex, nullptr, &src_srv))) {
+            return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(blit_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            return false;
+        }
+        auto* cb = static_cast<DupBlitCB*>(mapped.pData);
+        cb->uv_min[0] = static_cast<float>(src_x) / static_cast<float>(ddesc.Width);
+        cb->uv_min[1] = static_cast<float>(src_y) / static_cast<float>(ddesc.Height);
+        cb->uv_size[0] = static_cast<float>(copy_w) / static_cast<float>(ddesc.Width);
+        cb->uv_size[1] = static_cast<float>(copy_h) / static_cast<float>(ddesc.Height);
+        cb->is_scrgb_hdr = (ddesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
+        cb->pad[0] = cb->pad[1] = cb->pad[2] = 0u;
+        ctx->Unmap(blit_cb.Get(), 0);
+
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = static_cast<float>(dst_x);
+        vp.TopLeftY = static_cast<float>(dst_y);
+        vp.Width = static_cast<float>(copy_w);
+        vp.Height = static_cast<float>(copy_h);
+        vp.MaxDepth = 1.0f;
+
+        ID3D11RenderTargetView* rtvs[] = {dst_rtv};
+        ID3D11ShaderResourceView* srvs[] = {src_srv.Get()};
+        ID3D11Buffer* cbs[] = {blit_cb.Get()};
+        ID3D11SamplerState* samps[] = {point_clamp.Get()};
+
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->RSSetState(rs_cull_none.Get());
+        ctx->RSSetViewports(1, &vp);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        ctx->OMSetDepthStencilState(nullptr, 0u);
+        ctx->VSSetShader(vs_blit.Get(), nullptr, 0);
+        ctx->PSSetShader(ps_blit.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbs);
+        ctx->PSSetShaderResources(0, 1, srvs);
+        ctx->PSSetSamplers(0, 1, samps);
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->Draw(3, 0);
+
+        ID3D11RenderTargetView* null_rtv[1] = {};
+        ID3D11ShaderResourceView* null_srv[1] = {};
+        ctx->OMSetRenderTargets(1, null_rtv, nullptr);
+        ctx->PSSetShaderResources(0, 1, null_srv);
+        return true;
+    }
+};
+
 } // namespace
 
 struct DxgiDupCapture::Impl {
@@ -122,10 +249,7 @@ struct DxgiDupCapture::Impl {
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dupl;
 
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_blit;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_blit;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> blit_cb;
-    Microsoft::WRL::ComPtr<ID3D11SamplerState> point_clamp;
+    BlitPipeline blit_pipeline;
 
     HANDLE frame_event = nullptr;
     std::atomic<bool> stop_flag{false};
@@ -138,43 +262,7 @@ struct DxgiDupCapture::Impl {
     int active_slot = -1;
 
     bool init_blit_pipeline() {
-        if (vs_blit && ps_blit && blit_cb && point_clamp) {
-            return true;
-        }
-        Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
-        Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
-        Microsoft::WRL::ComPtr<ID3DBlob> err;
-        if (FAILED(D3DCompile(
-                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
-                nullptr, nullptr, "VSBlit", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
-            return false;
-        }
-        if (FAILED(D3DCompile(
-                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
-                nullptr, nullptr, "PSBlit", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps_blob, &err))) {
-            return false;
-        }
-        if (FAILED(dup_device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_blit))) {
-            return false;
-        }
-        if (FAILED(dup_device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_blit))) {
-            return false;
-        }
-        D3D11_BUFFER_DESC cbd{};
-        cbd.ByteWidth = sizeof(DupBlitCB);
-        cbd.Usage = D3D11_USAGE_DYNAMIC;
-        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dup_device->CreateBuffer(&cbd, nullptr, &blit_cb))) {
-            return false;
-        }
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.MaxLOD = D3D11_FLOAT32_MAX;
-        return SUCCEEDED(dup_device->CreateSamplerState(&sd, &point_clamp));
+        return blit_pipeline.init(dup_device.Get());
     }
 
     bool rebind_output() {
@@ -318,6 +406,7 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
 
     impl_->stop_flag.store(false);
     impl_->worker = std::thread([this]() {
+        int consecutive_errors = 0;
         while (!impl_->stop_flag.load()) {
             const HMONITOR cur_mon = MonitorFromWindow(impl_->target_hwnd, MONITOR_DEFAULTTONEAREST);
             if (!impl_->dupl || (cur_mon && cur_mon != impl_->target_mon)) {
@@ -331,18 +420,26 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
             Microsoft::WRL::ComPtr<IDXGIResource> res;
             HRESULT hr = impl_->dupl->AcquireNextFrame(16, &info, &res);
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                consecutive_errors = 0;
                 continue;
             }
-            if (hr == DXGI_ERROR_ACCESS_LOST) {
+            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+                consecutive_errors = 0;
                 impl_->dupl.Reset();
                 impl_->output1.Reset();
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 continue;
             }
             if (FAILED(hr)) {
+                if (++consecutive_errors >= 3) {
+                    consecutive_errors = 0;
+                    impl_->dupl.Reset();
+                    impl_->output1.Reset();
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 continue;
             }
+            consecutive_errors = 0;
 
             const uint64_t arrival_qpc_us = query_qpc_us(impl_->qpc_freq);
             const bool has_image = (info.AccumulatedFrames > 0);
@@ -459,50 +556,15 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                             impl_->dup_context->CopySubresourceRegion(
                                 slot.dup_tex.Get(), 0, dst_x, dst_y, 0, desktop_tex.Get(), 0, &src_box);
                             copied = true;
-                        } else if (slot.dup_rtv && impl_->init_blit_pipeline() && ddesc.Width > 0 && ddesc.Height > 0) {
-                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> src_srv;
-                            if (SUCCEEDED(impl_->dup_device->CreateShaderResourceView(desktop_tex.Get(), nullptr, &src_srv))) {
-                                D3D11_MAPPED_SUBRESOURCE mapped{};
-                                if (SUCCEEDED(impl_->dup_context->Map(impl_->blit_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                                    auto* cb = static_cast<DupBlitCB*>(mapped.pData);
-                                    cb->uv_min[0] = static_cast<float>(src_x) / static_cast<float>(ddesc.Width);
-                                    cb->uv_min[1] = static_cast<float>(src_y) / static_cast<float>(ddesc.Height);
-                                    cb->uv_size[0] = static_cast<float>(copy_w) / static_cast<float>(ddesc.Width);
-                                    cb->uv_size[1] = static_cast<float>(copy_h) / static_cast<float>(ddesc.Height);
-                                    cb->is_scrgb_hdr = (ddesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
-                                    cb->pad[0] = cb->pad[1] = cb->pad[2] = 0u;
-                                    impl_->dup_context->Unmap(impl_->blit_cb.Get(), 0);
-
-                                    D3D11_VIEWPORT vp{};
-                                    vp.TopLeftX = static_cast<float>(dst_x);
-                                    vp.TopLeftY = static_cast<float>(dst_y);
-                                    vp.Width = static_cast<float>(copy_w);
-                                    vp.Height = static_cast<float>(copy_h);
-                                    vp.MaxDepth = 1.0f;
-
-                                    ID3D11RenderTargetView* rtvs[] = {slot.dup_rtv.Get()};
-                                    ID3D11ShaderResourceView* srvs[] = {src_srv.Get()};
-                                    ID3D11Buffer* cbs[] = {impl_->blit_cb.Get()};
-                                    ID3D11SamplerState* samps[] = {impl_->point_clamp.Get()};
-
-                                    impl_->dup_context->IASetInputLayout(nullptr);
-                                    impl_->dup_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                                    impl_->dup_context->VSSetShader(impl_->vs_blit.Get(), nullptr, 0);
-                                    impl_->dup_context->PSSetShader(impl_->ps_blit.Get(), nullptr, 0);
-                                    impl_->dup_context->PSSetConstantBuffers(0, 1, cbs);
-                                    impl_->dup_context->PSSetShaderResources(0, 1, srvs);
-                                    impl_->dup_context->PSSetSamplers(0, 1, samps);
-                                    impl_->dup_context->RSSetViewports(1, &vp);
-                                    impl_->dup_context->OMSetRenderTargets(1, rtvs, nullptr);
-                                    impl_->dup_context->Draw(3, 0);
-
-                                    ID3D11RenderTargetView* null_rtv[1] = {};
-                                    ID3D11ShaderResourceView* null_srv[1] = {};
-                                    impl_->dup_context->OMSetRenderTargets(1, null_rtv, nullptr);
-                                    impl_->dup_context->PSSetShaderResources(0, 1, null_srv);
-                                    copied = true;
-                                }
-                            }
+                        } else if (slot.dup_rtv) {
+                            copied = impl_->blit_pipeline.draw(
+                                impl_->dup_device.Get(),
+                                impl_->dup_context.Get(),
+                                desktop_tex.Get(),
+                                ddesc,
+                                slot.dup_rtv.Get(),
+                                src_x, src_y, copy_w, copy_h,
+                                dst_x, dst_y);
                         }
 
                         if (copied) {
@@ -598,30 +660,59 @@ bool DxgiDupCapture::consume_latest_frame(const std::function<void(const Capture
 
     bool consumed = false;
     bool released_to_zero = false;
+    struct ConsumeGuard {
+        Impl* impl;
+        int slot_idx;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& c_mutex;
+        bool& locked;
+        bool& released_to_zero;
+        ~ConsumeGuard() {
+            if (locked && c_mutex) {
+                c_mutex->ReleaseSync(0);
+                released_to_zero = true;
+            }
+            std::lock_guard<std::mutex> lk(impl->mu);
+            if (released_to_zero) {
+                impl->slots[slot_idx].mutex_key = 0;
+            }
+            impl->active_slot = -1;
+        }
+    };
+    bool locked = false;
+    ConsumeGuard guard{impl_.get(), slot_idx, c_mutex, locked, released_to_zero};
     if (tex && w > 0 && h > 0) {
-        bool locked = true;
         if (c_mutex) {
             locked = (c_mutex->AcquireSync(1, 50) == S_OK);
+        } else {
+            locked = true;
         }
         if (locked) {
             CapturedFrame cf{tex.Get(), ts_us, arrival_qpc_us, w, h};
             consumer(cf);
             consumed = true;
-            if (c_mutex) {
-                c_mutex->ReleaseSync(0);
-                released_to_zero = true;
-            }
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        if (released_to_zero) {
-            impl_->slots[slot_idx].mutex_key = 0;
-        }
-        impl_->active_slot = -1;
     }
     return consumed;
+}
+
+bool DxgiDupCapture::convert_surface_for_test(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    ID3D11Texture2D* src_tex,
+    ID3D11Texture2D* dst_bgra8_rtv_tex) {
+    if (!device || !context || !src_tex || !dst_bgra8_rtv_tex) return false;
+    D3D11_TEXTURE2D_DESC sdesc{};
+    D3D11_TEXTURE2D_DESC ddesc{};
+    src_tex->GetDesc(&sdesc);
+    dst_bgra8_rtv_tex->GetDesc(&ddesc);
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> dst_rtv;
+    if (FAILED(device->CreateRenderTargetView(dst_bgra8_rtv_tex, nullptr, &dst_rtv)) || !dst_rtv) {
+        return false;
+    }
+    BlitPipeline pipe;
+    const UINT cw = std::min(sdesc.Width, ddesc.Width);
+    const UINT ch = std::min(sdesc.Height, ddesc.Height);
+    return pipe.draw(device, context, src_tex, sdesc, dst_rtv.Get(), 0u, 0u, cw, ch, 0u, 0u);
 }
 
 void DxgiDupCapture::stop() {
@@ -637,13 +728,135 @@ void DxgiDupCapture::stop() {
     }
     impl_->dupl.Reset();
     impl_->output1.Reset();
-    impl_->vs_blit.Reset();
-    impl_->ps_blit.Reset();
-    impl_->blit_cb.Reset();
-    impl_->point_clamp.Reset();
+    impl_->blit_pipeline.reset();
     impl_->dup_context.Reset();
     impl_->dup_device.Reset();
     impl_->using_shared_device = false;
 }
+
+struct BlitPipeline {
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_blit;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_blit;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> blit_cb;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> point_clamp;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_cull_none;
+
+    bool init(ID3D11Device* dev) {
+        if (vs_blit && ps_blit && blit_cb && point_clamp && rs_cull_none) {
+            return true;
+        }
+        if (!dev) return false;
+        Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> err;
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "VSBlit", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
+            return false;
+        }
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "PSBlit", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps_blob, &err))) {
+            return false;
+        }
+        if (FAILED(dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_blit))) {
+            return false;
+        }
+        if (FAILED(dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_blit))) {
+            return false;
+        }
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(DupBlitCB);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev->CreateBuffer(&cbd, nullptr, &blit_cb))) {
+            return false;
+        }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(dev->CreateSamplerState(&sd, &point_clamp))) {
+            return false;
+        }
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        return SUCCEEDED(dev->CreateRasterizerState(&rd, &rs_cull_none));
+    }
+
+    void reset() {
+        vs_blit.Reset();
+        ps_blit.Reset();
+        blit_cb.Reset();
+        point_clamp.Reset();
+        rs_cull_none.Reset();
+    }
+
+    bool draw(
+        ID3D11Device* dev,
+        ID3D11DeviceContext* ctx,
+        ID3D11Texture2D* src_tex,
+        const D3D11_TEXTURE2D_DESC& ddesc,
+        ID3D11RenderTargetView* dst_rtv,
+        UINT src_x, UINT src_y, UINT copy_w, UINT copy_h,
+        UINT dst_x, UINT dst_y) {
+        if (!init(dev) || !ctx || !src_tex || !dst_rtv || ddesc.Width == 0 || ddesc.Height == 0 || copy_w == 0 || copy_h == 0) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> src_srv;
+        if (FAILED(dev->CreateShaderResourceView(src_tex, nullptr, &src_srv))) {
+            return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(blit_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            return false;
+        }
+        auto* cb = static_cast<DupBlitCB*>(mapped.pData);
+        cb->uv_min[0] = static_cast<float>(src_x) / static_cast<float>(ddesc.Width);
+        cb->uv_min[1] = static_cast<float>(src_y) / static_cast<float>(ddesc.Height);
+        cb->uv_size[0] = static_cast<float>(copy_w) / static_cast<float>(ddesc.Width);
+        cb->uv_size[1] = static_cast<float>(copy_h) / static_cast<float>(ddesc.Height);
+        cb->is_scrgb_hdr = (ddesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
+        cb->pad[0] = cb->pad[1] = cb->pad[2] = 0u;
+        ctx->Unmap(blit_cb.Get(), 0);
+
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = static_cast<float>(dst_x);
+        vp.TopLeftY = static_cast<float>(dst_y);
+        vp.Width = static_cast<float>(copy_w);
+        vp.Height = static_cast<float>(copy_h);
+        vp.MaxDepth = 1.0f;
+
+        ID3D11RenderTargetView* rtvs[] = {dst_rtv};
+        ID3D11ShaderResourceView* srvs[] = {src_srv.Get()};
+        ID3D11Buffer* cbs[] = {blit_cb.Get()};
+        ID3D11SamplerState* samps[] = {point_clamp.Get()};
+
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->RSSetState(rs_cull_none.Get());
+        ctx->RSSetViewports(1, &vp);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        ctx->OMSetDepthStencilState(nullptr, 0u);
+        ctx->VSSetShader(vs_blit.Get(), nullptr, 0);
+        ctx->PSSetShader(ps_blit.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbs);
+        ctx->PSSetShaderResources(0, 1, srvs);
+        ctx->PSSetSamplers(0, 1, samps);
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->Draw(3, 0);
+
+        ID3D11RenderTargetView* null_rtv[1] = {};
+        ID3D11ShaderResourceView* null_srv[1] = {};
+        ctx->OMSetRenderTargets(1, null_rtv, nullptr);
+        ctx->PSSetShaderResources(0, 1, null_srv);
+        return true;
+    }
+};
 
 } // namespace ofg

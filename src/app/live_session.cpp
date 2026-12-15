@@ -410,6 +410,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         break;
                     }
 
+                    const uint64_t early_break_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(t_out_us));
                     const void* wake_handles[2] = {stop_event, capture->frame_event()};
                     const SleepResult wake_res = clock.sleep_until_us_interruptible(job.present_deadline_us, wake_handles, 2);
                     if (stop_requested.load() || !capture_active.load()) {
@@ -422,11 +423,16 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         if (wake_res.wake_index == 1) {
                             frame_ready_pending = true;
                             const uint64_t wake_now = clock.now_us();
-                            if (job.present_deadline_us > wake_now + 2000ULL) {
+                            if (job.present_deadline_us > wake_now + early_break_thresh_us) {
                                 if (!job.is_passthrough_only) {
                                     ++stats.dropped_frames;
                                     if (controller) controller->dropped_frames.store(stats.dropped_frames);
                                 }
+                                break;
+                            }
+                            const void* stop_only[1] = {stop_event};
+                            clock.sleep_until_us_interruptible(job.present_deadline_us, stop_only, 1);
+                            if (stop_requested.load() || !capture_active.load()) {
                                 break;
                             }
                         }
@@ -467,8 +473,10 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         controller->presented_frames.store(stats.presented_frames);
                         controller->synthesized_frames.store(stats.synthesized_frames);
                     }
-                    if (frame_ready_pending) {
-                        break;
+                    if (frame_ready_pending && (idx + 1 < jobs.size())) {
+                        if (jobs[idx + 1].present_deadline_us > present_now + early_break_thresh_us) {
+                            break;
+                        }
                     }
                 }
 

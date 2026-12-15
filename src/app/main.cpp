@@ -221,9 +221,9 @@ int wmain(int argc, wchar_t** argv) {
             for (const auto& w : windows) {
                 LONG width = w.bounds.right - w.bounds.left;
                 LONG height = w.bounds.bottom - w.bounds.top;
-                std::wcout << L"  HWND=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd)
-                           << std::dec << L" [" << width << L"x" << height << L"] "
-                           << w.title << L"\n";
+                std::cout << "  HWND=0x" << std::hex << reinterpret_cast<uintptr_t>(w.hwnd)
+                          << std::dec << " [" << width << "x" << height << "] "
+                          << wide_to_utf8(w.title) << "\n";
             }
             RoUninitialize();
             return 0;
@@ -232,11 +232,11 @@ int wmain(int argc, wchar_t** argv) {
         if (probe) {
             ofg::D3D11Context ctx(cfg.force_warp);
             const auto& info = ctx.adapter_info();
-            std::wcout << L"Adapter: " << info.description
-                       << L" (vendor=0x" << std::hex << info.vendor_id
-                       << L", device=0x" << info.device_id << std::dec
-                       << L", VRAM=" << info.dedicated_vram_mb << L" MB"
-                       << L", WARP=" << (info.is_warp ? L"yes" : L"no") << L")\n";
+            std::cout << "Adapter: " << wide_to_utf8(info.description)
+                      << " (vendor=0x" << std::hex << info.vendor_id
+                      << ", device=0x" << info.device_id << std::dec
+                      << ", VRAM=" << info.dedicated_vram_mb << " MB"
+                      << ", WARP=" << (info.is_warp ? "yes" : "no") << ")\n";
             std::cout << "DXGI_FEATURE_PRESENT_ALLOW_TEARING: "
                       << (info.allow_tearing_supported ? "supported" : "not supported") << "\n";
 
