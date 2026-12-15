@@ -8,7 +8,7 @@ This document details the internal GPU pipeline, continuous-phase scheduling mat
 
 Every change in `open-framegen` preserves three strict invariants:
 
-1. **Zero Process Touch (Anti-Cheat Safe by Construction):**
+1. **Zero Process Touch (Out-of-Process Capture & Overlay):**
    - Never opens a handle to the target game process (`OpenProcess`), reads/writes target memory, injects DLLs (`dxgi.dll`, `d3d11.dll`, `Detours`, `SetWindowsHookEx`), or loads kernel drivers.
    - Runs strictly as an unprivileged standard user process.
    - Captures frames externally through Windows Desktop Window Manager (`WGC` or `IDXGIOutputDuplication`) and presents to an independent click-through overlay `HWND`.
