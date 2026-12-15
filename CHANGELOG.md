@@ -15,10 +15,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Cross-adapter `IDXGIOutputDuplication` sharing (`IDXGIResource1::CreateSharedHandle` + `ID3D11Device1::OpenSharedResource1`) when the target monitor is attached to a different GPU than the compute adapter.
   - `UnifiedMemoryArchitecture` (UMA) detection and three HLSL quality presets (`Quality`, `Balanced` sparse 5x5 level-1 search, `Performance` 1/8-res flow + bilinear warp) tailored for integrated GPUs and Windows handhelds such as the **ASUS ROG Ally (AMD Z1 / Z1 Extreme / Radeon 780M)**, Steam Deck, and Intel Arc/Iris Xe.
   - Accurate NVIDIA `NVOFA` probing in `nvof_probe.cpp` using `nvCreateOpticalFlowD3D11` and `NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES` so Pascal (GTX 10-series) and `TU117` (GTX 1650) cards report and transition cleanly to HLSL compute.
-- **Versioned Release Packaging & Public Docs:**
-  - Standalone zero-dependency MSVC static runtime (`/MT`) release builds with embedded `VS_VERSION_INFO`.
-  - Versioned release packaging scripts (`scripts/package_release.sh`, `scripts/package_release.ps1`), CPack ZIP support, self-contained `Install.ps1` / `Uninstall.ps1`, Inno Setup installer script (`packaging/OpenFrameGen.iss`), and GitHub Actions CI & Release workflows.
-  - Shifted `README.md` to a public user & installation guide; added `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, and issue templates.
+- **Versioned Release Packaging, Updater & Community Ecosystem:**
+  - Standalone zero-dependency MSVC static runtime (`/MT`) release builds with embedded `VS_VERSION_INFO` and CMake-configured `app.manifest`.
+  - Zero-config **Auto-attach** using read-only Toolhelp32 executable matching (`CreateToolhelp32Snapshot`, zero `OpenProcess`), Windows `GameConfigStore` lookup, and borderless-fullscreen detection.
+  - **Community Profiles** (`profiles/community/*.json`), `--list-profiles` / `--export-profile` CLI commands, schema validation (`scripts/validate_profiles.ps1`), and dedicated PR template.
+  - Built-in **Update Checker & SHA-256-Verified Updater** (`Updates` button in GUI, `--check-update` / `--update` in CLI) using WinHTTP and Windows CNG (`bcrypt.dll`).
+  - Versioned release packaging scripts (`scripts/package_release.sh`, `scripts/package_release.ps1`), CPack ZIP support, self-contained `Install.ps1` / `Uninstall.ps1`, Inno Setup installer script (`packaging/OpenFrameGen.iss`), programmatic release notes generator (`scripts/generate_release_notes.ps1`), and automated tag/release GitHub Actions workflows.
+  - Public documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates) with explicit RTX 2080 hardware testing notice.
 
 ### Changed
 - Cleared hardcoded default game filter (`UserSettings::window_filter`) for clean first-run public experience.

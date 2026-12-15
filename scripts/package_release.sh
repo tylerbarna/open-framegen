@@ -37,6 +37,10 @@ cp -f "${BUILD_DIR}/ofg-bench.exe" "${STAGE_DIR}/ofg-bench.exe"
 cp -f "${BUILD_DIR}/shaders/"*.cso "${STAGE_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsl "${STAGE_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsli "${STAGE_DIR}/shaders/"
+if [[ -d "${REPO_ROOT}/profiles/community" ]]; then
+    mkdir -p "${STAGE_DIR}/profiles/community"
+    cp -f "${REPO_ROOT}/profiles/community/"*.json "${STAGE_DIR}/profiles/community/"
+fi
 cp -f "${REPO_ROOT}/README.md" "${STAGE_DIR}/README.md"
 cp -f "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE"
 if [[ -f "${REPO_ROOT}/CHANGELOG.md" ]]; then

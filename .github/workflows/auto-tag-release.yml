@@ -1,0 +1,154 @@
+name: Auto Tag & Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "CMakeLists.txt"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Release action: tag current version, or open a version-bump PR"
+        required: true
+        default: "tag_current"
+        type: choice
+        options:
+          - tag_current
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump-pr:
+    if: github.event_name == 'workflow_dispatch' && inputs.bump != 'tag_current'
+    runs-on: ubuntu-latest
+    env:
+      BUMP_KIND: ${{ inputs.bump }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version and open bump PR
+        shell: pwsh
+        run: |
+          $cmake = Get-Content "CMakeLists.txt" -Raw
+          if ($cmake -notmatch 'project\(open_framegen VERSION (\d+)\.(\d+)\.(\d+)') {
+            throw "Could not parse version in CMakeLists.txt"
+          }
+          $maj = [int]$Matches[1]
+          $min = [int]$Matches[2]
+          $pat = [int]$Matches[3]
+          switch ($env:BUMP_KIND) {
+            "major" { $maj++; $min = 0; $pat = 0 }
+            "minor" { $min++; $pat = 0 }
+            "patch" { $pat++ }
+          }
+          $nextVer = "$maj.$min.$pat"
+          $nextTag = "v$nextVer"
+          $branch = "release/$nextTag"
+
+          $updated = $cmake -replace 'project\(open_framegen VERSION \d+\.\d+\.\d+', "project(open_framegen VERSION $nextVer"
+          Set-Content -Path "CMakeLists.txt" -Value $updated -NoNewline -Encoding UTF8
+
+          $notes = ((./scripts/generate_release_notes.ps1 -TagName $nextTag) -join "`n") -replace '^## OpenFrameGen [^\r\n]+[\r\n]+', ''
+          $changelog = Get-Content "CHANGELOG.md" -Raw
+          $today = (Get-Date -Format "yyyy-MM-dd")
+          if ($changelog -notmatch "## \[$([regex]::Escape($nextVer))\]") {
+            $section = "## [$nextVer] - $today`n`n$($notes.Trim())`n`n"
+            $m = [regex]::Match($changelog, '(?m)^## \[')
+            if ($m.Success) {
+              $changelog = $changelog.Substring(0, $m.Index) + $section + $changelog.Substring($m.Index)
+            } else {
+              $changelog = $changelog.TrimEnd() + "`n`n" + $section
+            }
+            Set-Content -Path "CHANGELOG.md" -Value $changelog -NoNewline -Encoding UTF8
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b $branch
+          git add CMakeLists.txt CHANGELOG.md
+          git commit -m "Prepare release $nextTag"
+          git push -u origin $branch
+          gh pr create --base main --head $branch --title "Prepare release $nextTag" --body "Automated version bump for $nextTag.`n`nMerging this PR triggers automatic tagging and GitHub Release packaging."
+
+  tag:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.bump == 'tag_current')
+    runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.check_tag.outputs.created }}
+      tag_name: ${{ steps.check_tag.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate community profiles
+        shell: pwsh
+        run: ./scripts/validate_profiles.ps1
+
+      - name: Detect version bump and create tag if missing
+        id: check_tag
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BEFORE: ${{ github.event.before }}
+        run: |
+          $cmake = Get-Content "CMakeLists.txt" -Raw
+          if ($cmake -notmatch 'project\(open_framegen VERSION (\d+\.\d+\.\d+)') {
+            throw "Could not parse version in CMakeLists.txt"
+          }
+          $ver = $Matches[1]
+          $tag = "v$ver"
+
+          if ($env:EVENT_NAME -eq "push") {
+            $prevRef = if ($env:GITHUB_BEFORE -and $env:GITHUB_BEFORE -notmatch '^0+$') { $env:GITHUB_BEFORE } else { "HEAD~1" }
+            $null = (& git rev-parse --verify $prevRef 2>$null)
+            if ($LASTEXITCODE -eq 0) {
+              $prevCmake = (& git show "${prevRef}:CMakeLists.txt" 2>$null) -join "`n"
+              if ($prevCmake -match 'project\(open_framegen VERSION (\d+\.\d+\.\d+)' -and $Matches[1] -eq $ver) {
+                Write-Host "CMakeLists.txt version ($ver) did not change; skipping auto-tag."
+                "created=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+                exit 0
+              }
+            } else {
+              Write-Host "Initial commit without parent; skipping push auto-tag."
+              "created=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              exit 0
+            }
+          }
+
+          $existing = & git tag -l $tag
+          if ($existing) {
+            Write-Host "Tag $tag already exists."
+            "created=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          $notes = ./scripts/generate_release_notes.ps1 -TagName $tag
+          $notesFile = Join-Path $env:RUNNER_TEMP "tag_notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a $tag -F $notesFile
+          git push origin $tag
+
+          "created=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  release:
+    needs: tag
+    if: needs.tag.outputs.created == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag_name: ${{ needs.tag.outputs.tag_name }}
+    secrets: inherit

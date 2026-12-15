@@ -43,6 +43,13 @@ if (Test-Path $ShaderSrc) {
     Copy-Item -Path (Join-Path $ShaderSrc "*") -Destination (Join-Path $InstallDir "shaders") -Force
 }
 
+$ProfileSrc = Join-Path $SourceDir "profiles\community"
+if (Test-Path $ProfileSrc) {
+    $ProfileDst = Join-Path $InstallDir "profiles\community"
+    New-Item -ItemType Directory -Force -Path $ProfileDst | Out-Null
+    Copy-Item -Path (Join-Path $ProfileSrc "*.json") -Destination $ProfileDst -Force
+}
+
 $GuiExe = Join-Path $InstallDir "OpenFrameGen.exe"
 if (-not (Test-Path $GuiExe)) {
     throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/tylerbarna/open-framegen/security/advisories/new
+    about: Report DLL search-order, update verification, or overlay security issues privately
+  - name: Community Profile Guide
+    url: https://github.com/tylerbarna/open-framegen/blob/main/profiles/README.md
+    about: Submit optimized game profiles via Pull Request

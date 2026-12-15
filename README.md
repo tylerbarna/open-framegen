@@ -4,17 +4,21 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
 
 `open-framegen` runs completely outside the target game process: it captures compositor frames via `Windows.Graphics.Capture` (`WGC`) or `IDXGIOutputDuplication`, computes optical flow, forward-backward disocclusion masks, and static-HUD preservation strictly in GPU VRAM, and presents paced frames through a click-through `DirectComposition` / `ALLOW_TEARING` overlay window.
 
+> **Testing Status:** Real-hardware validation to date has only been performed on an **NVIDIA GeForce RTX 2080** (plus Microsoft `WARP` software rendering in CI). The universal HLSL `cs_5_0` pipeline, multi-GPU adapter selection, and UMA/APU presets are designed for broader NVIDIA, AMD, and Intel hardware, and **test reports, bug fixes, and community game profiles are welcome**.
+
 ---
 
 ## Key Features
 
-- **Anti-Cheat Safe by Construction:** Never opens target process handles (`OpenProcess`), never reads/writes target memory, and never injects DLLs or kernel drivers.
+- **Anti-Cheat Safe by Construction:** Never opens target process handles (`OpenProcess`), never reads/writes target memory, and never injects DLLs or kernel drivers. Executable matching uses read-only OS process table snapshots (`CreateToolhelp32Snapshot`).
 - **Broad GPU Support (NVIDIA, AMD, Intel):**
-  - **Universal HLSL `cs_5_0` Compute Pipeline** works on AMD Radeon / RDNA APUs (**ASUS ROG Ally Z1 / Z1 Extreme**, desktop RX series), Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
-  - **Optional NVIDIA `NVOFA` Hardware Acceleration** dynamically loads driver-resident `nvofapi64.dll` on supported RTX GPUs (`~0.035 ms` flow pass at `1440p`).
+  - **Universal HLSL `cs_5_0` Compute Pipeline** for AMD Radeon / RDNA APUs (ROG Ally, desktop RX series), Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
+  - **Optional NVIDIA `NVOFA` Hardware Acceleration** dynamically loads driver-resident `nvofapi64.dll` on supported RTX GPUs (`~0.035 ms` flow pass at `1440p` on RTX 2080).
   - **Automatic GPU-Matched Quality Presets** (`Quality`, `Balanced`, `Performance`) + multi-GPU adapter selection for Optimus / hybrid laptops.
+- **Zero-Config Auto-Attach & Community Profiles:** Leave **Title Match** blank and enable **Auto-attach** to attach automatically to matching saved/community profiles, Windows-recognized games (`GameConfigStore`), or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
 - **Arbitrary Refresh Rates & VRR:** Smooth continuous-phase scheduling for `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, or `2x/3x/4x` multipliers, with optional **VRR Reflex Ceiling (`-3 Hz`)** and **`ALLOW_TEARING`** FreeSync / G-Sync support.
 - **Static-HUD Protection & Scene-Cut Guard:** 3-frame temporal stationarity detection keeps minimaps, health bars, and subtitles crisp while panning, and hard scene cuts fall back to bit-exact frame passthrough.
+- **Built-in Compatibility Check, Test Viewport & Updater:** Verify display/timer/GPU readiness, tune HUD/ghosting thresholds live against 2D/3D test scenes, and check or apply SHA-256-verified updates directly from GitHub Releases.
 - **Safety Guardrails Built In:** Global panic exit hotkey (`Ctrl+Shift+F12`), automatic overlay pause/hide on `Alt+Tab` or minimize, self-capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and a `3.0 s` render-stall dead-man watchdog.
 
 ---
@@ -46,11 +50,12 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
 ### Desktop GUI (`OpenFrameGen.exe`)
 1. Launch your game in **Borderless Windowed** or **Windowed** mode and cap its in-game framerate to a stable baseline (for example `60 FPS` on a `120/144/165 Hz` monitor, or `40 FPS` on a `120 Hz` handheld).
 2. Open **OpenFrameGen** from the Start Menu:
-   - Select your game from **Window** (or enter a **Title Match** substring and click **Save** to create a per-game profile).
+   - Select a running app from **Window**, pick a saved or `[Community]` **Profile**, or leave **Title Match** blank with **Auto-attach** enabled to detect active games automatically.
    - Choose **Target Rate** (`Auto (Display Hz)`, `120`, `144`, `165`, `240`, `2x`, `3x`, `4x`, or a custom number).
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
    - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**.
    - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
+   - Click **Updates** (or **Check for Updates...** in the tray menu) to check for newer releases and install SHA-256-verified updates.
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
@@ -64,17 +69,27 @@ open-framegen.exe --probe
 # Run CPU, timer, display, GPU, and pipeline timing compatibility checks
 open-framegen.exe --check
 
-# List visible capturable windows
+# List visible capturable windows and their executables
 open-framegen.exe --list-windows
 
-# Attach to a game at 144 Hz with VRR clamp and FPS HUD
+# List saved user profiles and bundled community profiles
+open-framegen.exe --list-profiles
+
+# Export a saved profile in Community Profile PR JSON format
+open-framegen.exe --export-profile "My Game"
+
+# Check for a newer release or download + verify + apply an update
+open-framegen.exe --check-update
+open-framegen.exe --update
+
+# Attach to a game by title or executable at 144 Hz with VRR clamp and FPS HUD
 open-framegen.exe --window-title "Elden Ring" --target-fps 144 --vrr-clamp --allow-tearing --show-fps
 
 # Run on a handheld / iGPU using 3x multiplier and Performance preset
 open-framegen.exe --window-title "My Game" --target-fps 3x --quality performance --vrr-clamp --allow-tearing
 
-# Select a specific GPU adapter on hybrid laptops and load a saved profile
-open-framegen.exe --profile "Elden Ring" --adapter 0
+# Select a specific GPU adapter on hybrid laptops and load a saved or community profile
+open-framegen.exe --profile "OFG Test Target (Reference)" --adapter 0
 ```
 
 Run `open-framegen.exe --help` for the complete list of flags.
@@ -83,13 +98,16 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 ## GPU & Handheld Compatibility
 
-| Hardware Class | Motion Engine | Default `Auto` Quality | Notes |
+> **Note:** Only **NVIDIA GeForce RTX 2080** (plus CI `WARP`) has been verified on physical hardware so far. Other entries below reflect implemented code paths awaiting community verification—please share test results via a [GPU Compatibility Report](.github/ISSUE_TEMPLATE/gpu_compatibility.md).
+
+| Hardware Class | Motion Engine | Default `Auto` Quality | Verification Status |
 | :--- | :--- | :--- | :--- |
-| **NVIDIA RTX 20 / 30 / 40 / 50** (Turing `TU10x`+, Ampere, Ada, Blackwell) | `NVOFA` (hardware ASIC) | `Quality` | Uses driver `System32\nvofapi64.dll` automatically |
-| **NVIDIA GTX 10-series & GTX 1650 (`TU117`)** | `HLSL Compute` | `Quality` | Hardware lacks NVOFA; automatically uses HLSL |
-| **AMD Radeon RX 5000 / 6000 / 7000 / 9000** | `HLSL Compute` | `Quality` | Full FreeSync / `ALLOW_TEARING` support |
-| **AMD RDNA3 / RDNA2 APUs (ASUS ROG Ally Z1 / Z1 Extreme, Radeon 780M, Steam Deck Windows)** | `HLSL Compute` | `Balanced` (`1080p`) / `Performance` (`>1080p`) | Detected via D3D11 `UnifiedMemoryArchitecture`; try `Performance` at 15W TDP |
-| **Intel Arc & Iris Xe** | `HLSL Compute` | `Balanced` (iGPU) / `Quality` (Arc dGPU) | Supports hybrid multi-GPU laptops via `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` |
+| **NVIDIA RTX 2080** (Turing) | `NVOFA` (hardware ASIC) | `Quality` | **Tested** (`2560x1440`, WGC & DXGI) |
+| **NVIDIA RTX 20 / 30 / 40 / 50** (other models) | `NVOFA` (hardware ASIC) | `Quality` | Untested (community reports welcome) |
+| **NVIDIA GTX 10-series & GTX 1650 (`TU117`)** | `HLSL Compute` | `Quality` | Untested (NVOFA fallback probed via `nvCreateOpticalFlowD3D11`) |
+| **AMD Radeon RX 5000 / 6000 / 7000 / 9000** | `HLSL Compute` | `Quality` | Untested (community reports welcome) |
+| **AMD RDNA3 / RDNA2 APUs (ROG Ally, 780M, Steam Deck Windows)** | `HLSL Compute` | `Balanced` (`1080p`) / `Performance` (`>1080p`) | Untested (UMA heuristic implemented) |
+| **Intel Arc & Iris Xe** | `HLSL Compute` | `Balanced` (iGPU) / `Quality` (Arc dGPU) | Untested (hybrid `IDXGIFactory6` preference implemented) |
 
 ### Measured `2560x1440` (`60 -> 144 Hz`) Cycle Timings (`ofg-bench.exe`, NVIDIA RTX 2080)
 
@@ -100,10 +118,16 @@ Run `open-framegen.exe --help` for the complete list of flags.
 | `HLSL` (`Balanced`) | `1.042 ms` | `0.270 ms` | `1.968 ms` (`2.890 ms`) |
 | `HLSL` (`Performance`) | `0.543 ms` | `0.154 ms` | `1.197 ms` (`1.360 ms`) |
 
-### Tips for ASUS ROG Ally & Windows Handhelds
+### Tips for Windows Handhelds & iGPUs
 - Set the game to **Borderless Windowed** at `900p` or `1080p` and cap the game to **`40 FPS`** (with **Target Rate** `3x` or `120`) or **`60 FPS`** (`2x` / `120`).
-- Enable **VRR Reflex Ceiling (-3 Hz)** + **Allow Tearing** to stay inside the Ally's `48-120 Hz` FreeSync window (`117 Hz` target).
-- Use **Quality: `Balanced`** on `25W/30W Turbo`, or **`Performance`** on `15W` battery mode to minimize APU contention.
+- Enable **VRR Reflex Ceiling (-3 Hz)** + **Allow Tearing** to stay inside the panel's FreeSync window (`117 Hz` on a `120 Hz` display).
+- Try **Quality: `Balanced`** on higher TDP modes or **`Performance`** on `15W` battery mode to reduce shader bandwidth.
+
+---
+
+## Community Profiles
+
+Optimized per-game profiles live in [`profiles/community/`](profiles/community/) and are bundled in every release. See [`profiles/README.md`](profiles/README.md) for the schema and instructions on submitting a tuned profile via Pull Request.
 
 ---
 
@@ -120,13 +144,14 @@ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build
 cmake --build build -- -j 4
 ctest --test-dir build --output-on-failure
 
-# Optional: create versioned portable ZIP (+ Inno Setup installer if ISCC.exe is installed)
+# Optional: validate community profiles and create release ZIP (+ Inno Setup installer if ISCC.exe is installed)
+./scripts/validate_profiles.ps1
 ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
 ```
 
 ### WSL2 (Cross-Invoking MSVC)
 ```bash
-bash scripts/build_and_test.sh       # Builds Release targets + runs 13/13 GPU & WARP CTests
+bash scripts/build_and_test.sh       # Builds Release targets + runs GPU & WARP CTests
 bash scripts/package_release.sh      # Stages versioned ZIP + SHA256 checksums in dist/
 bash scripts/install_windows_app.sh  # Installs locally to %LOCALAPPDATA%\Programs\OpenFrameGen
 bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay smoke test
@@ -137,6 +162,7 @@ bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay 
 ## Documentation & Roadmap
 
 - [**Architecture & Pipeline Design**](docs/ARCHITECTURE.md): VRAM ring buffer, HLSL/NVOFA contracts, disocclusion, static-HUD masking, and continuous-phase pacer math.
+- [**Community Profiles Guide**](profiles/README.md): JSON schema and Pull Request submission guide.
 - [**Linux Porting Roadmap**](docs/LINUX_ROADMAP.md): Planned PipeWire + Vulkan compute + Wayland/Gamescope architecture (`open-framegen` currently targets Windows 10/11 D3D11).
 - [**Changelog**](CHANGELOG.md): Versioned release notes.
 - [**Contributing**](CONTRIBUTING.md) & [**Security Policy**](SECURITY.md).

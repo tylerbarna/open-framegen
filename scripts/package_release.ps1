@@ -37,6 +37,12 @@ foreach ($bin in @("OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe")) {
 Copy-Item (Join-Path $BuildDir "shaders\*.cso") (Join-Path $StageDir "shaders") -Force
 Copy-Item (Join-Path $BuildDir "shaders\*.hlsl") (Join-Path $StageDir "shaders") -Force
 Copy-Item (Join-Path $BuildDir "shaders\*.hlsli") (Join-Path $StageDir "shaders") -Force
+$CommunityProfiles = Join-Path $RepoRoot "profiles\community"
+if (Test-Path $CommunityProfiles) {
+    $StageProfDir = Join-Path $StageDir "profiles\community"
+    New-Item -ItemType Directory -Force -Path $StageProfDir | Out-Null
+    Copy-Item (Join-Path $CommunityProfiles "*.json") $StageProfDir -Force
+}
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE") -Force
 if (Test-Path (Join-Path $RepoRoot "CHANGELOG.md")) {
