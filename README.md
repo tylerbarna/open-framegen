@@ -1,8 +1,8 @@
 # open-framegen
 
-An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-generation utility (`60 -> 120 Hz`, `2x` interpolation) for borderless and windowed applications.
+An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-generation utility (`60 -> 120 / 144 / 165 / 240 Hz`, arbitrary continuous-phase interpolation) for borderless and windowed applications.
 
-`open-framegen` runs completely outside the target game process: it captures compositor surfaces via `Windows.Graphics.Capture` (`WGC`), computes optical flow, disocclusion masks, and static-HUD preservation in GPU VRAM, and presents paced `2x` frames through a click-through `DirectComposition` overlay window.
+`open-framegen` runs completely outside the target game process: it captures compositor surfaces via `Windows.Graphics.Capture` (`WGC`), computes optical flow, disocclusion masks, and static-HUD preservation in GPU VRAM, and presents paced frames at any target refresh rate through a click-through `DirectComposition` overlay window.
 
 ---
 
@@ -42,10 +42,10 @@ Every core Windows subsystem required for external frame generation speaks Direc
 
 Staying in pure D3D11 eliminates `D3D11On12` translation overhead, cross-API NT shared handles (`OpenSharedHandle`), and `IDXGIKeyedMutex` synchronization stalls.
 
-### Asynchronous `1-In -> 2-Timed-Out` Scheduler vs. Spatial Upscalers
-Existing open-source window scalers such as `Blinue/Magpie` (`GPL-3.0`) are architected around synchronous `1-frame-in -> 1-frame-out` spatial shader graphs alongside heavy WinUI 3 and VS 2022 SDK dependencies. Real-time frame generation requires:
-- A temporal 3-frame GPU ring buffer (`F_{t-2}`, `F_{t-1}`, `F_t`) decoupled from frame arrival.
-- A sub-millisecond dual-deadline presentation thread pacing `Mid(N-1, N)` and `Frame N` onto a waitable flip swapchain.
+### Asynchronous `N -> M Hz` Continuous-Phase Scheduler vs. Spatial Upscalers
+Existing open-source window scalers such as `Blinue/Magpie` (`GPL-3.0`) are architected around synchronous `1-frame-in -> 1-frame-out` spatial shader graphs alongside heavy WinUI 3 and VS 2022 SDK dependencies. Real-time frame generation for `120`, `144`, `165`, or `240 Hz` monitors requires:
+- A temporal 3-frame GPU ring buffer (`F_{t-2}`, `F_{t-1}`, `F_t`) decoupling **per-input-pair analysis** (`Pass 0..3`, run once per `WGC` arrival) from **per-output-tick synthesis** (`Pass 4`, run once per output deadline at arbitrary phase `alpha in [0, 1]`).
+- A sub-millisecond continuous-phase presentation thread pacing fractional deadlines onto a waitable flip swapchain.
 - Permissive `MIT` licensing and a lean (~3,000 LOC) standalone C++20 + CMake codebase that compiles cleanly against Windows 10 SDK `10.0.19041.0+` using explicit COM interface GUIDs.
 
 ---
@@ -71,37 +71,43 @@ flowchart LR
     PACER --> SC["Waitable Flip SwapChain /<br/>DirectComposition Overlay"]
 ```
 
-### Causality & `60 -> 120 Hz` Dual-Present Timeline
-You cannot interpolate the midpoint frame `Mid(N-1, N)` between `Frame N-1` and `Frame N` until `Frame N` has actually been presented by the game and captured by `WGC`. This imposes an unavoidable `1-input-frame` (`16.67 ms` at `60 Hz`) algorithmic holdback on real `Frame N`:
+### Causality & Arbitrary Target Refresh-Rate Scheduling (`120 / 144 / 165 Hz`)
+You cannot interpolate between `Frame N-1` and `Frame N` at any phase `alpha in (0, 1)` until `Frame N` has actually been presented by the game and captured by `WGC`.
+
+For an arbitrary target rate `F_target` (`T_out = 1 / F_target`, normalized phase step `Delta_alpha = T_out / T_in`), a continuous virtual presentation clock `tau_k = tau_{k-1} + T_out` produces phases `alpha_k in (0, 1]` inside `[t_{n-1}, t_n]`:
+
+| Mode | Multiplier | `T_out` | Phase Step `Delta_alpha` | Emitted Phases Per Input Window |
+| :--- | :--- | :--- | :--- | :--- |
+| `60 -> 120 Hz` | `2.00x` | `8.33 ms` | `1 / 2` | `0.50, 1.00` (1 warp + 1 exact copy) |
+| `60 -> 144 Hz` | `2.40x` | `6.94 ms` | `5 / 12` | `5/12, 10/12 \| 3/12, 8/12 \| 1/12, 6/12, 11/12 \| ...` |
+| `60 -> 165 Hz` | `2.75x` | `6.06 ms` | `4 / 11` | `4/11, 8/11 \| 1/11, 5/11, 9/11 \| 2/11, 6/11, 10/11 \| 3/11, 7/11, 11/11` |
+
+Because an arbitrary phase such as `alpha = 1/12` depends on `Frame N`, no output tick inside `(t_{n-1}, t_n]` can be synthesized before `Frame N` arrives at `t_n`. Setting the wall-clock deadline to `d_k = t_n + alpha_k * T_in` guarantees strict causality (`d_k >= t_n` for every `alpha_k in [0, 1]`) and exact constant-velocity spacing `d_k - d_{k-1} = T_out` across every input window boundary (preventing `120-on-144 Hz` 3:2 beat judder). When `F_target / F_in` is an exact integer (such as `60 -> 120 Hz`), shifting the anchor by `0.5 * T_in` trims half a frame of holdback because no phase in `(0, 0.5)` exists:
 
 ```text
-Input Capture (WGC, T_in = 16.67 ms):
-  t = -16.67 ms : Frame N-1 arrives (buffered as F_{t-1})
-  t =   0.00 ms : Frame N   arrives (buffered as F_t)
-                    |
-                    +-> [0.00 .. <= 3.00 ms] Run Pass 0..4 on GPU -> Present Mid(N-1, N)
-                    |
-  t =  +8.33 ms : Dual-deadline timer fires (no compute) --------> Present buffered real Frame N
-                    |
-  t = +16.67 ms : Frame N+1 arrives (buffered as F_t, cycle repeats)
+60 -> 144 Hz (T_in = 16.67 ms, T_out = 6.94 ms, Delta_alpha = 5/12):
+  t =  0.00 ms : Frame 1 arrives -> Pass 0..3 once (~2.2 ms)
+    +-> +6.94 ms (alpha = 5/12)  : Pass 4 warp -> Present
+    +-> +13.89 ms (alpha = 10/12): Pass 4 warp -> Present
+  t = 16.67 ms : Frame 2 arrives -> Pass 0..3 once (~2.2 ms)
+    +-> +20.83 ms (alpha = 3/12) : Pass 4 warp -> Present  (6.94 ms after +13.89 ms)
+    +-> +27.78 ms (alpha = 8/12) : Pass 4 warp -> Present
 ```
 
-Uniform `8.33 ms` spacing (`T_out = T_in / 2`) matters more to perceived smoothness than peak throughput; alternating `3 ms` and `13.6 ms` present intervals reintroduce visible judder.
-
 ### Per-Pass GPU Time Budget (`2560x1440` on RTX 2080)
-Target while the game occupies `60-80%` GPU utilization: **`<= 3.0 ms` median (`P99 <= 4.0 ms`)**.
+Target while the game occupies `60-80%` GPU utilization: **`<= 3.0 ms` per-input-pair analysis (`Pass 0..3`) + `<= 0.65 ms` per output tick (`Pass 4`)**.
 
-| Pass | Shader / Backend | Input / Output Surfaces | RTX 2080 `1440p` Target |
-| :--- | :--- | :--- | :--- |
-| Copy / Color Prep | `ID3D11DeviceContext::CopyResource` | WGC `B8G8R8A8_UNORM` -> Ring Slot | `<= 0.10 ms` |
-| Pass 0 | `pyramid_cut.hlsl` | 4-level `R16_FLOAT` luma mips + 64-bin cut flag | `<= 0.25 ms` |
-| Pass 1A (Universal) | `flow_pyramid.hlsl` | Coarse-to-fine `R16G16_FLOAT` fwd & bwd flow (`1/4` res) | `<= 1.45 ms` |
-| Pass 1B (Optional) | `nvof_backend.cpp` (`NVOFA`) | `4x4` `S10.5` `NVOFA` vectors -> `R16G16_FLOAT` | `<= 0.80 ms` (dedicated ASIC) |
-| Pass 2 | `disocclusion.hlsl` | Forward-backward consistency -> `(w_prev, w_curr)` (`R8G8_UNORM`) | `<= 0.20 ms` |
-| Pass 3 | `hud_mask.hlsl` | 3-frame stationarity + Sobel edge -> `R8_UNORM` dilated mask | `<= 0.25 ms` |
-| Pass 4 | `warp_composite.hlsl` | Catmull-Rom bidirectional warp + HUD composite -> Backbuffer | `<= 0.65 ms` |
-| **Total (HLSL)** | Universal open baseline | Full `Pass 0..4` compute | **`<= 2.90 ms`** |
-| **Total (NVOFA)** | RTX 2080+ hybrid | Offloaded flow + HLSL `Pass 0, 2, 3, 4` | **`<= 2.25 ms`** |
+| Pass | Frequency | Shader / Backend | Input / Output Surfaces | RTX 2080 `1440p` Target |
+| :--- | :--- | :--- | :--- | :--- |
+| Copy / Color Prep | `1x / T_in` | `ID3D11DeviceContext::CopyResource` | WGC `B8G8R8A8_UNORM` -> Ring Slot | `<= 0.10 ms` |
+| Pass 0 | `1x / T_in` | `pyramid_cut.hlsl` | 4-level `R16_FLOAT` luma mips + 64-bin cut flag | `<= 0.25 ms` |
+| Pass 1A (Universal) | `1x / T_in` | `flow_pyramid.hlsl` | Coarse-to-fine `R16G16_FLOAT` bidirectional flow (`1/4` res) | `<= 1.45 ms` |
+| Pass 1B (Optional) | `1x / T_in` | `nvof_backend.cpp` (`NVOFA`) | `4x4` `S10.5` `NVOFA` vectors -> `R16G16_FLOAT` | `<= 0.80 ms` (dedicated ASIC) |
+| Pass 2 | `1x / T_in` | `disocclusion.hlsl` | Flow divergence + match asymmetry -> `(c_prev, c_curr)` (`R8G8_UNORM`) | `<= 0.20 ms` |
+| Pass 3 | `1x / T_in` | `hud_mask.hlsl` | 3-frame stationarity + Sobel edge -> `R8_UNORM` dilated mask | `<= 0.25 ms` |
+| Pass 4 | `F_target / F_in` | `warp_composite.hlsl` | Phase-`alpha` bicubic warp + HUD composite -> Backbuffer | `<= 0.65 ms` / tick |
+| **Per-Cycle Total (`120 Hz`)** | `1` analysis + `1` warp + `1` copy | HLSL / `NVOFA` | Full `60 -> 120 Hz` `16.67 ms` cycle | **`<= 2.90 ms` / `<= 2.25 ms`** |
+| **Per-Cycle Total (`144 / 165 Hz`)** | `1` analysis + `2-3` warps | HLSL / `NVOFA` | Full `60 -> 144 / 165 Hz` `16.67 ms` cycle | **`<= 4.20 ms` / `<= 3.55 ms`** |
 
 ---
 
@@ -148,9 +154,9 @@ All shader passes share identical texture contracts so `Pass 1A` and `Pass 1B` a
     2. Checks local spatial edge strength (Sobel gradient magnitude `|grad(F_t)| > tau_edge`) paired with non-zero motion vectors in an outer neighborhood ring (distinguishing crisp static HUD text from flat stationary sky/walls).
     3. Applies a morphological dilation pass (`R8_UNORM` `hud_alpha`) to cover sub-pixel font anti-aliasing fringes.
 
-- **`Pass 4: Occlusion-Aware Warp & Composite (shaders/warp_composite.hlsl)`**
-  - If `cut_detected == 1`: copies `F_t` verbatim.
-  - Otherwise: performs Catmull-Rom bicubic sampling of `F_{t-1}` at `x - 0.5 * v_fwd` and `F_t` at `x + 0.5 * v_bwd`, blends using `(w_prev, w_curr)`, and composites unwarped `F_t` over pixels marked by `hud_alpha`.
+- **`Pass 4: Phase-Generalized Occlusion-Aware Warp & Composite (shaders/warp_composite.hlsl)`**
+  - Fast paths: if `cut_detected == 1` or `alpha >= 0.999`, copies `F_t` verbatim; if `alpha <= 0.001`, copies `F_{t-1}` verbatim.
+  - Otherwise samples `F_{t-1}` at `x - alpha * v(x)` and `F_t` at `x + (1.0 - alpha) * v(x)` using Catmull-Rom bicubic filtering, blends with phase-and-occlusion weights `((1.0 - alpha) * c_prev, alpha * c_curr)`, and composites nearest-in-time unwarped HUD pixels (`F_{t-1}` when `alpha < 0.5`, `F_t` when `alpha >= 0.5`) via `hud_alpha`.
 
 ### 4.3 Click-Through Overlay & Window Lifecycle (`src/overlay/`)
 - **Window Styles:** Unpackaged Win32 `WS_POPUP` window created with:
@@ -165,12 +171,19 @@ All shader passes share identical texture contracts so `Pass 1A` and `Pass 1B` a
   - Exits immediately when the target window closes or when the global panic hotkey (`Ctrl+Shift+F12`) is pressed.
 
 ### 4.4 High-Precision Frame Pacer (`src/pacing/`)
-- **Input Period Estimation:** Maintains a rolling median/trimmed estimator of `T_in` from `WGC` `SystemRelativeTime` timestamps to handle `60 Hz` (`16.67 ms`), `45 Hz`, or `30 Hz` locks cleanly.
+- **Input Period Estimation:** Maintains a rolling robust estimator of `T_in` from `WGC` `SystemRelativeTime` timestamps to handle `60 Hz` (`16.67 ms`), `45 Hz`, `30 Hz`, or fluctuating VRR input streams cleanly.
+- **Continuous-Phase Deadline Queue:** Tracks fractional phase `alpha_k` across `T_out = 1 / F_target` (`120`, `144`, `165`, `240 Hz`, or any user-specified integer/fractional rate) so `Pass 0..3` runs once per input frame and `Pass 4` runs on demand at each output deadline.
 - **Two-Stage Hybrid Wait:**
-  - Schedules `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `200 us` before the `+0.5 * T_in` real-frame deadline (avoids polluting system-wide timer resolution via `timeBeginPeriod(1)`).
+  - Schedules `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `200 us` before each deadline (avoiding system-wide `timeBeginPeriod(1)` side effects).
   - Bridges the final `200 us` via `QueryPerformanceCounter` + `_mm_pause()` spin-wait for `< 0.1 ms` present jitter.
 - **Overload & Stall Guard:**
   - If input capture stalls (`dt > 2.0 * T_in`, such as loading screens or shader compilation hitches) or GPU compute exceeds `0.75 * T_out`, the pacer automatically drops synthetic frame insertion and presents `F_t` directly until cadence stabilizes, preventing runaway latency buildup.
+
+### 4.5 G-Sync & FreeSync (VRR) Compatibility (`M5` / Post-MVP)
+Making external overlays play nicely with hardware Variable Refresh Rate (G-Sync / FreeSync) requires careful DWM swapchain management after the core fixed-rate pipeline is stable:
+- **Independent Flip & Tearing Support:** Probe `IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)`, create the borderless full-monitor `DXGI_SWAP_EFFECT_FLIP_DISCARD` swapchain with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, and call `Present(0, DXGI_PRESENT_ALLOW_TEARING)` so DWM promotes the overlay to Independent Flip (`DirectFlip`) and lets G-Sync/FreeSync sync to our paced output cadence instead of snapping to discrete VSync divisors.
+- **VRR Reflex Ceiling Clamp:** When VRR mode is enabled, clamp `F_target <= F_display_max - 3 Hz` (for example `141 FPS` on a `144 Hz` monitor or `162 FPS` on a `165 Hz` monitor) so output frames never hit the display's VSync ceiling and stay continuously inside the G-Sync/FreeSync engagement window.
+- **Dynamic Input-FPS Tracking:** Update `Delta_alpha = T_out / T_in_hat` continuously via an outlier-clamped rolling window when the underlying game's framerate varies inside the VRR range.
 
 ---
 
@@ -240,7 +253,7 @@ Runs on either the local hardware GPU or headless Microsoft `WARP` (`D3D_DRIVER_
 | :--- | :--- | :--- |
 | **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` shader compiler, `WARP` headless test runner | `ctest` builds and runs `WARP` compute smoke test in `< 5 s` |
 | **M1** | `WGC` `CreateForWindow` -> `DirectComposition` click-through `60 Hz` zero-copy passthrough + `SetWinEventHook` + `Ctrl+Shift+F12` | Zero-copy passthrough tracks target window, hides on `Alt+Tab`, `0` handles to game PID |
-| **M2** | Rolling `T_in` estimator + dual-deadline `1 -> 2` pacer (`CreateWaitableTimerExW` + waitable swapchain) with placeholder `50/50` blend | `PresentMon` `MsBetweenPresents` centered at `8.33 ms` with `P95` jitter `< 1.0 ms` |
-| **M3** | Universal HLSL `cs_5_0` pipeline (`Pass 0, 1A, 2, 3, 4`) + `ofg-bench` CLI | Passes all Tier 1 `ctest` gates + Tier 2 `<= 2.90 ms` `1440p` GPU budget |
-| **M4** | Optional dynamic `nvofapi64.dll` (`NVOFA`) backend + A/B comparison in `ofg-bench` | Matches or exceeds `HLSL` quality on `120 FPS` clips at `<= 2.25 ms` total GPU time on RTX 2080 |
-| **M5** | Tray/CLI launcher, per-window JSON profiles, optional compact frame-time HUD, GitHub Actions CI + release builds | Automated `WARP` CI green on every push; clean reproducible `.exe` release |
+| **M2** | Rolling `T_in` estimator + continuous-phase `N -> M Hz` pacer (`120 / 144 / 165 Hz` via `CreateWaitableTimerExW` + waitable swapchain) | `PresentMon` `MsBetweenPresents` centered at `T_out` (`8.33 / 6.94 / 6.06 ms`) with `P95` jitter `< 1.0 ms` |
+| **M3** | Universal HLSL `cs_5_0` pipeline (`Pass 0, 1A, 2, 3, 4`) + `ofg-bench` CLI | Passes all Tier 1 `ctest` gates + Tier 2 `1440p` GPU budget |
+| **M4** | Optional dynamic `nvofapi64.dll` (`NVOFA`) backend + A/B comparison in `ofg-bench` | Matches or exceeds `HLSL` quality on `120 FPS` clips at `<= 2.25 ms` (`120 Hz`) on RTX 2080 |
+| **M5** | G-Sync / FreeSync VRR mode (`ALLOW_TEARING` Independent Flip + `-3 Hz` clamp), tray/CLI profiles, GitHub Actions CI + release builds | VRR indicator stays locked at `141 / 162 FPS`; automated `WARP` CI green on every push |
