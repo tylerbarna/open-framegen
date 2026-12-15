@@ -1,0 +1,133 @@
+#pragma once
+
+#include "core/config.h"
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ofg {
+
+struct PassTimingsMs {
+    double copy_ms = 0.0;
+    double pass0_pyramid_cut_ms = 0.0;
+    double pass1_flow_ms = 0.0;
+    double pass2_disocclusion_ms = 0.0;
+    double pass3_hud_mask_ms = 0.0;
+    double pass4_warp_ms = 0.0;
+
+    double analysis_total_ms() const {
+        return copy_ms + pass0_pyramid_cut_ms + pass1_flow_ms + pass2_disocclusion_ms + pass3_hud_mask_ms;
+    }
+};
+
+class FrameInterpolator {
+public:
+    FrameInterpolator(
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        const ShaderParamsConfig& shader_cfg = {},
+        const std::wstring& shader_dir = {});
+
+    void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
+    void set_profiling_enabled(bool enabled) { profiling_enabled_ = enabled; }
+
+    // Pushes a new input frame into the 3-frame ring buffer and runs Pass 0..3 once when >= 2 frames exist.
+    void push_frame(ID3D11Texture2D* input_frame);
+
+    // Runs Pass 4 for arbitrary continuous phase alpha in [0.0, 1.0] into out_rgba8 (DXGI_FORMAT_R8G8B8A8_UNORM).
+    void render_phase(float alpha, ID3D11Texture2D* out_rgba8);
+
+    // Helper factories & test/benchmark readback helpers (never called in real-time render loop).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM) const;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> create_output_texture(uint32_t width, uint32_t height) const;
+    void upload_rgba8(ID3D11Texture2D* tex, const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height) const;
+    std::vector<uint8_t> download_rgba8(ID3D11Texture2D* tex, uint32_t width, uint32_t height) const;
+    std::vector<float> download_flow_rg32f(uint32_t* out_w = nullptr, uint32_t* out_h = nullptr) const;
+    std::vector<uint8_t> download_hud_mask_r8() const;
+    uint32_t read_cut_flag() const;
+
+    const PassTimingsMs& last_timings() const { return last_timings_; }
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
+    uint64_t frame_count() const { return frame_count_; }
+
+private:
+    struct alignas(16) FrameParamsCB {
+        uint32_t full_size[2];
+        uint32_t src_level_size[2];
+        uint32_t dst_level_size[2];
+        uint32_t pyramid_level;
+        float alpha;
+        float cut_mad_thresh;
+        float occ_thresh;
+        float hud_diff_thresh;
+        float hud_edge_thresh;
+    };
+    static_assert(sizeof(FrameParamsCB) == 48, "FrameParamsCB must be 16-byte aligned (48 bytes)");
+
+    struct TexView {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+
+    TexView create_tex2d(uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bind_flags) const;
+    void update_cb(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t level, float alpha);
+    void dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h);
+    void clear_cs_bindings();
+    void stamp(int idx);
+    double elapsed_ms(int start_idx, int end_idx, uint64_t freq) const;
+
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    ShaderParamsConfig cfg_{};
+
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    DXGI_FORMAT input_format_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uint64_t frame_count_ = 0;
+    bool profiling_enabled_ = false;
+    PassTimingsMs last_timings_{};
+
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cbuffer_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_;
+
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_luma_half_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_downsample_2x_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_scene_cut_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_median_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_disocclusion_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
+
+    // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)
+    TexView ring_[3];
+    TexView luma_pyr_[2][4]; // levels 0..3 -> 1/2, 1/4, 1/8, 1/16
+
+    // Motion & mask buffers
+    TexView flow_l3_;     // 1/16
+    TexView flow_l2_;     // 1/8
+    TexView flow_l1_;     // 1/4 raw
+    TexView flow_final_;  // 1/4 median-filtered
+    TexView occ_conf_;    // 1/4 (c_prev, c_curr)
+    TexView hud_seed_;    // full res
+    TexView hud_mask_;    // full res dilated
+
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_buf_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cut_flag_uav_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cut_flag_srv_;
+
+    // Optional GPU timestamp queries (indices 0..6)
+    Microsoft::WRL::ComPtr<ID3D11Query> ts_disjoint_;
+    Microsoft::WRL::ComPtr<ID3D11Query> ts_queries_[7];
+};
+
+} // namespace ofg
