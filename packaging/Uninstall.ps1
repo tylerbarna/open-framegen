@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "SilentlyContinue"
 Write-Host "Uninstalling OpenFrameGen from $InstallDir..."
 
-foreach ($p in @("OpenFrameGen", "open-framegen")) {
+foreach ($p in @("OpenFrameGen", "open-framegen", "ofg-bench")) {
     Get-Process -Name $p | Stop-Process -Force
 }
 Start-Sleep -Milliseconds 300
@@ -37,7 +37,8 @@ if ($RemoveSettings) {
 
 if (Test-Path $InstallDir) {
     # Defer directory deletion if Uninstall.ps1 itself is inside $InstallDir
-    $Cmd = "Start-Sleep -Milliseconds 700; Remove-Item -LiteralPath '$InstallDir' -Recurse -Force -ErrorAction SilentlyContinue"
+    $EscDir = $InstallDir.Replace("'", "''")
+    $Cmd = "Start-Sleep -Milliseconds 700; Remove-Item -LiteralPath '$EscDir' -Recurse -Force -ErrorAction SilentlyContinue"
     Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-Command", $Cmd)
 }
 

@@ -239,6 +239,7 @@ struct DxgiDupCapture::Impl {
         uint64_t arrival_qpc_us = 0;
     };
 
+    ID3D11Device* consumer_device = nullptr;
     HWND target_hwnd = nullptr;
     HMONITOR target_mon = nullptr;
     RECT mon_rect{};
@@ -246,6 +247,8 @@ struct DxgiDupCapture::Impl {
 
     bool using_shared_device = false;
     bool cross_adapter_sharing = false;
+    LUID dup_adapter_luid{};
+    bool has_dup_adapter_luid = false;
     Microsoft::WRL::ComPtr<ID3D11Device> dup_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> dup_context;
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
@@ -267,12 +270,115 @@ struct DxgiDupCapture::Impl {
         return blit_pipeline.init(dup_device.Get());
     }
 
+    static bool adapter_owns_monitor(IDXGIAdapter* ad, HMONITOR mon) {
+        if (!ad || !mon) return false;
+        for (UINT i = 0;; ++i) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> out;
+            if (ad->EnumOutputs(i, &out) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od{};
+            if (SUCCEEDED(out->GetDesc(&od)) && od.Monitor == mon) return true;
+        }
+        return false;
+    }
+
+    bool ensure_dup_device_for_monitor(HMONITOR cur_mon, bool throw_on_fail) {
+        if (!consumer_device) return false;
+
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+        HRESULT hr = consumer_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev));
+        if (FAILED(hr) || !dxgi_dev) {
+            if (throw_on_fail) throw_if_failed(hr, "QueryInterface(IDXGIDevice) failed");
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IDXGIAdapter> dev_adapter;
+        hr = dxgi_dev->GetAdapter(&dev_adapter);
+        if (FAILED(hr) || !dev_adapter) {
+            if (throw_on_fail) throw_if_failed(hr, "GetAdapter failed");
+            return false;
+        }
+        DXGI_ADAPTER_DESC dev_ad_desc{};
+        dev_adapter->GetDesc(&dev_ad_desc);
+
+        Microsoft::WRL::ComPtr<IDXGIAdapter> target_adapter = dev_adapter;
+        bool is_cross = false;
+        if (cur_mon && !adapter_owns_monitor(dev_adapter.Get(), cur_mon)) {
+            Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
+            if (SUCCEEDED(dev_adapter->GetParent(IID_PPV_ARGS(&fac))) && fac) {
+                for (UINT aidx = 0;; ++aidx) {
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+                    if (fac->EnumAdapters1(aidx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                    if (adapter_owns_monitor(cand.Get(), cur_mon)) {
+                        target_adapter = cand;
+                        DXGI_ADAPTER_DESC cand_desc{};
+                        cand->GetDesc(&cand_desc);
+                        is_cross = (cand_desc.AdapterLuid.LowPart != dev_ad_desc.AdapterLuid.LowPart ||
+                                    cand_desc.AdapterLuid.HighPart != dev_ad_desc.AdapterLuid.HighPart);
+                        break;
+                    }
+                }
+            }
+        }
+
+        DXGI_ADAPTER_DESC target_ad_desc{};
+        target_adapter->GetDesc(&target_ad_desc);
+        if (dup_device && dup_context && has_dup_adapter_luid &&
+            dup_adapter_luid.LowPart == target_ad_desc.AdapterLuid.LowPart &&
+            dup_adapter_luid.HighPart == target_ad_desc.AdapterLuid.HighPart) {
+            return true;
+        }
+
+        dupl.Reset();
+        output1.Reset();
+        blit_pipeline.reset();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            reset_slots();
+        }
+        dup_context.Reset();
+        dup_device.Reset();
+        has_dup_adapter_luid = false;
+
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        HRESULT dup_hr = D3D11CreateDevice(
+            target_adapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels,
+            static_cast<UINT>(std::size(levels)),
+            D3D11_SDK_VERSION,
+            &dup_device,
+            nullptr,
+            &dup_context);
+        if (SUCCEEDED(dup_hr) && dup_device && dup_context) {
+            using_shared_device = true;
+            cross_adapter_sharing = is_cross;
+        } else if (!is_cross) {
+            using_shared_device = false;
+            cross_adapter_sharing = false;
+            dup_device = consumer_device;
+            consumer_device->GetImmediateContext(&dup_context);
+        } else {
+            if (throw_on_fail) throw_if_failed(dup_hr, "D3D11CreateDevice failed for monitor adapter");
+            return false;
+        }
+
+        dup_adapter_luid = target_ad_desc.AdapterLuid;
+        has_dup_adapter_luid = true;
+        init_blit_pipeline();
+        return true;
+    }
+
     bool rebind_output() {
         dupl.Reset();
         output1.Reset();
-        if (!dup_device || !target_hwnd) return false;
+        if (!target_hwnd) return false;
 
         HMONITOR cur_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!ensure_dup_device_for_monitor(cur_mon, false) || !dup_device) {
+            return false;
+        }
+
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
         if (FAILED(dup_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) {
             return false;
@@ -364,79 +470,15 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
         throw std::runtime_error("Invalid device or target HWND for DXGI OutputDuplication");
     }
 
+    impl_->consumer_device = device_;
     impl_->target_hwnd = target_hwnd;
 
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
-    throw_if_failed(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
-
-    Microsoft::WRL::ComPtr<IDXGIAdapter> dev_adapter;
-    throw_if_failed(dxgi_dev->GetAdapter(&dev_adapter), "GetAdapter failed");
-    DXGI_ADAPTER_DESC dev_ad_desc{};
-    dev_adapter->GetDesc(&dev_ad_desc);
-
-    // Find the adapter owning the target monitor (supports Optimus/hybrid laptops where display is on iGPU)
-    Microsoft::WRL::ComPtr<IDXGIAdapter> dup_adapter = dev_adapter;
-    bool is_cross_adapter = false;
     const HMONITOR cur_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
-    if (cur_mon) {
-        auto adapter_owns_monitor = [](IDXGIAdapter* ad, HMONITOR mon) -> bool {
-            if (!ad) return false;
-            for (UINT i = 0;; ++i) {
-                Microsoft::WRL::ComPtr<IDXGIOutput> out;
-                if (ad->EnumOutputs(i, &out) == DXGI_ERROR_NOT_FOUND) break;
-                DXGI_OUTPUT_DESC od{};
-                if (SUCCEEDED(out->GetDesc(&od)) && od.Monitor == mon) return true;
-            }
-            return false;
-        };
-
-        if (!adapter_owns_monitor(dev_adapter.Get(), cur_mon)) {
-            Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
-            if (SUCCEEDED(dev_adapter->GetParent(IID_PPV_ARGS(&fac))) && fac) {
-                for (UINT aidx = 0;; ++aidx) {
-                    Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
-                    if (fac->EnumAdapters1(aidx, &cand) == DXGI_ERROR_NOT_FOUND) break;
-                    if (adapter_owns_monitor(cand.Get(), cur_mon)) {
-                        dup_adapter = cand;
-                        DXGI_ADAPTER_DESC cand_desc{};
-                        cand->GetDesc(&cand_desc);
-                        is_cross_adapter = (cand_desc.AdapterLuid.LowPart != dev_ad_desc.AdapterLuid.LowPart ||
-                                            cand_desc.AdapterLuid.HighPart != dev_ad_desc.AdapterLuid.HighPart);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    HRESULT dup_hr = D3D11CreateDevice(
-        dup_adapter.Get(),
-        D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        levels,
-        static_cast<UINT>(std::size(levels)),
-        D3D11_SDK_VERSION,
-        &impl_->dup_device,
-        nullptr,
-        &impl_->dup_context);
-    if (SUCCEEDED(dup_hr) && impl_->dup_device && impl_->dup_context) {
-        impl_->using_shared_device = true;
-        impl_->cross_adapter_sharing = is_cross_adapter;
-    } else if (!is_cross_adapter) {
-        impl_->using_shared_device = false;
-        impl_->cross_adapter_sharing = false;
-        impl_->dup_device = device_;
-        device_->GetImmediateContext(&impl_->dup_context);
-    } else {
-        throw_if_failed(dup_hr, "D3D11CreateDevice failed for monitor adapter");
-    }
+    impl_->ensure_dup_device_for_monitor(cur_mon, true);
 
     if (!impl_->rebind_output()) {
         throw std::runtime_error("IDXGIOutput1::DuplicateOutput failed for target monitor");
     }
-    impl_->init_blit_pipeline();
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -797,6 +839,7 @@ void DxgiDupCapture::stop() {
     impl_->blit_pipeline.reset();
     impl_->dup_context.Reset();
     impl_->dup_device.Reset();
+    impl_->has_dup_adapter_luid = false;
     impl_->using_shared_device = false;
     impl_->cross_adapter_sharing = false;
 }

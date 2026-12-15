@@ -7,11 +7,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 $SourceDir = $PSScriptRoot
-$Version = "0.2.0"
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$SrcGuiExe = Join-Path $SourceDir "OpenFrameGen.exe"
+if (-not (Test-Path $SrcGuiExe)) {
+    throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"
+}
+$Version = (Get-Item $SrcGuiExe).VersionInfo.ProductVersion
+if (-not $Version) {
+    $Version = "0.2.0"
+}
 
 Write-Host "Installing OpenFrameGen v$Version to $InstallDir..."
 
-$StopProcs = @("OpenFrameGen", "open-framegen")
+$StopProcs = @("OpenFrameGen", "open-framegen", "ofg-bench")
 foreach ($p in $StopProcs) {
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }

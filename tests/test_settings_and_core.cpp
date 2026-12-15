@@ -242,7 +242,7 @@ int main() {
         ASSERT_TRUE(b1 <= 2 && g1 >= 124 && g1 <= 132 && r1 >= 253 && a1 == 255, "R10G10B10A2_UNORM converted pixel values");
     }
 
-    // 7. Hardware adapter enumeration & vendor classification
+    // 7. Hardware adapter enumeration, vendor classification & explicit adapter error handling
     {
         auto adapters = ofg::enumerate_hardware_adapters();
         ASSERT_TRUE(std::string(ofg::vendor_name_from_id(0x10DEu)) == "NVIDIA", "NVIDIA vendor name");
@@ -251,6 +251,22 @@ int main() {
         for (const auto& ad : adapters) {
             ASSERT_TRUE(!ad.description.empty(), "adapter description non-empty");
         }
+
+        bool idx_threw = false;
+        try {
+            ofg::D3D11Context bad_idx(false, 999, {});
+        } catch (const std::runtime_error&) {
+            idx_threw = true;
+        }
+        ASSERT_TRUE(idx_threw, "explicit invalid adapter_index throws");
+
+        bool filter_threw = false;
+        try {
+            ofg::D3D11Context bad_filter(false, -1, "__nonexistent_adapter_name__");
+        } catch (const std::runtime_error&) {
+            filter_threw = true;
+        }
+        ASSERT_TRUE(filter_threw, "explicit unmatched adapter_filter throws");
     }
 
     std::cout << "test_settings_and_core passed\n";

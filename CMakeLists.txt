@@ -109,7 +109,7 @@ target_include_directories(ofg_core
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvof"
 )
-target_compile_options(ofg_core PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(ofg_core PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_compile_definitions(ofg_core PUBLIC
     OFG_SHADER_DIR_STR="${OFG_SHADER_BIN_DIR}"
 )
@@ -130,7 +130,7 @@ add_executable(open-framegen
     src/app/live_session.cpp
     src/app/user_settings.cpp
 )
-target_compile_options(open-framegen PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(open-framegen PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(open-framegen PRIVATE ofg_core)
 
 add_executable(OpenFrameGen WIN32
@@ -140,29 +140,29 @@ add_executable(OpenFrameGen WIN32
     src/app/user_settings.cpp
     resources/open_framegen.rc
 )
-target_compile_options(OpenFrameGen PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(OpenFrameGen PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32 gdiplus uxtheme)
 
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
-target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(ofg-bench PRIVATE ofg_core windowscodecs)
 
 add_executable(ofg-test-target tools/ofg_test_target/main.cpp)
-target_compile_options(ofg-test-target PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(ofg-test-target PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(ofg-test-target PRIVATE d3d11 dxgi user32)
 
 enable_testing()
 
 function(ofg_add_gpu_test target_name src_file)
     add_executable("${target_name}" "${src_file}")
-    target_compile_options("${target_name}" PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options("${target_name}" PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_libraries("${target_name}" PRIVATE ofg_core)
     add_test(NAME "${target_name}" COMMAND "${target_name}")
     add_test(NAME "${target_name}_warp" COMMAND "${target_name}" --warp)
 endfunction()
 
 add_executable(test_pacer_math tests/test_pacer_math.cpp)
-target_compile_options(test_pacer_math PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(test_pacer_math PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(test_pacer_math PRIVATE ofg_core)
 add_test(NAME test_pacer_math COMMAND test_pacer_math)
 
@@ -170,7 +170,7 @@ add_executable(test_settings_and_core
     tests/test_settings_and_core.cpp
     src/app/user_settings.cpp
 )
-target_compile_options(test_settings_and_core PRIVATE /W4 /permissive- /EHsc)
+target_compile_options(test_settings_and_core PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(test_settings_and_core PRIVATE ofg_core)
 add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
 

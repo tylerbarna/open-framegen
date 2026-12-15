@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 
 namespace ofg {
 
@@ -158,6 +159,9 @@ D3D11Context::D3D11Context(
                     chosen_adapter = ad;
                 }
             }
+            if (!chosen_adapter) {
+                throw std::runtime_error("Requested DXGI adapter index not found or is a software adapter: " + std::to_string(adapter_index));
+            }
         }
         if (!chosen_adapter && !adapter_filter.empty()) {
             const std::string needle = str_to_lower_ascii(adapter_filter);
@@ -173,6 +177,9 @@ D3D11Context::D3D11Context(
                         break;
                     }
                 }
+            }
+            if (!chosen_adapter) {
+                throw std::runtime_error("No hardware DXGI adapter matched filter: " + adapter_filter);
             }
         }
         if (!chosen_adapter && adapter_index < 0 && adapter_filter.empty()) {

@@ -200,15 +200,29 @@ bool query_system_prefers_dark() {
     return true;
 }
 
-void enable_uxtheme_dark_mode_app() {
-    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+void set_uxtheme_app_mode(bool dark) {
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux) {
+        ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     if (!ux) return;
     using FnSetPreferredAppMode = int(WINAPI*)(int);
     auto fn = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
     if (fn) {
-        fn(2); // AllowDark
+        // 1 = AllowDark, 3 = ForceLight
+        fn(dark ? 1 : 3);
     }
-    FreeLibrary(ux);
+}
+
+void allow_dark_mode_for_window(HWND w, bool dark) {
+    if (!w) return;
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux) return;
+    using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
+    auto fn = reinterpret_cast<FnAllowDarkModeForWindow>(GetProcAddress(ux, MAKEINTRESOURCEA(133)));
+    if (fn) {
+        fn(w, dark ? TRUE : FALSE);
+    }
 }
 
 Gdiplus::Color gp_color(COLORREF c, BYTE alpha = 255) {
@@ -298,7 +312,12 @@ struct GuiState {
     HBRUSH brush_canvas = nullptr;
     HBRUSH brush_card = nullptr;
     HBRUSH brush_input = nullptr;
+    HBRUSH brush_pill = nullptr;
     UINT current_dpi = 96;
+    int hdr_badge_x = 194;
+    int hdr_badge_w = 48;
+    int hdr_pill_x = 252;
+    int hdr_pill_w = 312;
 
     HWND lbl_header = nullptr;
     HWND cmb_windows = nullptr;
@@ -390,18 +409,142 @@ LRESULT CALLBACK owner_btn_subclass_proc(
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+LRESULT CALLBACK combo_border_subclass_proc(
+    HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR ref_data) {
+    auto* st = reinterpret_cast<GuiState*>(ref_data);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, combo_border_subclass_proc, uid);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    LRESULT lr = DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_PAINT && st) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        if (rc.right > 4 && rc.bottom > 4) {
+            HDC hdc = GetDC(hwnd);
+            if (hdc) {
+                const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+                const bool focused = (GetFocus() == hwnd);
+                COLORREF border_col = focused ? st->theme.btn_pri_bg : st->theme.border_input;
+                if (!enabled) {
+                    border_col = st->theme.border_card;
+                }
+
+                if (st->theme.dark) {
+                    COMBOBOXINFO cbi{sizeof(cbi)};
+                    if (GetComboBoxInfo(hwnd, &cbi) &&
+                        cbi.rcButton.right > cbi.rcButton.left &&
+                        cbi.rcButton.bottom > cbi.rcButton.top) {
+                        RECT btn_rc = cbi.rcButton;
+                        btn_rc.left = std::max<LONG>(2, btn_rc.left);
+                        btn_rc.top = 2;
+                        btn_rc.right = std::min<LONG>(rc.right - 2, btn_rc.right);
+                        btn_rc.bottom = rc.bottom - 2;
+                        HBRUSH btn_br = CreateSolidBrush(enabled ? st->theme.btn_sec_bg : st->theme.bg_card);
+                        FillRect(hdc, &btn_rc, btn_br);
+                        DeleteObject(btn_br);
+
+                        Gdiplus::Graphics g(hdc);
+                        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                        const float cx = 0.5f * static_cast<float>(btn_rc.left + btn_rc.right);
+                        const float cy = 0.5f * static_cast<float>(btn_rc.top + btn_rc.bottom);
+                        const float d = static_cast<float>(scaled_for_dpi(st->current_dpi, 3));
+                        Gdiplus::Pen chev_pen(
+                            gp_color(enabled ? st->theme.text_primary : st->theme.text_muted),
+                            1.4f);
+                        chev_pen.SetStartCap(Gdiplus::LineCapRound);
+                        chev_pen.SetEndCap(Gdiplus::LineCapRound);
+                        chev_pen.SetLineJoin(Gdiplus::LineJoinRound);
+                        Gdiplus::PointF pts[3] = {
+                            {cx - d, cy - d * 0.45f},
+                            {cx, cy + d * 0.55f},
+                            {cx + d, cy - d * 0.45f}
+                        };
+                        g.DrawLines(&chev_pen, pts, 3);
+                    }
+                }
+
+                HPEN outer_pen = CreatePen(PS_SOLID, 1, st->theme.bg_card);
+                HPEN inner_pen = CreatePen(PS_SOLID, 1, border_col);
+                HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+                HGDIOBJ old_pen = SelectObject(hdc, outer_pen);
+                Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+                SelectObject(hdc, inner_pen);
+                Rectangle(hdc, 1, 1, rc.right - 1, rc.bottom - 1);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                DeleteObject(outer_pen);
+                DeleteObject(inner_pen);
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+    }
+    return lr;
+}
+
 void refresh_brushes(GuiState* st) {
     if (st->brush_canvas) DeleteObject(st->brush_canvas);
     if (st->brush_card) DeleteObject(st->brush_card);
     if (st->brush_input) DeleteObject(st->brush_input);
+    if (st->brush_pill) DeleteObject(st->brush_pill);
     st->brush_canvas = CreateSolidBrush(st->theme.bg_canvas);
     st->brush_card = CreateSolidBrush(st->theme.bg_card);
     st->brush_input = CreateSolidBrush(st->theme.bg_input);
+    st->brush_pill = CreateSolidBrush(st->theme.pill_bg);
+}
+
+void compute_header_metrics(GuiState* st) {
+    if (!st->hwnd || !st->title_font || !st->small_font) return;
+    HDC hdc = GetDC(st->hwnd);
+    if (!hdc) return;
+
+    auto unscale = [&](int px) -> int {
+        const int d = static_cast<int>(st->current_dpi > 0 ? st->current_dpi : 96);
+        return MulDiv(px, 96, d);
+    };
+
+    HGDIOBJ old_f = SelectObject(hdc, st->title_font);
+    RECT trc{0, 0, 0, 0};
+    DrawTextW(hdc, L"OpenFrameGen", -1, &trc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    const int title_w_96 = unscale(trc.right - trc.left);
+
+    SelectObject(hdc, st->small_font);
+    std::wstring ver_w = L"v" + utf8_to_wide(OFG_VERSION_STRING);
+    RECT vrc{0, 0, 0, 0};
+    DrawTextW(hdc, ver_w.c_str(), -1, &vrc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    const int ver_w_96 = std::max(44, unscale(vrc.right - vrc.left) + 14);
+
+    SelectObject(hdc, old_f);
+    ReleaseDC(st->hwnd, hdc);
+
+    st->hdr_badge_x = 50 + title_w_96 + 10;
+    st->hdr_badge_w = ver_w_96;
+    st->hdr_pill_x = st->hdr_badge_x + st->hdr_badge_w + 10;
+    st->hdr_pill_w = std::max(140, 564 - st->hdr_pill_x);
+
+    for (auto& item : st->layout_items) {
+        if (item.hwnd == st->lbl_header) {
+            item.x = st->hdr_pill_x + 10;
+            item.y = 16;
+            item.w = std::max(120, st->hdr_pill_w - 20);
+            item.h = 22;
+            MoveWindow(
+                item.hwnd,
+                scaled_for_dpi(st->current_dpi, item.x),
+                scaled_for_dpi(st->current_dpi, item.y),
+                scaled_for_dpi(st->current_dpi, item.w),
+                scaled_for_dpi(st->current_dpi, item.h),
+                TRUE);
+            break;
+        }
+    }
 }
 
 void apply_theme_to_window_and_children(GuiState* st) {
     st->theme = make_palette(query_system_prefers_dark());
     refresh_brushes(st);
+    set_uxtheme_app_mode(st->theme.dark);
+    allow_dark_mode_for_window(st->hwnd, st->theme.dark);
 
     BOOL dark_val = st->theme.dark ? TRUE : FALSE;
     DwmSetWindowAttribute(st->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val, sizeof(dark_val));
@@ -413,10 +556,26 @@ void apply_theme_to_window_and_children(GuiState* st) {
     const wchar_t* cfd_theme = st->theme.dark ? L"DarkMode_CFD" : L"Explorer";
     const wchar_t* exp_theme = st->theme.dark ? L"DarkMode_Explorer" : L"Explorer";
     for (HWND cmb : {st->cmb_windows, st->cmb_profiles, st->cmb_fps, st->cmb_backend, st->cmb_quality, st->cmb_hud, st->cmb_adapter}) {
-        if (cmb) SetWindowTheme(cmb, cfd_theme, nullptr);
+        if (!cmb) continue;
+        allow_dark_mode_for_window(cmb, st->theme.dark);
+        SetWindowTheme(cmb, cfd_theme, nullptr);
+        SendMessageW(cmb, WM_THEMECHANGED, 0, 0);
+        COMBOBOXINFO cbi{sizeof(cbi)};
+        if (GetComboBoxInfo(cmb, &cbi)) {
+            if (cbi.hwndItem && cbi.hwndItem != cmb) {
+                allow_dark_mode_for_window(cbi.hwndItem, st->theme.dark);
+                SetWindowTheme(cbi.hwndItem, exp_theme, nullptr);
+            }
+            if (cbi.hwndList) {
+                allow_dark_mode_for_window(cbi.hwndList, st->theme.dark);
+                SetWindowTheme(cbi.hwndList, exp_theme, nullptr);
+            }
+        }
     }
     if (st->edt_filter) {
+        allow_dark_mode_for_window(st->edt_filter, st->theme.dark);
         SetWindowTheme(st->edt_filter, exp_theme, nullptr);
+        SendMessageW(st->edt_filter, WM_THEMECHANGED, 0, 0);
     }
     InvalidateRect(st->hwnd, nullptr, TRUE);
 }
@@ -460,6 +619,7 @@ void rebuild_fonts_and_relayout(GuiState* st, UINT dpi) {
     st->bold_font = new_bold;
     st->title_font = new_title;
     st->small_font = new_small;
+    compute_header_metrics(st);
     InvalidateRect(st->hwnd, nullptr, TRUE);
 }
 
@@ -625,6 +785,19 @@ void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
     if (s.hud_strength == "strong") SendMessageW(st->cmb_hud, CB_SETCURSEL, 1, 0);
     else if (s.hud_strength == "off") SendMessageW(st->cmb_hud, CB_SETCURSEL, 2, 0);
     else SendMessageW(st->cmb_hud, CB_SETCURSEL, 0, 0);
+
+    int ad_sel = 0;
+    if (!s.adapter.empty() && s.adapter != "auto") {
+        for (size_t i = 0; i < st->listed_adapters.size(); ++i) {
+            const std::string desc_u8 = wide_to_utf8(st->listed_adapters[i].description);
+            if (s.adapter == std::to_string(st->listed_adapters[i].index) ||
+                _stricmp(s.adapter.c_str(), desc_u8.c_str()) == 0) {
+                ad_sel = static_cast<int>(i + 1);
+                break;
+            }
+        }
+    }
+    SendMessageW(st->cmb_adapter, CB_SETCURSEL, static_cast<WPARAM>(ad_sel), 0);
 }
 
 ofg::LiveSessionOptions build_session_options(const ofg::UserSettings& s, HWND target_hwnd) {
@@ -694,16 +867,16 @@ void update_status_text(GuiState* st) {
         std::wstring backend = utf8_to_wide(st->controller.active_backend());
         std::wstring quality = utf8_to_wide(st->controller.active_quality());
         if (backend.empty()) backend = L"...";
-        oss << L"Active · " << backend;
+        oss << L"Active \u00B7 " << backend;
         if (!quality.empty()) oss << L" (" << quality << L")";
-        oss << L" · " << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz";
+        oss << L" \u00B7 " << std::fixed << std::setprecision(1) << st->controller.effective_target_hz.load() << L" Hz";
         if (st->controller.overlay_paused.load()) {
-            oss << L" · Paused (Alt+Tab / Minimized)";
+            oss << L" \u00B7 Paused (Alt+Tab / Minimized)";
             next_sev = StatusSeverity::Armed;
         } else {
-            oss << L" · Cap " << st->controller.captured_frames.load()
-                << L" · Pres " << st->controller.presented_frames.load()
-                << L" · " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
+            oss << L" \u00B7 Cap " << st->controller.captured_frames.load()
+                << L" \u00B7 Pres " << st->controller.presented_frames.load()
+                << L" \u00B7 " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
             next_sev = StatusSeverity::Active;
         }
         next_text = oss.str();
@@ -716,17 +889,17 @@ void update_status_text(GuiState* st) {
     } else {
         const auto s = read_settings_from_ui(st);
         if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
-            next_text = L"Armed · Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"";
+            next_text = L"Armed \u00B7 Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"";
             next_sev = StatusSeverity::Armed;
         } else if (!st->last_stats.exit_reason.empty()) {
             std::wostringstream oss;
             oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
-                << L") · Pres " << st->last_stats.presented_frames
-                << L" · P50 " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
+                << L") \u00B7 Pres " << st->last_stats.presented_frames
+                << L" \u00B7 P50 " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
             next_text = oss.str();
             next_sev = StatusSeverity::Idle;
         } else {
-            next_text = L"Idle · Select a running window, load a profile, or arm Auto-attach.";
+            next_text = L"Idle \u00B7 Select a running window, load a profile, or arm Auto-attach.";
             next_sev = StatusSeverity::Idle;
         }
     }
@@ -752,8 +925,9 @@ void init_hardware_header(GuiState* st) {
     try {
         int sel_idx = -1;
         std::string sel_filter;
-        if (!st->settings.adapter.empty() && st->settings.adapter != "auto") {
-            sel_filter = st->settings.adapter;
+        LRESULT a_idx = st->cmb_adapter ? SendMessageW(st->cmb_adapter, CB_GETCURSEL, 0, 0) : 0;
+        if (a_idx > 0 && static_cast<size_t>(a_idx - 1) < st->listed_adapters.size()) {
+            sel_idx = st->listed_adapters[static_cast<size_t>(a_idx - 1)].index;
         }
         ofg::D3D11Context ctx(false, sel_idx, sel_filter);
         const auto& info = ctx.adapter_info();
@@ -761,8 +935,8 @@ void init_hardware_header(GuiState* st) {
         std::wostringstream oss;
         oss << info.description
             << (info.is_uma ? L" (iGPU)" : L"")
-            << (nvof.hardware_available ? L"  ·  NVOFA" : L"  ·  HLSL Compute")
-            << (info.allow_tearing_supported ? L"  ·  VRR" : L"");
+            << (nvof.hardware_available ? L" \u00B7 NVOFA" : L" \u00B7 HLSL")
+            << (info.allow_tearing_supported ? L" \u00B7 VRR" : L"");
         st->hardware_summary = oss.str();
     } catch (...) {
         st->hardware_summary = L"Direct3D 11 Frame Generation Ready";
@@ -770,10 +944,10 @@ void init_hardware_header(GuiState* st) {
     SetWindowTextW(st->lbl_header, st->hardware_summary.c_str());
     if (st->hwnd) {
         RECT hdr_rc{
-            scaled_for_dpi(st->current_dpi, 210),
+            scaled_for_dpi(st->current_dpi, st->hdr_pill_x),
             scaled_for_dpi(st->current_dpi, 12),
-            scaled_for_dpi(st->current_dpi, 570),
-            scaled_for_dpi(st->current_dpi, 52)
+            scaled_for_dpi(st->current_dpi, st->hdr_pill_x + st->hdr_pill_w),
+            scaled_for_dpi(st->current_dpi, 44)
         };
         InvalidateRect(st->hwnd, &hdr_rc, FALSE);
     }
@@ -1062,39 +1236,45 @@ void paint_main_surface(GuiState* st, HDC hdc, const RECT& client) {
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, st->theme.text_primary);
     HGDIOBJ old_f = SelectObject(mem, st->title_font);
-    RECT title_rc{Si(50), Si(12), Si(205), Si(40)};
-    DrawTextW(mem, L"OpenFrameGen", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT title_rc{Si(50), Si(12), Si(st->hdr_badge_x - 6), Si(40)};
+    DrawTextW(mem, L"OpenFrameGen", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Subtle version badge
-    fill_rounded_rect(g, S(186), S(18), S(46), S(18), S(9), st->theme.pill_bg, st->theme.pill_border, 1.0f);
+    fill_rounded_rect(
+        g,
+        S(st->hdr_badge_x), S(18), S(st->hdr_badge_w), S(18), S(9),
+        st->theme.pill_bg, st->theme.pill_border, 1.0f);
     SelectObject(mem, st->small_font);
     SetTextColor(mem, st->theme.text_muted);
-    RECT ver_rc{Si(186), Si(18), Si(232), Si(36)};
+    RECT ver_rc{Si(st->hdr_badge_x), Si(18), Si(st->hdr_badge_x + st->hdr_badge_w), Si(36)};
     std::wstring ver_w = L"v" + utf8_to_wide(OFG_VERSION_STRING);
-    DrawTextW(mem, ver_w.c_str(), -1, &ver_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, ver_w.c_str(), -1, &ver_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Hardware capability pill background on top right
-    fill_rounded_rect(g, S(242), S(14), S(322), S(26), S(13), st->theme.pill_bg, st->theme.pill_border, 1.0f);
+    fill_rounded_rect(
+        g,
+        S(st->hdr_pill_x), S(14), S(st->hdr_pill_w), S(26), S(13),
+        st->theme.pill_bg, st->theme.pill_border, 1.0f);
 
     // Card 1: Target Application
     fill_rounded_rect(g, S(16), S(54), S(548), S(168), S(8), st->theme.bg_card, st->theme.border_card, 1.0f);
     SelectObject(mem, st->bold_font);
     SetTextColor(mem, st->theme.text_primary);
     RECT c1_hdr{Si(30), Si(64), Si(300), Si(84)};
-    DrawTextW(mem, L"Target Application", -1, &c1_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"Target Application", -1, &c1_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Rounded border around borderless Title Match edit
     fill_rounded_rect(g, S(118), S(124), S(430), S(26), S(5), st->theme.bg_input, st->theme.border_input, 1.0f);
 
-    // Card 2: Frame Generation & Hardware
+    // Card 2: Frame Generation & GPU
     fill_rounded_rect(g, S(16), S(234), S(548), S(212), S(8), st->theme.bg_card, st->theme.border_card, 1.0f);
     RECT c2_hdr{Si(30), Si(244), Si(320), Si(264)};
-    DrawTextW(mem, L"Frame Generation & GPU", -1, &c2_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"Frame Generation & GPU", -1, &c2_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Subtle divider inside Card 2 before toggles
     {
         Gdiplus::Pen div_pen(gp_color(st->theme.border_card), 1.0f);
-        g.DrawLine(&div_pen, S(30), S(366), S(548), S(366));
+        g.DrawLine(&div_pen, S(30), S(364), S(548), S(364));
     }
 
     // Status Bar Card
@@ -1162,58 +1342,64 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return b;
         };
 
+        auto mk_combo = [&](DWORD style, int x, int y, int w, int h, int id) {
+            HWND c = mk(L"COMBOBOX", L"", style | WS_TABSTOP, 0, x, y, w, h, id);
+            SetWindowSubclass(c, combo_border_subclass_proc, 2, reinterpret_cast<DWORD_PTR>(st));
+            return c;
+        };
+
         // Top hardware summary pill label
-        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 250, 15, 306, 24, kIdHeaderLbl, 3);
+        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 260, 16, 294, 22, kIdHeaderLbl, 3);
 
         // Card 1: Target Application
-        mk(L"STATIC", L"Window:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 92, 84, 24, 0);
-        st->cmb_windows = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 92, 344, 220, kIdWindowCombo);
+        mk(L"STATIC", L"Window:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 92, 84, 24, 0);
+        st->cmb_windows = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 118, 92, 344, 220, kIdWindowCombo);
         st->btn_refresh = mk_owner_btn(L"Refresh", 468, 92, 80, 25, kIdRefreshBtn);
 
-        mk(L"STATIC", L"Title Match:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 125, 84, 24, 0);
+        mk(L"STATIC", L"Title Match:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 125, 84, 24, 0);
         st->edt_filter = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 0, 125, 129, 416, 18, kIdFilterEdit);
-        SendMessageW(st->edt_filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Substring match (e.g. Elden Ring, Genshin Impact)"));
+        SendMessageW(st->edt_filter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Substring match (e.g. Elden Ring, Cyberpunk)"));
 
-        mk(L"STATIC", L"Profile:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 158, 84, 24, 0);
-        st->cmb_profiles = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 158, 260, 200, kIdProfileCombo);
+        mk(L"STATIC", L"Profile:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 158, 84, 24, 0);
+        st->cmb_profiles = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 118, 158, 260, 200, kIdProfileCombo);
         st->btn_save_profile = mk_owner_btn(L"Save", 384, 158, 80, 25, kIdSaveProfileBtn);
         st->btn_del_profile = mk_owner_btn(L"Delete", 468, 158, 80, 25, kIdDelProfileBtn);
 
-        st->chk_auto_attach = mk_owner_btn(L"Auto-attach automatically when a matching window opens", 30, 192, 514, 22, kIdAutoAttachChk);
+        st->chk_auto_attach = mk_owner_btn(L"Auto-attach when a matching window opens", 30, 192, 514, 22, kIdAutoAttachChk);
 
         // Card 2: Frame Generation & GPU
-        mk(L"STATIC", L"Target Rate:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 272, 84, 24, 0);
-        st->cmb_fps = mk(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 118, 272, 150, 200, kIdTargetFpsCombo);
+        mk(L"STATIC", L"Target Rate:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 272, 84, 24, 0);
+        st->cmb_fps = mk_combo(CBS_DROPDOWN | WS_VSCROLL, 118, 272, 148, 200, kIdTargetFpsCombo);
         for (const wchar_t* opt : {L"120", L"144", L"165", L"240", L"Auto (Display Hz)", L"2x (Input)", L"3x (Input)", L"4x (Input)"}) {
             SendMessageW(st->cmb_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"Engine:", SS_LEFT | SS_CENTERIMAGE, 0, 286, 272, 62, 24, 0);
-        st->cmb_backend = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 352, 272, 196, 120, kIdBackendCombo);
+        mk(L"STATIC", L"Engine:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 278, 272, 72, 24, 0);
+        st->cmb_backend = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 354, 272, 194, 120, kIdBackendCombo);
         for (const wchar_t* opt : {L"Auto (NVOFA -> HLSL)", L"NVIDIA NVOFA", L"HLSL Compute"}) {
             SendMessageW(st->cmb_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"Quality:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 304, 84, 24, 0);
-        st->cmb_quality = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 304, 150, 140, kIdQualityCombo);
+        mk(L"STATIC", L"Quality:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 304, 84, 24, 0);
+        st->cmb_quality = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 118, 304, 148, 140, kIdQualityCombo);
         for (const wchar_t* opt : {L"Auto (GPU-Matched)", L"Quality (Full)", L"Balanced (iGPU/AMD)", L"Performance (Handheld)"}) {
             SendMessageW(st->cmb_quality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"HUD Guard:", SS_LEFT | SS_CENTERIMAGE, 0, 286, 304, 62, 24, 0);
-        st->cmb_hud = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 352, 304, 196, 120, kIdHudCombo);
+        mk(L"STATIC", L"HUD Guard:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 278, 304, 72, 24, 0);
+        st->cmb_hud = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 354, 304, 194, 120, kIdHudCombo);
         for (const wchar_t* opt : {L"Standard", L"Strong", L"Off"}) {
             SendMessageW(st->cmb_hud, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
-        mk(L"STATIC", L"GPU Adapter:", SS_LEFT | SS_CENTERIMAGE, 0, 30, 336, 84, 24, 0);
-        st->cmb_adapter = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 118, 336, 430, 140, kIdAdapterCombo);
+        mk(L"STATIC", L"GPU Adapter:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 30, 336, 84, 24, 0);
+        st->cmb_adapter = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 118, 336, 430, 140, kIdAdapterCombo);
 
-        st->chk_vrr_clamp = mk_owner_btn(L"VRR Reflex Ceiling (-3 Hz)", 30, 376, 248, 22, kIdVrrClampChk);
-        st->chk_tearing = mk_owner_btn(L"Allow Tearing (FreeSync / G-Sync)", 292, 376, 256, 22, kIdTearingChk);
-        st->chk_fps_overlay = mk_owner_btn(L"Show FPS / Frame-Time HUD", 30, 402, 248, 22, kIdFpsOverlayChk);
-        st->chk_start_minimized = mk_owner_btn(L"Start Minimized to Tray", 292, 402, 256, 22, kIdStartMinChk);
-        mk(L"STATIC", L"Tip: Borderless windowed capped at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) yields cleanest pacing.", SS_LEFT, 0, 30, 427, 518, 16, 0, 3);
+        st->chk_vrr_clamp = mk_owner_btn(L"VRR Reflex Ceiling (-3 Hz)", 30, 373, 248, 22, kIdVrrClampChk);
+        st->chk_tearing = mk_owner_btn(L"Allow Tearing (FreeSync / G-Sync)", 292, 373, 256, 22, kIdTearingChk);
+        st->chk_fps_overlay = mk_owner_btn(L"Show FPS / Frame-Time HUD", 30, 399, 248, 22, kIdFpsOverlayChk);
+        st->chk_start_minimized = mk_owner_btn(L"Start Minimized to Tray", 292, 399, 256, 22, kIdStartMinChk);
+        mk(L"STATIC", L"Tip: Cap games at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) in Borderless Windowed.", SS_LEFT | SS_NOPREFIX, 0, 30, 424, 518, 16, 0, 3);
 
         // Action Row
         st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 384, 38, kIdStartStopBtn, true);
@@ -1222,6 +1408,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Status Bar Label (next to painted indicator dot)
         st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 44, 515, 508, 28, kIdStatusLbl);
 
+        compute_header_metrics(st);
         apply_theme_to_window_and_children(st);
         populate_window_list(st);
         populate_adapter_list(st, st->settings.adapter);
@@ -1279,13 +1466,15 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND ctrl = reinterpret_cast<HWND>(lp);
         const int id = GetDlgCtrlID(ctrl);
         SetBkMode(hdc, TRANSPARENT);
+        if (ctrl == st->edt_filter) {
+            SetTextColor(hdc, st->theme.text_muted);
+            SetBkColor(hdc, st->theme.bg_input);
+            return reinterpret_cast<INT_PTR>(st->brush_input);
+        }
         if (id == kIdHeaderLbl) {
             SetTextColor(hdc, st->theme.text_primary);
             SetBkColor(hdc, st->theme.pill_bg);
-            static HBRUSH pill_br = nullptr;
-            if (pill_br) DeleteObject(pill_br);
-            pill_br = CreateSolidBrush(st->theme.pill_bg);
-            return reinterpret_cast<INT_PTR>(pill_br);
+            return reinterpret_cast<INT_PTR>(st->brush_pill);
         }
         if (id == kIdStatusLbl) {
             SetTextColor(hdc, (st->status_severity == StatusSeverity::Error) ? st->theme.status_error : st->theme.text_primary);
@@ -1316,7 +1505,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!st) break;
         const int id = LOWORD(wp);
         const int code = HIWORD(wp);
-        if (id == kIdRefreshBtn) {
+        if (id == kIdRefreshBtn && code == BN_CLICKED) {
             populate_window_list(st);
         } else if (id == kIdWindowCombo && code == CBN_SELCHANGE) {
             LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
@@ -1354,7 +1543,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->info_notice = L"Loaded profile \"" + utf8_to_wide(prof.name) + L"\"";
                 update_status_text(st);
             }
-        } else if (id == kIdSaveProfileBtn) {
+        } else if (id == kIdSaveProfileBtn && code == BN_CLICKED) {
             st->settings = read_settings_from_ui(st);
             if (st->settings.window_filter.empty()) {
                 st->last_error = L"Enter a Title Match string before saving a profile.";
@@ -1368,7 +1557,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->last_error.clear();
             st->info_notice = L"Saved profile \"" + utf8_to_wide(p.name) + L"\"";
             update_status_text(st);
-        } else if (id == kIdDelProfileBtn) {
+        } else if (id == kIdDelProfileBtn && code == BN_CLICKED) {
             LRESULT sel = SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0);
             std::string target_name;
             if (sel > 0 && static_cast<size_t>(sel - 1) < st->settings.profiles.size()) {
@@ -1396,8 +1585,11 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 update_status_text(st);
             }
-        } else if (id == kIdAutoAttachChk || id == kIdFpsOverlayChk || id == kIdStartMinChk ||
-                   id == kIdVrrClampChk || id == kIdTearingChk ||
+        } else if ((id == kIdAutoAttachChk && code == BN_CLICKED) ||
+                   (id == kIdFpsOverlayChk && code == BN_CLICKED) ||
+                   (id == kIdStartMinChk && code == BN_CLICKED) ||
+                   (id == kIdVrrClampChk && code == BN_CLICKED) ||
+                   (id == kIdTearingChk && code == BN_CLICKED) ||
                    (id == kIdTargetFpsCombo && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE)) ||
                    (id == kIdBackendCombo && code == CBN_SELCHANGE) ||
                    (id == kIdQualityCombo && code == CBN_SELCHANGE) ||
@@ -1421,9 +1613,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ofg::save_user_settings(st->settings_path, st->settings);
             }
             update_status_text(st);
-        } else if (id == kIdStartStopBtn) {
+        } else if (id == kIdStartStopBtn && code == BN_CLICKED) {
             handle_start_click(st);
-        } else if (id == kIdTrayBtn) {
+        } else if (id == kIdTrayBtn && code == BN_CLICKED) {
             add_tray_icon(st);
             ShowWindow(hwnd, SW_HIDE);
         } else if (id == kTrayCmdShow) {
@@ -1562,6 +1754,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st->brush_canvas) DeleteObject(st->brush_canvas);
             if (st->brush_card) DeleteObject(st->brush_card);
             if (st->brush_input) DeleteObject(st->brush_input);
+            if (st->brush_pill) DeleteObject(st->brush_pill);
         }
         PostQuitMessage(0);
         return 0;
@@ -1575,7 +1768,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RoInitialize(RO_INIT_MULTITHREADED);
-    enable_uxtheme_dark_mode_app();
+    set_uxtheme_app_mode(query_system_prefers_dark());
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     InitCommonControlsEx(&icc);
