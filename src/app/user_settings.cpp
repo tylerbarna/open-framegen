@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 namespace ofg {
@@ -136,6 +138,27 @@ bool extract_json_bool(const std::string& json, const std::string& key, bool fal
     return fallback;
 }
 
+float extract_json_float(const std::string& json, const std::string& key, float fallback) {
+    size_t pos = find_key_pos(json, key);
+    if (pos == std::string::npos) return fallback;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size()) return fallback;
+    const char* start = json.c_str() + pos;
+    char* end = nullptr;
+    double val = std::strtod(start, &end);
+    if (end == start || !std::isfinite(val)) return fallback;
+    return static_cast<float>(val);
+}
+
+ShaderParamsConfig clamp_shader_params(ShaderParamsConfig p) {
+    p.cut_mad_thresh = std::clamp(p.cut_mad_thresh, 0.05f, 0.80f);
+    p.cut_hist_thresh = std::clamp(p.cut_hist_thresh, 0.10f, 0.99f);
+    p.occ_thresh = std::clamp(p.occ_thresh, 0.25f, 12.0f);
+    p.hud_diff_thresh = std::clamp(p.hud_diff_thresh, 0.0f, 0.25f);
+    p.hud_edge_thresh = std::clamp(p.hud_edge_thresh, 0.01f, 999.0f);
+    return p;
+}
+
 std::vector<std::string> extract_json_object_array(const std::string& json, const std::string& key) {
     std::vector<std::string> objs;
     size_t pos = find_key_pos(json, key);
@@ -213,6 +236,12 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.auto_attach = extract_json_bool(raw, "auto_attach", s.auto_attach);
     s.show_fps_overlay = extract_json_bool(raw, "show_fps_overlay", s.show_fps_overlay);
     s.start_minimized = extract_json_bool(raw, "start_minimized", s.start_minimized);
+    s.shader_params.cut_mad_thresh = extract_json_float(raw, "cut_mad_thresh", s.shader_params.cut_mad_thresh);
+    s.shader_params.cut_hist_thresh = extract_json_float(raw, "cut_hist_thresh", s.shader_params.cut_hist_thresh);
+    s.shader_params.occ_thresh = extract_json_float(raw, "occ_thresh", s.shader_params.occ_thresh);
+    s.shader_params.hud_diff_thresh = extract_json_float(raw, "hud_diff_thresh", s.shader_params.hud_diff_thresh);
+    s.shader_params.hud_edge_thresh = extract_json_float(raw, "hud_edge_thresh", s.shader_params.hud_edge_thresh);
+    s.shader_params = clamp_shader_params(s.shader_params);
 
     for (const auto& obj : extract_json_object_array(raw, "profiles")) {
         WindowProfile p{};
@@ -225,6 +254,12 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
         p.vrr_clamp = extract_json_bool(obj, "vrr_clamp", false);
         p.allow_tearing = extract_json_bool(obj, "allow_tearing", false);
         p.show_fps_overlay = extract_json_bool(obj, "show_fps_overlay", false);
+        p.shader_params.cut_mad_thresh = extract_json_float(obj, "cut_mad_thresh", p.shader_params.cut_mad_thresh);
+        p.shader_params.cut_hist_thresh = extract_json_float(obj, "cut_hist_thresh", p.shader_params.cut_hist_thresh);
+        p.shader_params.occ_thresh = extract_json_float(obj, "occ_thresh", p.shader_params.occ_thresh);
+        p.shader_params.hud_diff_thresh = extract_json_float(obj, "hud_diff_thresh", p.shader_params.hud_diff_thresh);
+        p.shader_params.hud_edge_thresh = extract_json_float(obj, "hud_edge_thresh", p.shader_params.hud_edge_thresh);
+        p.shader_params = clamp_shader_params(p.shader_params);
         if (!p.window_filter.empty()) {
             if (p.name.empty()) p.name = p.window_filter;
             s.profiles.push_back(std::move(p));
@@ -243,7 +278,9 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
     if (!ofs.is_open()) {
         return false;
     }
-    ofs << "{\n"
+    const ShaderParamsConfig sp = clamp_shader_params(s.shader_params);
+    ofs << std::fixed << std::setprecision(4)
+        << "{\n"
         << "  \"window_filter\": \"" << json_escape(s.window_filter) << "\",\n"
         << "  \"target_fps_mode\": \"" << json_escape(s.target_fps_mode) << "\",\n"
         << "  \"backend\": \"" << json_escape(s.backend) << "\",\n"
@@ -255,12 +292,18 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"auto_attach\": " << (s.auto_attach ? "true" : "false") << ",\n"
         << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
         << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n"
+        << "  \"cut_mad_thresh\": " << sp.cut_mad_thresh << ",\n"
+        << "  \"cut_hist_thresh\": " << sp.cut_hist_thresh << ",\n"
+        << "  \"occ_thresh\": " << sp.occ_thresh << ",\n"
+        << "  \"hud_diff_thresh\": " << sp.hud_diff_thresh << ",\n"
+        << "  \"hud_edge_thresh\": " << sp.hud_edge_thresh << ",\n"
         << "  \"profiles\": [";
 
     if (!s.profiles.empty()) {
         ofs << "\n";
         for (size_t i = 0; i < s.profiles.size(); ++i) {
             const auto& p = s.profiles[i];
+            const ShaderParamsConfig pp = clamp_shader_params(p.shader_params);
             ofs << "    {\n"
                 << "      \"name\": \"" << json_escape(p.name) << "\",\n"
                 << "      \"window_filter\": \"" << json_escape(p.window_filter) << "\",\n"
@@ -270,7 +313,12 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
                 << "      \"hud_strength\": \"" << json_escape(p.hud_strength) << "\",\n"
                 << "      \"vrr_clamp\": " << (p.vrr_clamp ? "true" : "false") << ",\n"
                 << "      \"allow_tearing\": " << (p.allow_tearing ? "true" : "false") << ",\n"
-                << "      \"show_fps_overlay\": " << (p.show_fps_overlay ? "true" : "false") << "\n"
+                << "      \"show_fps_overlay\": " << (p.show_fps_overlay ? "true" : "false") << ",\n"
+                << "      \"cut_mad_thresh\": " << pp.cut_mad_thresh << ",\n"
+                << "      \"cut_hist_thresh\": " << pp.cut_hist_thresh << ",\n"
+                << "      \"occ_thresh\": " << pp.occ_thresh << ",\n"
+                << "      \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
+                << "      \"hud_edge_thresh\": " << pp.hud_edge_thresh << "\n"
                 << "    }" << (i + 1 < s.profiles.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";
@@ -338,6 +386,7 @@ void apply_profile_to_settings(UserSettings& s, const WindowProfile& prof) {
     s.vrr_clamp = prof.vrr_clamp;
     s.allow_tearing = prof.allow_tearing;
     s.show_fps_overlay = prof.show_fps_overlay;
+    s.shader_params = prof.shader_params;
 }
 
 WindowProfile profile_from_settings(const UserSettings& s, const std::string& name) {
@@ -351,6 +400,7 @@ WindowProfile profile_from_settings(const UserSettings& s, const std::string& na
     p.vrr_clamp = s.vrr_clamp;
     p.allow_tearing = s.allow_tearing;
     p.show_fps_overlay = s.show_fps_overlay;
+    p.shader_params = s.shader_params;
     return p;
 }
 
@@ -421,6 +471,39 @@ bool parse_quality_preset(const std::string& mode, QualityPreset& out_quality) {
         return true;
     }
     return false;
+}
+
+ShaderParamsConfig resolve_shader_params(const std::string& hud_strength, const ShaderParamsConfig& stored) {
+    ShaderParamsConfig out = clamp_shader_params(stored);
+    const std::string h = to_lower_ascii(trim_ascii(hud_strength));
+    if (h == "strong") {
+        out.hud_diff_thresh = 0.025f;
+        out.hud_edge_thresh = 0.08f;
+    } else if (h == "off") {
+        out.hud_diff_thresh = 0.0f;
+        out.hud_edge_thresh = 999.0f;
+    } else if (h == "standard" || h.empty()) {
+        ShaderParamsConfig def{};
+        out.hud_diff_thresh = def.hud_diff_thresh;
+        out.hud_edge_thresh = def.hud_edge_thresh;
+    }
+    return out;
+}
+
+void apply_shader_params_to_settings(UserSettings& s, const ShaderParamsConfig& params) {
+    const ShaderParamsConfig clamped = clamp_shader_params(params);
+    s.shader_params = clamped;
+    const auto near_f = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+    ShaderParamsConfig def{};
+    if (near_f(clamped.hud_diff_thresh, def.hud_diff_thresh) && near_f(clamped.hud_edge_thresh, def.hud_edge_thresh)) {
+        s.hud_strength = "standard";
+    } else if (near_f(clamped.hud_diff_thresh, 0.025f) && near_f(clamped.hud_edge_thresh, 0.08f)) {
+        s.hud_strength = "strong";
+    } else if (near_f(clamped.hud_diff_thresh, 0.0f) && clamped.hud_edge_thresh >= 900.0f) {
+        s.hud_strength = "off";
+    } else {
+        s.hud_strength = "custom";
+    }
 }
 
 } // namespace ofg

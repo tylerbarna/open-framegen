@@ -4,12 +4,15 @@
 #include "core/config.h"
 #include "gpu/d3d11_context.h"
 #include "gpu/nvof_probe.h"
+#include "gui/gui_theme.h"
+#include "gui/test_window.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -24,14 +27,7 @@
 #include <uxtheme.h>
 #include <windows.h>
 
-namespace Gdiplus {
-using std::max;
-using std::min;
-}
-#pragma warning(push)
-#pragma warning(disable : 4458)
-#include <gdiplus.h>
-#pragma warning(pop)
+using namespace ofg_gui;
 
 #ifndef OFG_VERSION_STRING
 #define OFG_VERSION_STRING "0.2.0"
@@ -44,6 +40,7 @@ constexpr UINT kWmSessionEnded = WM_APP + 2;
 constexpr UINT_PTR kTimerPoll = 1;
 constexpr UINT_PTR kTimerSelfTest = 2;
 constexpr int kPanicHotkeyId = 1;
+UINT g_wm_activate_existing = 0;
 
 constexpr int kIdWindowCombo = 1001;
 constexpr int kIdRefreshBtn = 1002;
@@ -65,6 +62,7 @@ constexpr int kIdFpsOverlayChk = 1017;
 constexpr int kIdStartMinChk = 1018;
 constexpr int kIdQualityCombo = 1019;
 constexpr int kIdAdapterCombo = 1020;
+constexpr int kIdTestModeBtn = 1021;
 
 constexpr UINT kTrayCmdShow = 2001;
 constexpr UINT kTrayCmdToggle = 2002;
@@ -89,195 +87,6 @@ constexpr UINT kTrayCmdExit = 2003;
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
 #endif
-
-struct ThemePalette {
-    bool dark = true;
-    COLORREF bg_canvas{};
-    COLORREF bg_card{};
-    COLORREF border_card{};
-    COLORREF bg_input{};
-    COLORREF border_input{};
-    COLORREF text_primary{};
-    COLORREF text_muted{};
-    COLORREF pill_bg{};
-    COLORREF pill_border{};
-    COLORREF btn_sec_bg{};
-    COLORREF btn_sec_hover{};
-    COLORREF btn_sec_press{};
-    COLORREF btn_sec_border{};
-    COLORREF btn_pri_bg{};
-    COLORREF btn_pri_hover{};
-    COLORREF btn_pri_press{};
-    COLORREF btn_stop_bg{};
-    COLORREF btn_stop_hover{};
-    COLORREF btn_stop_press{};
-    COLORREF toggle_off_bg{};
-    COLORREF toggle_off_border{};
-    COLORREF toggle_thumb{};
-    COLORREF status_idle{};
-    COLORREF status_armed{};
-    COLORREF status_active{};
-    COLORREF status_error{};
-};
-
-ThemePalette make_palette(bool dark) {
-    ThemePalette p{};
-    p.dark = dark;
-    if (dark) {
-        p.bg_canvas = RGB(24, 26, 31);
-        p.bg_card = RGB(33, 36, 43);
-        p.border_card = RGB(50, 55, 67);
-        p.bg_input = RGB(25, 28, 34);
-        p.border_input = RGB(62, 68, 82);
-        p.text_primary = RGB(242, 244, 248);
-        p.text_muted = RGB(154, 162, 177);
-        p.pill_bg = RGB(38, 43, 52);
-        p.pill_border = RGB(58, 65, 79);
-        p.btn_sec_bg = RGB(45, 49, 59);
-        p.btn_sec_hover = RGB(56, 61, 73);
-        p.btn_sec_press = RGB(37, 40, 48);
-        p.btn_sec_border = RGB(69, 75, 90);
-        p.btn_pri_bg = RGB(15, 108, 189);
-        p.btn_pri_hover = RGB(23, 122, 209);
-        p.btn_pri_press = RGB(12, 90, 160);
-        p.btn_stop_bg = RGB(185, 38, 38);
-        p.btn_stop_hover = RGB(207, 48, 48);
-        p.btn_stop_press = RGB(154, 30, 30);
-        p.toggle_off_bg = RGB(42, 46, 56);
-        p.toggle_off_border = RGB(94, 102, 118);
-        p.toggle_thumb = RGB(235, 238, 244);
-        p.status_idle = RGB(120, 129, 145);
-        p.status_armed = RGB(240, 173, 46);
-        p.status_active = RGB(46, 204, 113);
-        p.status_error = RGB(235, 87, 87);
-    } else {
-        p.bg_canvas = RGB(243, 245, 248);
-        p.bg_card = RGB(255, 255, 255);
-        p.border_card = RGB(224, 229, 236);
-        p.bg_input = RGB(255, 255, 255);
-        p.border_input = RGB(196, 203, 214);
-        p.text_primary = RGB(24, 27, 33);
-        p.text_muted = RGB(96, 105, 120);
-        p.pill_bg = RGB(235, 239, 245);
-        p.pill_border = RGB(214, 220, 230);
-        p.btn_sec_bg = RGB(243, 245, 248);
-        p.btn_sec_hover = RGB(232, 236, 242);
-        p.btn_sec_press = RGB(220, 226, 234);
-        p.btn_sec_border = RGB(204, 211, 222);
-        p.btn_pri_bg = RGB(0, 103, 192);
-        p.btn_pri_hover = RGB(0, 117, 214);
-        p.btn_pri_press = RGB(0, 88, 166);
-        p.btn_stop_bg = RGB(196, 43, 28);
-        p.btn_stop_hover = RGB(214, 52, 36);
-        p.btn_stop_press = RGB(168, 35, 22);
-        p.toggle_off_bg = RGB(224, 228, 235);
-        p.toggle_off_border = RGB(140, 148, 162);
-        p.toggle_thumb = RGB(255, 255, 255);
-        p.status_idle = RGB(130, 138, 152);
-        p.status_armed = RGB(217, 130, 15);
-        p.status_active = RGB(16, 156, 78);
-        p.status_error = RGB(204, 41, 41);
-    }
-    return p;
-}
-
-bool query_system_prefers_dark() {
-    HKEY hk = nullptr;
-    if (RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            0,
-            KEY_READ,
-            &hk) == ERROR_SUCCESS) {
-        DWORD val = 1;
-        DWORD sz = sizeof(val);
-        LSTATUS st = RegQueryValueExW(hk, L"AppsUseLightTheme", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz);
-        RegCloseKey(hk);
-        if (st == ERROR_SUCCESS) {
-            return val == 0;
-        }
-    }
-    return true;
-}
-
-void set_uxtheme_app_mode(bool dark) {
-    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
-    if (!ux) {
-        ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
-    if (!ux) return;
-    using FnSetPreferredAppMode = int(WINAPI*)(int);
-    auto fn = reinterpret_cast<FnSetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
-    if (fn) {
-        // 1 = AllowDark, 3 = ForceLight
-        fn(dark ? 1 : 3);
-    }
-}
-
-void allow_dark_mode_for_window(HWND w, bool dark) {
-    if (!w) return;
-    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
-    if (!ux) return;
-    using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
-    auto fn = reinterpret_cast<FnAllowDarkModeForWindow>(GetProcAddress(ux, MAKEINTRESOURCEA(133)));
-    if (fn) {
-        fn(w, dark ? TRUE : FALSE);
-    }
-}
-
-Gdiplus::Color gp_color(COLORREF c, BYTE alpha = 255) {
-    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
-}
-
-void add_rounded_rect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
-    float d = std::min(r * 2.0f, std::min(w, h));
-    if (d <= 0.5f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
-        return;
-    }
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-void fill_rounded_rect(Gdiplus::Graphics& g, float x, float y, float w, float h, float r, COLORREF fill, COLORREF border, float border_w = 1.0f) {
-    Gdiplus::GraphicsPath path;
-    add_rounded_rect(path, x, y, w, h, r);
-    Gdiplus::SolidBrush brush(gp_color(fill));
-    g.FillPath(&brush, &path);
-    if (border_w > 0.0f) {
-        Gdiplus::Pen pen(gp_color(border), border_w);
-        g.DrawPath(&pen, &path);
-    }
-}
-
-std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), needed);
-    return out;
-}
-
-std::wstring get_control_text(HWND ctrl) {
-    int len = GetWindowTextLengthW(ctrl);
-    if (len <= 0) return {};
-    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
-    int got = GetWindowTextW(ctrl, buf.data(), len + 1);
-    if (got <= 0) return {};
-    buf.resize(static_cast<size_t>(got));
-    return buf;
-}
 
 enum class StatusSeverity {
     Idle = 0,
@@ -337,9 +146,11 @@ struct GuiState {
     HWND chk_fps_overlay = nullptr;
     HWND chk_start_minimized = nullptr;
     HWND btn_start_stop = nullptr;
+    HWND btn_test_mode = nullptr;
     HWND btn_tray = nullptr;
     HWND lbl_status = nullptr;
     std::vector<LayoutItem> layout_items;
+    std::unique_ptr<TestWindow> test_window;
 
     std::unordered_map<int, bool> toggle_states;
     int hovered_ctrl_id = 0;
@@ -362,10 +173,6 @@ struct GuiState {
     std::wstring last_status_text;
     StatusSeverity status_severity = StatusSeverity::Idle;
 };
-
-int scaled_for_dpi(UINT dpi, int px) {
-    return MulDiv(px, static_cast<int>(dpi > 0 ? dpi : 96), 96);
-}
 
 int scaled(HWND hwnd, int px) {
     return scaled_for_dpi(GetDpiForWindow(hwnd), px);
@@ -727,7 +534,9 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
     LRESULT h_idx = SendMessageW(st->cmb_hud, CB_GETCURSEL, 0, 0);
     if (h_idx == 1) s.hud_strength = "strong";
     else if (h_idx == 2) s.hud_strength = "off";
+    else if (h_idx == 3) s.hud_strength = "custom";
     else s.hud_strength = "standard";
+    s.shader_params = ofg::resolve_shader_params(s.hud_strength, s.shader_params);
 
     LRESULT a_idx = SendMessageW(st->cmb_adapter, CB_GETCURSEL, 0, 0);
     if (a_idx > 0 && static_cast<size_t>(a_idx - 1) < st->listed_adapters.size()) {
@@ -784,6 +593,7 @@ void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
 
     if (s.hud_strength == "strong") SendMessageW(st->cmb_hud, CB_SETCURSEL, 1, 0);
     else if (s.hud_strength == "off") SendMessageW(st->cmb_hud, CB_SETCURSEL, 2, 0);
+    else if (s.hud_strength == "custom") SendMessageW(st->cmb_hud, CB_SETCURSEL, 3, 0);
     else SendMessageW(st->cmb_hud, CB_SETCURSEL, 0, 0);
 
     int ad_sel = 0;
@@ -825,13 +635,7 @@ ofg::LiveSessionOptions build_session_options(const ofg::UserSettings& s, HWND t
         opts.app_cfg.adapter_filter = s.adapter;
     }
 
-    if (s.hud_strength == "strong") {
-        opts.app_cfg.shader.hud_diff_thresh = 0.025f;
-        opts.app_cfg.shader.hud_edge_thresh = 0.08f;
-    } else if (s.hud_strength == "off") {
-        opts.app_cfg.shader.hud_diff_thresh = 0.0f;
-        opts.app_cfg.shader.hud_edge_thresh = 999.0f;
-    }
+    opts.app_cfg.shader = ofg::resolve_shader_params(s.hud_strength, s.shader_params);
 
     return opts;
 }
@@ -852,9 +656,13 @@ void update_controls_enabled(GuiState* st) {
     EnableWindow(st->chk_vrr_clamp, editable);
     EnableWindow(st->chk_tearing, editable);
     EnableWindow(st->chk_fps_overlay, editable);
+    if (st->btn_test_mode) {
+        EnableWindow(st->btn_test_mode, editable);
+        InvalidateRect(st->btn_test_mode, nullptr, FALSE);
+    }
     SetWindowTextW(
         st->btn_start_stop,
-        st->session_running.load() ? L"Stop Frame Generation (Ctrl+Shift+F12)" : L"Start Frame Generation");
+        st->session_running.load() ? L"Stop Frame Gen (Ctrl+Shift+F12)" : L"Start Frame Generation");
     InvalidateRect(st->btn_start_stop, nullptr, FALSE);
 }
 
@@ -956,6 +764,9 @@ void init_hardware_header(GuiState* st) {
 void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
     if (st->session_running.load() || !target_hwnd || !IsWindow(target_hwnd)) {
         return;
+    }
+    if (st->test_window && st->test_window->is_test_running()) {
+        st->test_window->stop_test_session();
     }
     if (st->session_thread.joinable()) {
         st->session_thread.join();
@@ -1079,7 +890,7 @@ void draw_owner_button(const GuiState* st, const DRAWITEMSTRUCT* dis) {
     const bool focused = (dis->itemState & ODS_FOCUS) != 0;
 
     // Parent card or canvas background behind rounded corners
-    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTrayBtn) ? st->theme.bg_canvas : st->theme.bg_card;
+    COLORREF parent_bg = (id == kIdStartStopBtn || id == kIdTestModeBtn || id == kIdTrayBtn) ? st->theme.bg_canvas : st->theme.bg_card;
     HBRUSH pbr = CreateSolidBrush(parent_bg);
     RECT local_rc{0, 0, w, h};
     FillRect(mem, &local_rc, pbr);
@@ -1300,6 +1111,20 @@ void paint_main_surface(GuiState* st, HDC hdc, const RECT& client) {
 LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<GuiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
+    if (g_wm_activate_existing != 0 && msg == g_wm_activate_existing) {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        if (st && st->test_window && st->test_window->is_open()) {
+            HWND tw = st->test_window->hwnd();
+            if (tw) {
+                ShowWindow(tw, SW_SHOW);
+                ShowWindow(tw, SW_RESTORE);
+            }
+        }
+        return 0;
+    }
+
     switch (msg) {
     case WM_CREATE: {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -1387,8 +1212,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         mk(L"STATIC", L"HUD Guard:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0, 278, 304, 72, 24, 0);
-        st->cmb_hud = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 354, 304, 194, 120, kIdHudCombo);
-        for (const wchar_t* opt : {L"Standard", L"Strong", L"Off"}) {
+        st->cmb_hud = mk_combo(CBS_DROPDOWNLIST | WS_VSCROLL, 354, 304, 194, 140, kIdHudCombo);
+        for (const wchar_t* opt : {L"Standard", L"Strong", L"Off", L"Custom (Tuned)"}) {
             SendMessageW(st->cmb_hud, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
         }
 
@@ -1402,8 +1227,10 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mk(L"STATIC", L"Tip: Cap games at 60 FPS (or 40 FPS + 3x on 120 Hz handhelds) in Borderless Windowed.", SS_LEFT | SS_NOPREFIX, 0, 30, 424, 518, 16, 0, 3);
 
         // Action Row
-        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 384, 38, kIdStartStopBtn, true);
-        st->btn_tray = mk_owner_btn(L"Minimize to Tray", 412, 458, 152, 38, kIdTrayBtn);
+        st->btn_start_stop = mk_owner_btn(L"Start Frame Generation", 16, 458, 274, 38, kIdStartStopBtn, true);
+        st->btn_test_mode = mk_owner_btn(L"Test & Tune...", 298, 458, 128, 38, kIdTestModeBtn);
+        st->btn_tray = mk_owner_btn(L"Minimize to Tray", 434, 458, 130, 38, kIdTrayBtn);
+        st->test_window = std::make_unique<TestWindow>();
 
         // Status Bar Label (next to painted indicator dot)
         st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 44, 515, 508, 28, kIdStatusLbl);
@@ -1497,6 +1324,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE: {
         if (st) {
             apply_theme_to_window_and_children(st);
+            if (st->test_window && st->test_window->is_open()) {
+                st->test_window->refresh_theme();
+            }
         }
         break;
     }
@@ -1615,6 +1445,26 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             update_status_text(st);
         } else if (id == kIdStartStopBtn && code == BN_CLICKED) {
             handle_start_click(st);
+        } else if (id == kIdTestModeBtn && code == BN_CLICKED) {
+            if (!st->session_running.load() && st->test_window) {
+                st->settings = read_settings_from_ui(st);
+                st->test_window->open(
+                    hwnd,
+                    st->hinst,
+                    st->app_icon,
+                    st->settings,
+                    [st](const ofg::UserSettings& updated) {
+                        st->settings = updated;
+                        apply_settings_to_ui(st, st->settings);
+                        if (!st->self_test_mode) {
+                            ofg::save_user_settings(st->settings_path, st->settings);
+                        }
+                        st->last_error.clear();
+                        st->info_notice = L"Applied tuned settings from Test & Tune.";
+                        update_status_text(st);
+                    },
+                    st->self_test_mode);
+            }
         } else if (id == kIdTrayBtn && code == BN_CLICKED) {
             add_tray_icon(st);
             ShowWindow(hwnd, SW_HIDE);
@@ -1632,6 +1482,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (st && wp == kPanicHotkeyId) {
             stop_active_session(st, true);
+            if (st->test_window) {
+                st->test_window->stop_test_session();
+            }
             return 0;
         }
         break;
@@ -1689,10 +1542,22 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!st) break;
         if (wp == kTimerSelfTest) {
             KillTimer(hwnd, kTimerSelfTest);
-            st->self_test_ok = (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 0) &&
+            bool test_wnd_ok = false;
+            if (st->test_window) {
+                if (st->test_window->open(hwnd, st->hinst, st->app_icon, st->settings, nullptr, true)) {
+                    st->test_window->set_advanced_mode(true);
+                    const bool adv_ok = st->test_window->is_advanced_mode();
+                    st->test_window->set_advanced_mode(false);
+                    test_wnd_ok = adv_ok && st->test_window->verify_self_test_state();
+                    st->test_window->close();
+                }
+            }
+            st->self_test_ok = test_wnd_ok &&
+                               (SendMessageW(st->cmb_windows, CB_GETCOUNT, 0, 0) >= 0) &&
                                (SendMessageW(st->cmb_profiles, CB_GETCOUNT, 0, 0) >= 2) &&
                                (SendMessageW(st->cmb_fps, CB_GETCOUNT, 0, 0) >= 8) &&
                                (SendMessageW(st->cmb_quality, CB_GETCOUNT, 0, 0) >= 4) &&
+                               (SendMessageW(st->cmb_hud, CB_GETCOUNT, 0, 0) >= 4) &&
                                (SendMessageW(st->cmb_adapter, CB_GETCOUNT, 0, 0) >= 1) &&
                                (GetWindowTextLengthW(st->lbl_header) > 5);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1703,7 +1568,8 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_controls_enabled(st);
             }
             update_status_text(st);
-            if (!st->session_running.load()) {
+            const bool test_open = (st->test_window && st->test_window->is_open());
+            if (!st->session_running.load() && !test_open) {
                 const auto s = read_settings_from_ui(st);
                 if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
                     HWND match = ofg::find_window_by_title_substr(utf8_to_wide(s.window_filter));
@@ -1736,6 +1602,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st) {
             if (!st->self_test_mode) {
                 ofg::save_user_settings(st->settings_path, read_settings_from_ui(st));
+            }
+            if (st->test_window) {
+                st->test_window->close();
             }
             stop_active_session(st, true);
             KillTimer(hwnd, kTimerPoll);
@@ -1780,18 +1649,36 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     const std::wstring cmd_w = cmd_line ? std::wstring(cmd_line) : std::wstring();
     const bool self_test = cmd_w.find(L"--self-test-gui") != std::wstring::npos;
     const bool force_minimized = cmd_w.find(L"--minimized") != std::wstring::npos;
+    g_wm_activate_existing = RegisterWindowMessageW(L"OpenFrameGenActivateExisting");
 
     HANDLE single_mutex = nullptr;
     if (!self_test) {
         single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\OpenFrameGenGuiMutex");
-        if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND existing = FindWindowW(L"OpenFrameGenGuiClass", nullptr);
+        const DWORD mutex_err = GetLastError();
+        HWND existing = FindWindowW(L"OpenFrameGenGuiClass", nullptr);
+        if (!single_mutex || mutex_err == ERROR_ALREADY_EXISTS || mutex_err == ERROR_ACCESS_DENIED || existing != nullptr) {
+            if (!existing) {
+                for (int attempt = 0; attempt < 10 && !existing; ++attempt) {
+                    Sleep(50);
+                    existing = FindWindowW(L"OpenFrameGenGuiClass", nullptr);
+                }
+            }
             if (existing) {
-                ShowWindow(existing, SW_SHOW);
-                ShowWindow(existing, SW_RESTORE);
+                DWORD existing_pid = 0;
+                GetWindowThreadProcessId(existing, &existing_pid);
+                if (existing_pid != 0) {
+                    AllowSetForegroundWindow(existing_pid);
+                }
+                if (g_wm_activate_existing != 0) {
+                    PostMessageW(existing, g_wm_activate_existing, 0, 0);
+                }
+                ShowWindowAsync(existing, SW_SHOW);
+                ShowWindowAsync(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
             }
-            CloseHandle(single_mutex);
+            if (single_mutex) {
+                CloseHandle(single_mutex);
+            }
             if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
             RoUninitialize();
             return 0;
@@ -1860,6 +1747,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         state.settings = ofg::load_user_settings(state.settings_path);
     }
 
+    const wchar_t* wnd_class_name = self_test ? L"OpenFrameGenGuiSelfTestClass" : L"OpenFrameGenGuiClass";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = gui_wnd_proc;
@@ -1868,7 +1756,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
     wc.hIconSm = state.app_icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = L"OpenFrameGenGuiClass";
+    wc.lpszClassName = wnd_class_name;
     RegisterClassExW(&wc);
 
     const UINT sys_dpi = GetDpiForSystem();
@@ -1905,6 +1793,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        HWND tw = state.test_window ? state.test_window->hwnd() : nullptr;
+        if (tw && IsDialogMessageW(tw, &msg)) {
+            continue;
+        }
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

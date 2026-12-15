@@ -59,8 +59,13 @@ public:
         synthesized_frames.store(0);
         dropped_frames.store(0);
         effective_target_hz.store(0.0);
+        estimated_input_fps.store(0.0);
         recent_present_dt_ms.store(0.0);
+        recent_gpu_ms.store(0.0);
         overlay_paused.store(false);
+        bypass_interpolation.store(false);
+        shader_params_dirty_.store(false);
+        shader_params_ = ShaderParamsConfig{};
         active_backend_.clear();
         active_quality_.clear();
     }
@@ -116,19 +121,39 @@ public:
         return active_quality_;
     }
 
+    void set_shader_params(const ShaderParamsConfig& cfg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        shader_params_ = cfg;
+        shader_params_dirty_.store(true);
+    }
+
+    bool consume_shader_params(ShaderParamsConfig& out) {
+        if (!shader_params_dirty_.exchange(false)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        out = shader_params_;
+        return true;
+    }
+
     std::atomic<uint64_t> captured_frames{0};
     std::atomic<uint64_t> presented_frames{0};
     std::atomic<uint64_t> synthesized_frames{0};
     std::atomic<uint64_t> dropped_frames{0};
     std::atomic<double> effective_target_hz{0.0};
+    std::atomic<double> estimated_input_fps{0.0};
     std::atomic<double> recent_present_dt_ms{0.0};
+    std::atomic<double> recent_gpu_ms{0.0};
     std::atomic<bool> overlay_paused{false};
+    std::atomic<bool> bypass_interpolation{false};
 
 private:
     friend LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller);
 
     mutable std::mutex mu_;
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> shader_params_dirty_{false};
+    ShaderParamsConfig shader_params_{};
     DWORD session_tid_ = 0;
     HANDLE stop_event_ = nullptr;
     std::string active_backend_;

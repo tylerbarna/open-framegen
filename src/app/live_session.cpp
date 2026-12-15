@@ -340,6 +340,13 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
                 }
 
+                if (controller) {
+                    ShaderParamsConfig next_shader{};
+                    if (controller->consume_shader_params(next_shader)) {
+                        interp.set_shader_params(next_shader);
+                    }
+                }
+
                 interp.push_frame(cf.texture);
                 ++stats.captured_frames;
                 if (controller) {
@@ -354,6 +361,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 const uint64_t arrival_us = (cf.arrival_qpc_us != 0) ? cf.arrival_qpc_us : clock.now_us();
                 auto jobs = pacer.on_input_frame(arrival_us, cf.system_relative_us);
                 if (controller) {
+                    controller->estimated_input_fps.store(pacer.estimated_input_fps());
                     controller->effective_target_hz.store(
                         FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps()));
                 }
@@ -371,7 +379,16 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         break;
                     }
                     heartbeat_us.store(clock.now_us());
-                    const auto& job = jobs[idx];
+                    const bool bypass_active = (controller && controller->bypass_interpolation.load());
+                    ScheduledOutputFrame job = jobs[idx];
+                    if (bypass_active) {
+                        if (idx + 1 < jobs.size()) {
+                            continue;
+                        }
+                        job.alpha = 1.0f;
+                        job.is_passthrough_only = true;
+                        job.present_deadline_us = clock.now_us();
+                    }
 
                     const uint64_t pre_render_now = clock.now_us();
                     if (!job.is_passthrough_only && pre_render_now > job.present_deadline_us + late_thresh_us) {
@@ -394,14 +411,20 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
                     interp.render_phase(job.alpha, out_tex.Get());
                     if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
-                        warp_times_ms.push_back(interp.last_timings().pass4_warp_ms);
-                        if (interp.last_timings().pass4_warp_ms * 1000.0 > 0.75 * t_out_us) {
+                        const auto& timings = interp.last_timings();
+                        warp_times_ms.push_back(timings.pass4_warp_ms);
+                        if (controller) {
+                            controller->recent_gpu_ms.store(timings.analysis_total_ms() + timings.pass4_warp_ms);
+                        }
+                        if (timings.pass4_warp_ms * 1000.0 > 0.75 * t_out_us) {
                             cycle_overloaded = true;
                         }
                     }
                     if (opts.show_fps_overlay) {
                         const double in_hz = pacer.estimated_input_fps();
-                        const double out_hz = FramePacer::effective_target_fps(cfg.rate, in_hz);
+                        const double out_hz = bypass_active
+                            ? in_hz
+                            : FramePacer::effective_target_fps(cfg.rate, in_hz);
                         const double dt_ms = has_prev_present
                             ? last_present_dt_ms
                             : (1000.0 / std::max(out_hz, 1.0));
@@ -412,7 +435,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                             "OFG %d->%d FPS | %s | %.1fms%s",
                             static_cast<int>(std::llround(in_hz)),
                             static_cast<int>(std::llround(out_hz)),
-                            backend_label(interp.active_backend()),
+                            bypass_active ? "BYPASS" : backend_label(interp.active_backend()),
                             dt_ms,
                             overlay.tearing_enabled() ? " VRR" : "");
                         interp.render_fps_overlay(out_tex.Get(), hud_buf);
@@ -560,15 +583,16 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
     DWORD target_pid = 0;
     GetWindowThreadProcessId(opts.target_hwnd, &target_pid);
+    const DWORD same_proc_flag = (target_pid == GetCurrentProcessId()) ? 0u : WINEVENT_SKIPOWNPROCESS;
     HWINEVENTHOOK hook_fg = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, live_win_event_proc,
         0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HWINEVENTHOOK hook_min = SetWinEventHook(
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, live_win_event_proc,
-        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);
     HWINEVENTHOOK hook_obj = SetWinEventHook(
         EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, nullptr, live_win_event_proc,
-        target_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        target_pid, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);
 
     const UINT_PTR timer_id = SetTimer(nullptr, 1, 50, nullptr);
     MSG msg{};

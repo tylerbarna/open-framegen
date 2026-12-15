@@ -38,6 +38,8 @@ public:
     void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
     void reset_temporal_state();
     void set_profiling_enabled(bool enabled) { profiling_enabled_ = enabled; }
+    void set_shader_params(const ShaderParamsConfig& cfg) { cfg_ = cfg; }
+    const ShaderParamsConfig& shader_params() const { return cfg_; }
 
     // Pushes a new input frame into the 3-frame ring buffer and runs Pass 0..3 once when >= 2 frames exist.
     void push_frame(ID3D11Texture2D* input_frame);
