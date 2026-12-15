@@ -35,6 +35,7 @@ public:
         BackendKind requested_backend = BackendKind::Auto);
 
     void initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format = DXGI_FORMAT_R8G8B8A8_UNORM);
+    void reset_temporal_state();
     void set_profiling_enabled(bool enabled) { profiling_enabled_ = enabled; }
 
     // Pushes a new input frame into the 3-frame ring buffer and runs Pass 0..3 once when >= 2 frames exist.
@@ -148,8 +149,10 @@ private:
     TexView hud_mask_;    // full res dilated
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_buf_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_staging_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cut_flag_uav_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cut_flag_srv_;
+    bool cut_staging_pending_ = false;
 
     // Optional GPU timestamp queries (indices 0..6)
     Microsoft::WRL::ComPtr<ID3D11Query> ts_disjoint_;

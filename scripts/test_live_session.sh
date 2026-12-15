@@ -1,7 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BUILD_DIR="/mnt/c/Users/Tyler/AppData/Local/Temp/open-framegen-build"
+resolve_win_dir() {
+    local var_name="$1"
+    local val
+    val="$(cd /mnt/c/Windows && /mnt/c/Windows/System32/cmd.exe /q /c "echo %${var_name}%" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$val" && "$val" != "%${var_name}%" ]]; then
+        wslpath -u "$val"
+    fi
+}
+
+TEMP_DIR="$(resolve_win_dir TEMP)"
+if [[ -z "$TEMP_DIR" ]]; then
+    if [[ -n "${TMPDIR:-}" ]]; then
+        TEMP_DIR="${TMPDIR%/}"
+    else
+        USERPROF_DIR="$(resolve_win_dir USERPROFILE)"
+        TEMP_DIR="${USERPROF_DIR}/AppData/Local/Temp"
+    fi
+fi
+
+BUILD_DIR="${TEMP_DIR}/open-framegen-build"
 TARGET_EXE="${BUILD_DIR}/ofg-test-target.exe"
 APP_EXE="${BUILD_DIR}/open-framegen.exe"
 

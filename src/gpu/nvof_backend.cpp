@@ -65,6 +65,7 @@ struct NvOfBackend::Impl {
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> luma_uav[2];
     NvOFGPUBufferHandle luma_of[2]{};
     int curr_slot = 0;
+    bool temporal_reset_pending = true;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> raw_flow_tex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> raw_flow_srv;
@@ -230,6 +231,8 @@ bool NvOfBackend::initialize(
         return false;
     }
 
+    impl_->curr_slot = 0;
+    impl_->temporal_reset_pending = true;
     ready_ = true;
     status_detail_ = "NVOFA hardware flow initialized (4x4 S10.5)";
     return true;
@@ -254,14 +257,21 @@ void NvOfBackend::pack_frame_luma(ID3D11ShaderResourceView* color_srv) {
     impl_->context->CSSetUnorderedAccessViews(0, 1, null_uav, nullptr);
 }
 
+void NvOfBackend::reset_temporal_state() {
+    if (!impl_) return;
+    impl_->curr_slot = 0;
+    impl_->temporal_reset_pending = true;
+}
+
 bool NvOfBackend::execute(bool reset_temporal_hints, ID3D11UnorderedAccessView* out_flow_rg16f_uav) {
     if (!ready_ || !impl_ || !out_flow_rg16f_uav) return false;
 
     const int prev_slot = 1 - impl_->curr_slot;
+    const bool force_reset = reset_temporal_hints || impl_->temporal_reset_pending;
     NV_OF_EXECUTE_INPUT_PARAMS in_params{};
     in_params.inputFrame = impl_->luma_of[prev_slot];
     in_params.referenceFrame = impl_->luma_of[impl_->curr_slot];
-    in_params.disableTemporalHints = reset_temporal_hints ? NV_OF_TRUE : NV_OF_FALSE;
+    in_params.disableTemporalHints = force_reset ? NV_OF_TRUE : NV_OF_FALSE;
 
     NV_OF_EXECUTE_OUTPUT_PARAMS out_params{};
     out_params.outputBuffer = impl_->raw_flow_of;
@@ -269,6 +279,7 @@ bool NvOfBackend::execute(bool reset_temporal_hints, ID3D11UnorderedAccessView* 
     if (impl_->api.nvOFExecute(impl_->handle, &in_params, &out_params) != NV_OF_SUCCESS) {
         return false;
     }
+    impl_->temporal_reset_pending = false;
 
     ID3D11ShaderResourceView* srvs[] = {impl_->raw_flow_srv.Get()};
     ID3D11UnorderedAccessView* uavs[] = {out_flow_rg16f_uav};

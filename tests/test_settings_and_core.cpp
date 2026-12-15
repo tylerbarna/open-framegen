@@ -1,10 +1,13 @@
 #include "app/live_session.h"
 #include "app/user_settings.h"
 #include "core/qpc_clock.h"
+#include "gpu/d3d11_context.h"
+#include "gpu/frame_interpolator.h"
 
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <thread>
 #include <windows.h>
 
 #define ASSERT_TRUE(cond, msg)                                                      \
@@ -106,13 +109,49 @@ int main() {
         ASSERT_TRUE(!ctrl.overlay_paused.load(), "reset overlay_paused");
     }
 
-    // 4. QpcClock monotonicity
+    // 4. QpcClock monotonicity, >55 ms wait (10-19 FPS support), and interruptible early wake
     {
         ofg::QpcClock clk;
         uint64_t t0 = clk.now_us();
         Sleep(2);
         uint64_t t1 = clk.now_us();
         ASSERT_TRUE(t1 >= t0, "QpcClock monotonic");
+
+        // Ensure waits > 51.25 ms are not truncated (supports 10-19 FPS input cadence)
+        const uint64_t before_long = clk.now_us();
+        clk.sleep_until_us(before_long + 65000ULL);
+        const uint64_t after_long = clk.now_us();
+        ASSERT_TRUE(after_long >= before_long + 62000ULL, "QpcClock >55 ms wait not truncated");
+
+        // Ensure sleep_until_us_interruptible breaks early on signaled handle
+        HANDLE wake_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ASSERT_TRUE(wake_ev != nullptr, "CreateEventW");
+        std::thread setter([wake_ev]() {
+            Sleep(15);
+            SetEvent(wake_ev);
+        });
+        const void* wakes[1] = {wake_ev};
+        const uint64_t before_int = clk.now_us();
+        auto res = clk.sleep_until_us_interruptible(before_int + 150000ULL, wakes, 1);
+        const uint64_t after_int = clk.now_us();
+        setter.join();
+        CloseHandle(wake_ev);
+        ASSERT_TRUE(res.reason == ofg::SleepWakeReason::WakeHandleSignaled && res.wake_index == 0,
+                    "sleep_until_us_interruptible wake reason");
+        ASSERT_TRUE(after_int < before_int + 100000ULL, "sleep_until_us_interruptible exited early");
+    }
+
+    // 5. FrameInterpolator::reset_temporal_state resets frame_count without reallocating
+    {
+        ofg::D3D11Context ctx(true);
+        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, ofg::BackendKind::Hlsl);
+        interp.initialize(64, 64);
+        auto in_tex = interp.create_input_texture(64, 64);
+        interp.push_frame(in_tex.Get());
+        interp.push_frame(in_tex.Get());
+        ASSERT_TRUE(interp.frame_count() == 2, "frame_count before reset");
+        interp.reset_temporal_state();
+        ASSERT_TRUE(interp.frame_count() == 0, "frame_count after reset_temporal_state");
     }
 
     std::cout << "test_settings_and_core passed\n";

@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BUILD_DIR="/mnt/c/Users/Tyler/AppData/Local/Temp/open-framegen-build"
-INSTALL_DIR="/mnt/c/Users/Tyler/AppData/Local/Programs/OpenFrameGen"
-START_MENU_DIR="/mnt/c/Users/Tyler/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"
+resolve_win_dir() {
+    local var_name="$1"
+    local val
+    val="$(cd /mnt/c/Windows && /mnt/c/Windows/System32/cmd.exe /q /c "echo %${var_name}%" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$val" && "$val" != "%${var_name}%" ]]; then
+        wslpath -u "$val"
+    fi
+}
+
+TEMP_DIR="$(resolve_win_dir TEMP)"
+LOCALAPPDATA_DIR="$(resolve_win_dir LOCALAPPDATA)"
+APPDATA_DIR="$(resolve_win_dir APPDATA)"
+
+BUILD_DIR="${TEMP_DIR}/open-framegen-build"
+INSTALL_DIR="${LOCALAPPDATA_DIR}/Programs/OpenFrameGen"
+START_MENU_DIR="${APPDATA_DIR}/Microsoft/Windows/Start Menu/Programs"
 LNK_PATH="${START_MENU_DIR}/OpenFrameGen.lnk"
 
 if [[ ! -f "${BUILD_DIR}/OpenFrameGen.exe" ]]; then

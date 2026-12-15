@@ -25,7 +25,8 @@ public:
         bool allow_tearing);
     void update_bounds(const RECT& bounds);
     void set_visible(bool visible);
-    HRESULT present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context);
+    void wait_for_frame_latency(uint32_t timeout_ms = 100);
+    HRESULT present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context, bool wait_latency = true);
     void destroy();
 
     HWND hwnd() const { return hwnd_; }
@@ -34,6 +35,7 @@ public:
     bool tearing_enabled() const { return tearing_enabled_; }
 
 private:
+    ID3D11Device* device_ = nullptr;
     HWND hwnd_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;

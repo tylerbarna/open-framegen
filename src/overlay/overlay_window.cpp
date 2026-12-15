@@ -32,6 +32,7 @@ void OverlayWindow::create(
     bool allow_tearing) {
     destroy();
 
+    device_ = device;
     width_ = static_cast<uint32_t>(std::max<LONG>(1, bounds.right - bounds.left));
     height_ = static_cast<uint32_t>(std::max<LONG>(1, bounds.bottom - bounds.top));
 
@@ -101,6 +102,10 @@ void OverlayWindow::create(
             "CreateSwapChainForComposition failed");
     }
 
+    if (factory) {
+        factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
+    }
+
     throw_if_failed(sc1.As(&swapchain_), "QueryInterface(IDXGISwapChain2) failed");
     throw_if_failed(swapchain_->SetMaximumFrameLatency(1), "SetMaximumFrameLatency failed");
     frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
@@ -131,11 +136,11 @@ void OverlayWindow::update_bounds(const RECT& bounds) {
     if (w != width_ || h != height_) {
         std::lock_guard<std::mutex> lk(swapchain_mu_);
         if ((w != width_ || h != height_) && swapchain_) {
-            width_ = w;
-            height_ = h;
             const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                                (tearing_enabled_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
-            if (SUCCEEDED(swapchain_->ResizeBuffers(3, width_, height_, DXGI_FORMAT_R8G8B8A8_UNORM, flags))) {
+            if (SUCCEEDED(swapchain_->ResizeBuffers(3, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, flags))) {
+                width_ = w;
+                height_ = h;
                 if (dcomp_device_) {
                     dcomp_device_->Commit();
                 }
@@ -150,16 +155,30 @@ void OverlayWindow::set_visible(bool visible) {
     }
 }
 
-HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context) {
-    if (!frame_rgba8 || !context) return S_OK;
-    HANDLE waitable = nullptr;
+void OverlayWindow::wait_for_frame_latency(uint32_t timeout_ms) {
+    HANDLE waitable_dup = nullptr;
     {
         std::lock_guard<std::mutex> lk(swapchain_mu_);
-        if (!swapchain_) return S_OK;
-        waitable = frame_latency_waitable_;
+        if (!swapchain_ || !frame_latency_waitable_) return;
+        DuplicateHandle(
+            GetCurrentProcess(),
+            frame_latency_waitable_,
+            GetCurrentProcess(),
+            &waitable_dup,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS);
     }
-    if (waitable) {
-        WaitForSingleObjectEx(waitable, 100, TRUE);
+    if (waitable_dup) {
+        WaitForSingleObjectEx(waitable_dup, timeout_ms, TRUE);
+        CloseHandle(waitable_dup);
+    }
+}
+
+HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context, bool wait_latency) {
+    if (!frame_rgba8 || !context) return S_OK;
+    if (wait_latency) {
+        wait_for_frame_latency(100);
     }
 
     std::lock_guard<std::mutex> lk(swapchain_mu_);
@@ -179,6 +198,13 @@ HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext
     if (bb_desc.Width == src_desc.Width && bb_desc.Height == src_desc.Height) {
         context->CopyResource(backbuffer.Get(), frame_rgba8);
     } else {
+        if ((bb_desc.Width > src_desc.Width || bb_desc.Height > src_desc.Height) && device_) {
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> bb_rtv;
+            if (SUCCEEDED(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, &bb_rtv)) && bb_rtv) {
+                const float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                context->ClearRenderTargetView(bb_rtv.Get(), kBlack);
+            }
+        }
         D3D11_BOX box{
             0, 0, 0,
             std::min(bb_desc.Width, src_desc.Width),
@@ -207,6 +233,7 @@ void OverlayWindow::destroy() {
         dcomp_visual_.Reset();
         dcomp_target_.Reset();
         dcomp_device_.Reset();
+        device_ = nullptr;
     }
     if (hwnd_) {
         DestroyWindow(hwnd_);

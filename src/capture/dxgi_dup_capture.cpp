@@ -2,6 +2,7 @@
 
 #include "core/hr_check.h"
 
+#include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -17,8 +19,60 @@ namespace ofg {
 
 namespace {
 
+constexpr const char* kDupBlitShaderSrc = R"(
+cbuffer DupBlitCB : register(b0) {
+    float2 uv_min;
+    float2 uv_size;
+    uint is_scrgb_hdr;
+    uint3 pad;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSBlit(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);
+    o.pos = float4(p, 0.0f, 1.0f);
+    o.uv = float2((p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f);
+    return o;
+}
+
+Texture2D<float4> SrcTex : register(t0);
+SamplerState PointClamp  : register(s0);
+
+float4 PSBlit(VSOut i) : SV_Target {
+    float2 suv = uv_min + i.uv * uv_size;
+    float4 c = SrcTex.SampleLevel(PointClamp, suv, 0.0f);
+    if (is_scrgb_hdr != 0u) {
+        float3 rgb = max(c.rgb, 0.0f);
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        if (peak > 1.0f) {
+            rgb *= (1.0f + (peak - 1.0f) * 0.15f) / peak;
+        }
+        rgb = pow(saturate(rgb), 1.0f / 2.2f);
+        return float4(rgb, 1.0f);
+    }
+    return float4(saturate(c.rgb), 1.0f);
+}
+)";
+
+struct alignas(16) DupBlitCB {
+    float uv_min[2];
+    float uv_size[2];
+    uint32_t is_scrgb_hdr;
+    uint32_t pad[3];
+};
+static_assert(sizeof(DupBlitCB) == 32, "DupBlitCB must be 32 bytes");
+
 bool query_target_rect(HWND hwnd, RECT& out_bounds) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
         return false;
     }
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out_bounds, sizeof(out_bounds)))) {
@@ -35,15 +89,26 @@ uint64_t qpc_to_us(int64_t qpc_ticks, uint64_t freq_hz) {
     return (q / freq_hz) * 1000000ULL + ((q % freq_hz) * 1000000ULL) / freq_hz;
 }
 
+uint64_t query_qpc_us(uint64_t freq_hz) {
+    LARGE_INTEGER cnt{};
+    QueryPerformanceCounter(&cnt);
+    return qpc_to_us(cnt.QuadPart, freq_hz);
+}
+
 } // namespace
 
 struct DxgiDupCapture::Impl {
     struct Slot {
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dup_tex;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> dup_rtv;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> dup_mutex;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> consumer_tex;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> consumer_mutex;
+        uint64_t mutex_key = 0;
         uint32_t width = 0;
         uint32_t height = 0;
-        DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
         uint64_t ts_us = 0;
+        uint64_t arrival_qpc_us = 0;
     };
 
     HWND target_hwnd = nullptr;
@@ -51,9 +116,16 @@ struct DxgiDupCapture::Impl {
     RECT mon_rect{};
     uint64_t qpc_freq = 10000000ULL;
 
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    bool using_shared_device = false;
+    Microsoft::WRL::ComPtr<ID3D11Device> dup_device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> dup_context;
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dupl;
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_blit;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_blit;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> blit_cb;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> point_clamp;
 
     HANDLE frame_event = nullptr;
     std::atomic<bool> stop_flag{false};
@@ -62,9 +134,118 @@ struct DxgiDupCapture::Impl {
     std::mutex mu;
     FrameCallback callback;
     Slot slots[3];
-    int write_slot = 0;
     int pending_slot = -1;
     int active_slot = -1;
+
+    bool init_blit_pipeline() {
+        if (vs_blit && ps_blit && blit_cb && point_clamp) {
+            return true;
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> err;
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "VSBlit", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err))) {
+            return false;
+        }
+        if (FAILED(D3DCompile(
+                kDupBlitShaderSrc, std::strlen(kDupBlitShaderSrc), "dup_blit",
+                nullptr, nullptr, "PSBlit", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps_blob, &err))) {
+            return false;
+        }
+        if (FAILED(dup_device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_blit))) {
+            return false;
+        }
+        if (FAILED(dup_device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_blit))) {
+            return false;
+        }
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(DupBlitCB);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dup_device->CreateBuffer(&cbd, nullptr, &blit_cb))) {
+            return false;
+        }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        return SUCCEEDED(dup_device->CreateSamplerState(&sd, &point_clamp));
+    }
+
+    bool rebind_output() {
+        dupl.Reset();
+        output1.Reset();
+        if (!dup_device || !target_hwnd) return false;
+
+        HMONITOR cur_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+        if (FAILED(dup_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        if (FAILED(dxgi_dev->GetAdapter(&adapter))) {
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<IDXGIOutput> matched_output;
+        RECT matched_rect{};
+        HMONITOR matched_hmon = cur_mon;
+        for (UINT idx = 0;; ++idx) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> out;
+            if (adapter->EnumOutputs(idx, &out) == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            DXGI_OUTPUT_DESC od{};
+            if (SUCCEEDED(out->GetDesc(&od))) {
+                if (!matched_output) {
+                    matched_output = out;
+                    matched_rect = od.DesktopCoordinates;
+                    matched_hmon = od.Monitor;
+                }
+                if (od.Monitor == cur_mon) {
+                    matched_output = out;
+                    matched_rect = od.DesktopCoordinates;
+                    matched_hmon = od.Monitor;
+                    break;
+                }
+            }
+        }
+        if (!matched_output) {
+            return false;
+        }
+        if (FAILED(matched_output.As(&output1))) {
+            return false;
+        }
+        if (FAILED(output1->DuplicateOutput(dup_device.Get(), &dupl))) {
+            dupl.Reset();
+            return false;
+        }
+        target_mon = matched_hmon;
+        mon_rect = matched_rect;
+        return true;
+    }
+
+    void reset_slots() {
+        pending_slot = -1;
+        active_slot = -1;
+        for (auto& s : slots) {
+            s.consumer_mutex.Reset();
+            s.consumer_tex.Reset();
+            s.dup_mutex.Reset();
+            s.dup_rtv.Reset();
+            s.dup_tex.Reset();
+            s.mutex_key = 0;
+            s.width = 0;
+            s.height = 0;
+            s.ts_us = 0;
+            s.arrival_qpc_us = 0;
+        }
+    }
 };
 
 DxgiDupCapture::DxgiDupCapture(ID3D11Device* device)
@@ -94,8 +275,6 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     }
 
     impl_->target_hwnd = target_hwnd;
-    impl_->target_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
-    device_->GetImmediateContext(&impl_->context);
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
     throw_if_failed(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)), "QueryInterface(IDXGIDevice) failed");
@@ -103,45 +282,35 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
     throw_if_failed(dxgi_dev->GetAdapter(&adapter), "GetAdapter failed");
 
-    Microsoft::WRL::ComPtr<IDXGIOutput> matched_output;
-    for (UINT idx = 0;; ++idx) {
-        Microsoft::WRL::ComPtr<IDXGIOutput> out;
-        if (adapter->EnumOutputs(idx, &out) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        DXGI_OUTPUT_DESC od{};
-        if (SUCCEEDED(out->GetDesc(&od))) {
-            if (!matched_output) {
-                matched_output = out;
-                impl_->mon_rect = od.DesktopCoordinates;
-            }
-            if (od.Monitor == impl_->target_mon) {
-                matched_output = out;
-                impl_->mon_rect = od.DesktopCoordinates;
-                break;
-            }
-        }
-    }
-    if (!matched_output) {
-        throw std::runtime_error("No DXGI output found for target monitor");
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    HRESULT dup_hr = D3D11CreateDevice(
+        adapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels,
+        static_cast<UINT>(std::size(levels)),
+        D3D11_SDK_VERSION,
+        &impl_->dup_device,
+        nullptr,
+        &impl_->dup_context);
+    if (SUCCEEDED(dup_hr) && impl_->dup_device && impl_->dup_context) {
+        impl_->using_shared_device = true;
+    } else {
+        impl_->using_shared_device = false;
+        impl_->dup_device = device_;
+        device_->GetImmediateContext(&impl_->dup_context);
     }
 
-    throw_if_failed(matched_output.As(&impl_->output1), "QueryInterface(IDXGIOutput1) failed");
-    throw_if_failed(
-        impl_->output1->DuplicateOutput(device_, &impl_->dupl),
-        "IDXGIOutput1::DuplicateOutput failed");
+    if (!impl_->rebind_output()) {
+        throw std::runtime_error("IDXGIOutput1::DuplicateOutput failed for target monitor");
+    }
+    impl_->init_blit_pipeline();
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->callback = std::move(on_frame);
-        impl_->pending_slot = -1;
-        impl_->active_slot = -1;
-        impl_->write_slot = 0;
-        for (auto& s : impl_->slots) {
-            s.tex.Reset();
-            s.width = 0;
-            s.height = 0;
-        }
+        impl_->reset_slots();
     }
     if (impl_->frame_event) {
         ResetEvent(impl_->frame_event);
@@ -150,8 +319,9 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     impl_->stop_flag.store(false);
     impl_->worker = std::thread([this]() {
         while (!impl_->stop_flag.load()) {
-            if (!impl_->dupl) {
-                if (FAILED(impl_->output1->DuplicateOutput(device_, &impl_->dupl))) {
+            const HMONITOR cur_mon = MonitorFromWindow(impl_->target_hwnd, MONITOR_DEFAULTTONEAREST);
+            if (!impl_->dupl || (cur_mon && cur_mon != impl_->target_mon)) {
+                if (!impl_->rebind_output()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     continue;
                 }
@@ -165,6 +335,7 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
             }
             if (hr == DXGI_ERROR_ACCESS_LOST) {
                 impl_->dupl.Reset();
+                impl_->output1.Reset();
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 continue;
             }
@@ -173,11 +344,13 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                 continue;
             }
 
+            const uint64_t arrival_qpc_us = query_qpc_us(impl_->qpc_freq);
             const bool has_image = (info.AccumulatedFrames > 0);
             Microsoft::WRL::ComPtr<ID3D11Texture2D> desktop_tex;
             if (has_image && res) {
                 res.As(&desktop_tex);
             }
+            res.Reset();
 
             RECT win_rect{};
             if (desktop_tex && query_target_rect(impl_->target_hwnd, win_rect)) {
@@ -197,6 +370,7 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                     const uint32_t uh = static_cast<uint32_t>(win_h);
 
                     int slot_idx = 0;
+                    uint64_t expected_key = 0;
                     {
                         std::lock_guard<std::mutex> lk(impl_->mu);
                         for (int i = 0; i < 3; ++i) {
@@ -205,70 +379,192 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                                 break;
                             }
                         }
+                        expected_key = impl_->slots[slot_idx].mutex_key;
                     }
 
                     auto& slot = impl_->slots[slot_idx];
-                    if (!slot.tex || slot.width != uw || slot.height != uh || slot.format != ddesc.Format) {
+                    if (!slot.dup_tex || slot.width != uw || slot.height != uh) {
+                        slot.consumer_mutex.Reset();
+                        slot.consumer_tex.Reset();
+                        slot.dup_mutex.Reset();
+                        slot.dup_rtv.Reset();
+                        slot.dup_tex.Reset();
+                        slot.mutex_key = 0;
+                        expected_key = 0;
+
                         D3D11_TEXTURE2D_DESC tdesc{};
                         tdesc.Width = uw;
                         tdesc.Height = uh;
                         tdesc.MipLevels = 1;
                         tdesc.ArraySize = 1;
-                        tdesc.Format = ddesc.Format;
+                        tdesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                         tdesc.SampleDesc.Count = 1;
                         tdesc.Usage = D3D11_USAGE_DEFAULT;
-                        tdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                        if (SUCCEEDED(device_->CreateTexture2D(&tdesc, nullptr, &slot.tex))) {
+                        tdesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                        tdesc.MiscFlags = impl_->using_shared_device ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : 0u;
+
+                        bool created = SUCCEEDED(impl_->dup_device->CreateTexture2D(&tdesc, nullptr, &slot.dup_tex)) &&
+                                       SUCCEEDED(impl_->dup_device->CreateRenderTargetView(slot.dup_tex.Get(), nullptr, &slot.dup_rtv));
+                        if (created && impl_->using_shared_device) {
+                            Microsoft::WRL::ComPtr<IDXGIResource> shared_res;
+                            HANDLE shared_handle = nullptr;
+                            created = SUCCEEDED(slot.dup_tex.As(&slot.dup_mutex)) &&
+                                      SUCCEEDED(slot.dup_tex.As(&shared_res)) &&
+                                      SUCCEEDED(shared_res->GetSharedHandle(&shared_handle)) &&
+                                      shared_handle != nullptr &&
+                                      SUCCEEDED(device_->OpenSharedResource(shared_handle, IID_PPV_ARGS(&slot.consumer_tex))) &&
+                                      SUCCEEDED(slot.consumer_tex.As(&slot.consumer_mutex));
+                        } else if (created) {
+                            slot.consumer_tex = slot.dup_tex;
+                        }
+
+                        if (created) {
                             slot.width = uw;
                             slot.height = uh;
-                            slot.format = ddesc.Format;
                         } else {
-                            slot.tex.Reset();
+                            slot.consumer_mutex.Reset();
+                            slot.consumer_tex.Reset();
+                            slot.dup_mutex.Reset();
+                            slot.dup_rtv.Reset();
+                            slot.dup_tex.Reset();
+                            slot.width = 0;
+                            slot.height = 0;
                         }
                     }
 
-                    if (slot.tex) {
-                        D3D11_BOX src_box{};
-                        src_box.left = static_cast<UINT>(inter_l - impl_->mon_rect.left);
-                        src_box.top = static_cast<UINT>(inter_t - impl_->mon_rect.top);
-                        src_box.right = static_cast<UINT>(inter_r - impl_->mon_rect.left);
-                        src_box.bottom = static_cast<UINT>(inter_b - impl_->mon_rect.top);
-                        src_box.front = 0;
-                        src_box.back = 1;
+                    bool locked_ok = true;
+                    if (slot.dup_tex && slot.dup_mutex) {
+                        locked_ok = (slot.dup_mutex->AcquireSync(expected_key, 50) == S_OK);
+                    }
 
+                    if (slot.dup_tex && locked_ok) {
+                        const bool extends_offscreen =
+                            (inter_l > win_rect.left) || (inter_t > win_rect.top) ||
+                            (inter_r < win_rect.right) || (inter_b < win_rect.bottom);
+                        if (extends_offscreen && slot.dup_rtv) {
+                            const float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                            impl_->dup_context->ClearRenderTargetView(slot.dup_rtv.Get(), kBlack);
+                        }
+
+                        const UINT src_x = static_cast<UINT>(inter_l - impl_->mon_rect.left);
+                        const UINT src_y = static_cast<UINT>(inter_t - impl_->mon_rect.top);
+                        const UINT copy_w = static_cast<UINT>(inter_r - inter_l);
+                        const UINT copy_h = static_cast<UINT>(inter_b - inter_t);
                         const UINT dst_x = static_cast<UINT>(inter_l - win_rect.left);
                         const UINT dst_y = static_cast<UINT>(inter_t - win_rect.top);
-                        impl_->context->CopySubresourceRegion(
-                            slot.tex.Get(), 0, dst_x, dst_y, 0, desktop_tex.Get(), 0, &src_box);
 
-                        uint64_t ts_us = qpc_to_us(info.LastPresentTime.QuadPart, impl_->qpc_freq);
-                        if (ts_us == 0) {
-                            LARGE_INTEGER now{};
-                            QueryPerformanceCounter(&now);
-                            ts_us = qpc_to_us(now.QuadPart, impl_->qpc_freq);
-                        }
-                        slot.ts_us = ts_us;
+                        bool copied = false;
+                        if (ddesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                            D3D11_BOX src_box{src_x, src_y, 0, src_x + copy_w, src_y + copy_h, 1};
+                            impl_->dup_context->CopySubresourceRegion(
+                                slot.dup_tex.Get(), 0, dst_x, dst_y, 0, desktop_tex.Get(), 0, &src_box);
+                            copied = true;
+                        } else if (slot.dup_rtv && impl_->init_blit_pipeline() && ddesc.Width > 0 && ddesc.Height > 0) {
+                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> src_srv;
+                            if (SUCCEEDED(impl_->dup_device->CreateShaderResourceView(desktop_tex.Get(), nullptr, &src_srv))) {
+                                D3D11_MAPPED_SUBRESOURCE mapped{};
+                                if (SUCCEEDED(impl_->dup_context->Map(impl_->blit_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                                    auto* cb = static_cast<DupBlitCB*>(mapped.pData);
+                                    cb->uv_min[0] = static_cast<float>(src_x) / static_cast<float>(ddesc.Width);
+                                    cb->uv_min[1] = static_cast<float>(src_y) / static_cast<float>(ddesc.Height);
+                                    cb->uv_size[0] = static_cast<float>(copy_w) / static_cast<float>(ddesc.Width);
+                                    cb->uv_size[1] = static_cast<float>(copy_h) / static_cast<float>(ddesc.Height);
+                                    cb->is_scrgb_hdr = (ddesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
+                                    cb->pad[0] = cb->pad[1] = cb->pad[2] = 0u;
+                                    impl_->dup_context->Unmap(impl_->blit_cb.Get(), 0);
 
-                        FrameCallback direct_cb;
-                        {
-                            std::lock_guard<std::mutex> lk(impl_->mu);
-                            if (impl_->callback) {
-                                direct_cb = impl_->callback;
-                            } else {
-                                impl_->pending_slot = slot_idx;
+                                    D3D11_VIEWPORT vp{};
+                                    vp.TopLeftX = static_cast<float>(dst_x);
+                                    vp.TopLeftY = static_cast<float>(dst_y);
+                                    vp.Width = static_cast<float>(copy_w);
+                                    vp.Height = static_cast<float>(copy_h);
+                                    vp.MaxDepth = 1.0f;
+
+                                    ID3D11RenderTargetView* rtvs[] = {slot.dup_rtv.Get()};
+                                    ID3D11ShaderResourceView* srvs[] = {src_srv.Get()};
+                                    ID3D11Buffer* cbs[] = {impl_->blit_cb.Get()};
+                                    ID3D11SamplerState* samps[] = {impl_->point_clamp.Get()};
+
+                                    impl_->dup_context->IASetInputLayout(nullptr);
+                                    impl_->dup_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                    impl_->dup_context->VSSetShader(impl_->vs_blit.Get(), nullptr, 0);
+                                    impl_->dup_context->PSSetShader(impl_->ps_blit.Get(), nullptr, 0);
+                                    impl_->dup_context->PSSetConstantBuffers(0, 1, cbs);
+                                    impl_->dup_context->PSSetShaderResources(0, 1, srvs);
+                                    impl_->dup_context->PSSetSamplers(0, 1, samps);
+                                    impl_->dup_context->RSSetViewports(1, &vp);
+                                    impl_->dup_context->OMSetRenderTargets(1, rtvs, nullptr);
+                                    impl_->dup_context->Draw(3, 0);
+
+                                    ID3D11RenderTargetView* null_rtv[1] = {};
+                                    ID3D11ShaderResourceView* null_srv[1] = {};
+                                    impl_->dup_context->OMSetRenderTargets(1, null_rtv, nullptr);
+                                    impl_->dup_context->PSSetShaderResources(0, 1, null_srv);
+                                    copied = true;
+                                }
                             }
                         }
 
-                        if (direct_cb) {
-                            CapturedFrame cf{slot.tex.Get(), slot.ts_us, slot.width, slot.height};
-                            direct_cb(cf);
-                        } else if (impl_->frame_event) {
-                            SetEvent(impl_->frame_event);
+                        if (copied) {
+                            impl_->dup_context->Flush();
+                        }
+                        if (slot.dup_mutex) {
+                            slot.dup_mutex->ReleaseSync(copied ? 1 : expected_key);
+                        }
+
+                        if (copied) {
+                            uint64_t ts_us = qpc_to_us(info.LastPresentTime.QuadPart, impl_->qpc_freq);
+                            if (ts_us == 0) {
+                                ts_us = arrival_qpc_us;
+                            }
+                            slot.ts_us = ts_us;
+                            slot.arrival_qpc_us = arrival_qpc_us;
+
+                            FrameCallback direct_cb;
+                            {
+                                std::lock_guard<std::mutex> lk(impl_->mu);
+                                slot.mutex_key = 1;
+                                if (impl_->callback) {
+                                    direct_cb = impl_->callback;
+                                    impl_->active_slot = slot_idx;
+                                } else {
+                                    impl_->pending_slot = slot_idx;
+                                }
+                            }
+
+                            if (direct_cb) {
+                                bool c_locked = true;
+                                if (slot.consumer_mutex) {
+                                    c_locked = (slot.consumer_mutex->AcquireSync(1, 50) == S_OK);
+                                }
+                                if (c_locked) {
+                                    CapturedFrame cf{
+                                        slot.consumer_tex.Get(),
+                                        slot.ts_us,
+                                        slot.arrival_qpc_us,
+                                        slot.width,
+                                        slot.height
+                                    };
+                                    direct_cb(cf);
+                                    if (slot.consumer_mutex) {
+                                        slot.consumer_mutex->ReleaseSync(0);
+                                    }
+                                    std::lock_guard<std::mutex> lk(impl_->mu);
+                                    slot.mutex_key = 0;
+                                    impl_->active_slot = -1;
+                                } else {
+                                    std::lock_guard<std::mutex> lk(impl_->mu);
+                                    impl_->active_slot = -1;
+                                }
+                            } else if (impl_->frame_event) {
+                                SetEvent(impl_->frame_event);
+                            }
                         }
                     }
                 }
             }
 
+            desktop_tex.Reset();
             impl_->dupl->ReleaseFrame();
         }
     });
@@ -279,7 +575,9 @@ bool DxgiDupCapture::consume_latest_frame(const std::function<void(const Capture
 
     int slot_idx = -1;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> c_mutex;
     uint64_t ts_us = 0;
+    uint64_t arrival_qpc_us = 0;
     uint32_t w = 0;
     uint32_t h = 0;
 
@@ -290,21 +588,37 @@ bool DxgiDupCapture::consume_latest_frame(const std::function<void(const Capture
         impl_->pending_slot = -1;
         impl_->active_slot = slot_idx;
         const auto& s = impl_->slots[slot_idx];
-        tex = s.tex;
+        tex = s.consumer_tex;
+        c_mutex = s.consumer_mutex;
         ts_us = s.ts_us;
+        arrival_qpc_us = s.arrival_qpc_us;
         w = s.width;
         h = s.height;
     }
 
     bool consumed = false;
+    bool released_to_zero = false;
     if (tex && w > 0 && h > 0) {
-        CapturedFrame cf{tex.Get(), ts_us, w, h};
-        consumer(cf);
-        consumed = true;
+        bool locked = true;
+        if (c_mutex) {
+            locked = (c_mutex->AcquireSync(1, 50) == S_OK);
+        }
+        if (locked) {
+            CapturedFrame cf{tex.Get(), ts_us, arrival_qpc_us, w, h};
+            consumer(cf);
+            consumed = true;
+            if (c_mutex) {
+                c_mutex->ReleaseSync(0);
+                released_to_zero = true;
+            }
+        }
     }
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        if (released_to_zero) {
+            impl_->slots[slot_idx].mutex_key = 0;
+        }
         impl_->active_slot = -1;
     }
     return consumed;
@@ -319,17 +633,17 @@ void DxgiDupCapture::stop() {
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->callback = nullptr;
-        impl_->pending_slot = -1;
-        impl_->active_slot = -1;
-        for (auto& s : impl_->slots) {
-            s.tex.Reset();
-            s.width = 0;
-            s.height = 0;
-        }
+        impl_->reset_slots();
     }
     impl_->dupl.Reset();
     impl_->output1.Reset();
-    impl_->context.Reset();
+    impl_->vs_blit.Reset();
+    impl_->ps_blit.Reset();
+    impl_->blit_cb.Reset();
+    impl_->point_clamp.Reset();
+    impl_->dup_context.Reset();
+    impl_->dup_device.Reset();
+    impl_->using_shared_device = false;
 }
 
 } // namespace ofg

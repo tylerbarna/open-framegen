@@ -27,6 +27,7 @@ public:
 
     void pack_frame_luma(ID3D11ShaderResourceView* color_srv);
     bool execute(bool reset_temporal_hints, ID3D11UnorderedAccessView* out_flow_rg16f_uav);
+    void reset_temporal_state();
     void shutdown();
 
     bool is_ready() const { return ready_; }

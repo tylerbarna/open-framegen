@@ -85,6 +85,29 @@ double compute_psnr_rgb(const std::vector<uint8_t>& a, const std::vector<uint8_t
     return 10.0 * std::log10((255.0 * 255.0) / mse);
 }
 
+bool compute_hud_roi_psnr_rgb(
+    const std::vector<uint8_t>& a,
+    const std::vector<uint8_t>& b,
+    const std::vector<uint8_t>& hud_mask,
+    double& out_psnr) {
+    if (a.size() != b.size() || a.size() != hud_mask.size() * 4u) return false;
+    double sse = 0.0;
+    uint64_t count = 0;
+    for (size_t p = 0; p < hud_mask.size(); ++p) {
+        if (hud_mask[p] < 128u) continue;
+        const size_t i = p * 4u;
+        for (int c = 0; c < 3; ++c) {
+            double diff = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
+            sse += diff * diff;
+            ++count;
+        }
+    }
+    if (count == 0) return false;
+    double mse = sse / static_cast<double>(count);
+    out_psnr = (mse <= 1e-9) ? 99.0 : (10.0 * std::log10((255.0 * 255.0) / mse));
+    return true;
+}
+
 double compute_luma_ssim(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
     if (a.size() != b.size() || w < 8 || h < 8) return 0.0;
     auto luma_at = [&](const std::vector<uint8_t>& buf, uint32_t x, uint32_t y) -> double {
@@ -164,17 +187,17 @@ double p99(std::vector<double> vals) {
     return vals[idx];
 }
 
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), needed);
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
     return out;
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     uint32_t width = 2560;
     uint32_t height = 1440;
     double target_fps = 144.0;
@@ -182,11 +205,11 @@ int main(int argc, char** argv) {
     int iters = 30;
     bool force_warp = false;
     ofg::BackendKind backend = ofg::BackendKind::Auto;
-    std::string frames_dir;
+    std::filesystem::path frames_dir;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
+        std::wstring arg = argv[i];
+        if (arg == L"--help" || arg == L"-h") {
             std::cout
                 << "ofg-bench - Offline frame-generation GPU pass profiler & sequence evaluator\n"
                 << "Usage:\n"
@@ -194,15 +217,15 @@ int main(int argc, char** argv) {
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --warp]\n";
             return 0;
         }
-        else if (arg == "--width" && i + 1 < argc) width = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (arg == "--height" && i + 1 < argc) height = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (arg == "--target-fps" && i + 1 < argc) target_fps = std::stod(argv[++i]);
-        else if (arg == "--input-fps" && i + 1 < argc) input_fps = std::stod(argv[++i]);
-        else if (arg == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
-        else if (arg == "--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
-        else if (arg == "--warp") force_warp = true;
-        else if (arg == "--backend" && i + 1 < argc) {
-            std::string b = argv[++i];
+        else if (arg == L"--width" && i + 1 < argc) width = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == L"--height" && i + 1 < argc) height = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == L"--target-fps" && i + 1 < argc) target_fps = std::stod(argv[++i]);
+        else if (arg == L"--input-fps" && i + 1 < argc) input_fps = std::stod(argv[++i]);
+        else if (arg == L"--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
+        else if (arg == L"--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
+        else if (arg == L"--warp") force_warp = true;
+        else if (arg == L"--backend" && i + 1 < argc) {
+            std::string b = wide_to_utf8(argv[++i]);
             if (b == "hlsl") backend = ofg::BackendKind::Hlsl;
             else if (b == "nvof") backend = ofg::BackendKind::NvOf;
             else backend = ofg::BackendKind::Auto;
@@ -224,7 +247,7 @@ int main(int argc, char** argv) {
                 "CoCreateInstance(WICImagingFactory) failed");
 
             std::vector<std::filesystem::path> files;
-            for (const auto& entry : std::filesystem::directory_iterator(utf8_to_wide(frames_dir))) {
+            for (const auto& entry : std::filesystem::directory_iterator(frames_dir)) {
                 if (entry.is_regular_file() && has_image_ext(entry.path())) {
                     files.push_back(entry.path());
                 }
@@ -245,7 +268,7 @@ int main(int argc, char** argv) {
             auto in_tex = interp.create_input_texture(width, height);
             auto out_tex = interp.create_output_texture(width, height);
 
-            std::vector<double> psnrs, ssims, analysis_ms, warp_ms;
+            std::vector<double> psnrs, ssims, hud_psnrs, analysis_ms, warp_ms;
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
             interp.push_frame(in_tex.Get());
             first_img.rgba.clear();
@@ -255,7 +278,7 @@ int main(int argc, char** argv) {
                 auto gt_odd = load_image_rgba_wic(wic.Get(), files[idx - 1]);
                 if (curr_even.width != width || curr_even.height != height ||
                     gt_odd.width != width || gt_odd.height != height) {
-                    std::cerr << "Frame dimensions mismatch near " << files[idx].string() << "\n";
+                    std::wcerr << L"Frame dimensions mismatch near " << files[idx].wstring() << L"\n";
                     return 1;
                 }
 
@@ -266,6 +289,13 @@ int main(int argc, char** argv) {
                 auto pred = interp.download_rgba8(out_tex.Get(), width, height);
                 psnrs.push_back(compute_psnr_rgb(pred, gt_odd.rgba));
                 ssims.push_back(compute_luma_ssim(pred, gt_odd.rgba, width, height));
+                if (interp.frame_count() >= 3) {
+                    auto hud_mask = interp.download_hud_mask_r8();
+                    double hud_psnr = 0.0;
+                    if (compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, hud_mask, hud_psnr)) {
+                        hud_psnrs.push_back(hud_psnr);
+                    }
+                }
                 analysis_ms.push_back(interp.last_timings().analysis_total_ms());
                 warp_ms.push_back(interp.last_timings().pass4_warp_ms);
             }
@@ -279,6 +309,12 @@ int main(int argc, char** argv) {
             std::cout << "Evaluated odd frames: " << psnrs.size() << "\n";
             std::cout << "Mean Odd-Frame PSNR:  " << mean_psnr << " dB\n";
             std::cout << "Mean Odd-Frame SSIM:  " << mean_ssim << "\n";
+            if (!hud_psnrs.empty()) {
+                double mean_hud_psnr = std::accumulate(hud_psnrs.begin(), hud_psnrs.end(), 0.0) / static_cast<double>(hud_psnrs.size());
+                std::cout << "Mean HUD-ROI PSNR:    " << mean_hud_psnr << " dB\n";
+            } else {
+                std::cout << "Mean HUD-ROI PSNR:    N/A (no static HUD pixels detected)\n";
+            }
             std::cout << "Median Analysis GPU:  " << median(analysis_ms) << " ms\n";
             std::cout << "Median Warp GPU:      " << median(warp_ms) << " ms" << std::endl;
             return 0;

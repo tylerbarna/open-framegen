@@ -16,6 +16,14 @@
 
 namespace {
 
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
     int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -55,9 +63,16 @@ void print_help() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RoInitialize(RO_INIT_MULTITHREADED);
+
+    std::vector<std::string> args_u8;
+    args_u8.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        args_u8.push_back(wide_to_utf8(argv[i] ? argv[i] : L""));
+    }
 
     ofg::AppConfig cfg{};
     ofg::CaptureMode capture_mode = ofg::CaptureMode::Auto;
@@ -75,8 +90,8 @@ int main(int argc, char** argv) {
     try {
         // First pass: check if --profile was provided so explicit CLI flags override profile values
         for (int i = 1; i < argc; ++i) {
-            if (std::string(argv[i]) == "--profile" && i + 1 < argc) {
-                profile_name = argv[++i];
+            if (args_u8[i] == "--profile" && i + 1 < argc) {
+                profile_name = args_u8[++i];
             }
         }
         if (!profile_name.empty()) {
@@ -115,7 +130,7 @@ int main(int argc, char** argv) {
         }
 
         for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
+            const std::string& arg = args_u8[i];
             if (arg == "--help" || arg == "-h") {
                 print_help();
                 RoUninitialize();
@@ -140,29 +155,29 @@ int main(int argc, char** argv) {
                 profile_gpu = true;
             } else if (arg == "--max-seconds" && i + 1 < argc) {
                 size_t pos = 0;
-                std::string v = argv[++i];
+                const std::string& v = args_u8[++i];
                 max_seconds = std::stod(v, &pos);
                 if (pos != v.size() || max_seconds < 0.0) {
                     throw std::runtime_error("Invalid --max-seconds value: " + v);
                 }
             } else if (arg == "--window-title" && i + 1 < argc) {
-                window_title_substr = argv[++i];
+                window_title_substr = args_u8[++i];
             } else if (arg == "--hwnd" && i + 1 < argc) {
                 size_t pos = 0;
-                std::string v = argv[++i];
+                const std::string& v = args_u8[++i];
                 uintptr_t raw_hwnd = static_cast<uintptr_t>(std::stoull(v, &pos, 0));
                 if (pos != v.size() || raw_hwnd == 0) {
                     throw std::runtime_error("Invalid --hwnd value: " + v);
                 }
                 explicit_hwnd = reinterpret_cast<HWND>(raw_hwnd);
             } else if (arg == "--target-fps" && i + 1 < argc) {
-                std::string v = argv[++i];
+                const std::string& v = args_u8[++i];
                 if (!ofg::parse_target_fps_mode(v, cfg.rate)) {
                     throw std::runtime_error("Invalid --target-fps value: " + v);
                 }
             } else if (arg == "--multiplier" && i + 1 < argc) {
                 size_t pos = 0;
-                std::string v = argv[++i];
+                const std::string& v = args_u8[++i];
                 double mult = std::stod(v, &pos);
                 if (pos != v.size() || mult < 1.1 || mult > 8.0) {
                     throw std::runtime_error("Invalid --multiplier value (expected 1.1..8.0): " + v);
@@ -170,19 +185,19 @@ int main(int argc, char** argv) {
                 cfg.rate.auto_display_hz = false;
                 cfg.rate.multiplier = mult;
             } else if (arg == "--backend" && i + 1 < argc) {
-                std::string b = argv[++i];
+                const std::string& b = args_u8[++i];
                 if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
                 else if (b == "nvof") cfg.backend = ofg::BackendKind::NvOf;
                 else if (b == "auto") cfg.backend = ofg::BackendKind::Auto;
                 else throw std::runtime_error("Invalid --backend value: " + b);
             } else if (arg == "--capture" && i + 1 < argc) {
-                std::string c = argv[++i];
+                const std::string& c = args_u8[++i];
                 if (c == "wgc") capture_mode = ofg::CaptureMode::Wgc;
                 else if (c == "dxgi") capture_mode = ofg::CaptureMode::DxgiDup;
                 else if (c == "auto") capture_mode = ofg::CaptureMode::Auto;
                 else throw std::runtime_error("Invalid --capture value: " + c);
             } else if (arg == "--hud" && i + 1 < argc) {
-                std::string h = argv[++i];
+                const std::string& h = args_u8[++i];
                 if (h == "strong") {
                     cfg.shader.hud_diff_thresh = 0.025f;
                     cfg.shader.hud_edge_thresh = 0.08f;

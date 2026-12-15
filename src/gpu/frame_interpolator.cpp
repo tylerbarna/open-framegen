@@ -83,6 +83,14 @@ FrameInterpolator::FrameInterpolator(
     srv_desc.Buffer.NumElements = 1;
     throw_if_failed(device_->CreateShaderResourceView(cut_flag_buf_.Get(), &srv_desc, &cut_flag_srv_), "CreateSRV(cut_flag) failed");
 
+    D3D11_BUFFER_DESC cut_stg_desc{};
+    cut_stg_desc.ByteWidth = sizeof(uint32_t);
+    cut_stg_desc.Usage = D3D11_USAGE_STAGING;
+    cut_stg_desc.BindFlags = 0;
+    cut_stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    cut_stg_desc.MiscFlags = 0;
+    throw_if_failed(device_->CreateBuffer(&cut_stg_desc, nullptr, &cut_flag_staging_), "CreateBuffer(cut_flag_staging) failed");
+
     D3D11_QUERY_DESC qd_disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
     throw_if_failed(device_->CreateQuery(&qd_disjoint, &ts_disjoint_), "CreateQuery(disjoint) failed");
     D3D11_QUERY_DESC qd_ts{D3D11_QUERY_TIMESTAMP, 0};
@@ -122,6 +130,8 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     height_ = height;
     input_format_ = input_format;
     frame_count_ = 0;
+    cut_staging_pending_ = false;
+    last_timings_ = {};
 
     for (auto& r : ring_) {
         r = create_tex2d(width, height, input_format_, D3D11_BIND_SHADER_RESOURCE);
@@ -151,6 +161,13 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
             active_backend_ = BackendKind::NvOf;
         }
     }
+}
+
+void FrameInterpolator::reset_temporal_state() {
+    frame_count_ = 0;
+    cut_staging_pending_ = false;
+    last_timings_ = {};
+    nvof_.reset_temporal_state();
 }
 
 void FrameInterpolator::update_cb(
@@ -286,8 +303,26 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     // Pass 1: NVOFA hardware optical flow (or universal HLSL pyramid fallback) -> Median
     bool used_nvof = false;
     if (active_backend_ == BackendKind::NvOf) {
+        bool prev_frame_was_cut = false;
+        bool can_copy_cut = true;
+        if (cut_staging_pending_ && cut_flag_staging_) {
+            D3D11_MAPPED_SUBRESOURCE cut_map{};
+            HRESULT mhr = context_->Map(cut_flag_staging_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &cut_map);
+            if (SUCCEEDED(mhr)) {
+                prev_frame_was_cut = (*static_cast<const uint32_t*>(cut_map.pData) != 0u);
+                context_->Unmap(cut_flag_staging_.Get(), 0);
+                cut_staging_pending_ = false;
+            } else {
+                can_copy_cut = false;
+            }
+        }
+        if (can_copy_cut && cut_flag_staging_) {
+            context_->CopyResource(cut_flag_staging_.Get(), cut_flag_buf_.Get());
+            cut_staging_pending_ = true;
+        }
+
         update_cb(flow_l1_.w, flow_l1_.h, flow_l1_.w, flow_l1_.h, 1u, 0.5f);
-        used_nvof = nvof_.execute(frame_count_ == 2, flow_l1_.uav.Get());
+        used_nvof = nvof_.execute(frame_count_ == 2 || prev_frame_was_cut, flow_l1_.uav.Get());
         if (!used_nvof) {
             active_backend_ = BackendKind::Hlsl;
         }

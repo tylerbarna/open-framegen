@@ -10,6 +10,7 @@ namespace ofg {
 struct CapturedFrame {
     ID3D11Texture2D* texture = nullptr;
     uint64_t system_relative_us = 0;
+    uint64_t arrival_qpc_us = 0;
     uint32_t width = 0;
     uint32_t height = 0;
 };

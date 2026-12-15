@@ -126,7 +126,9 @@ struct GuiState {
     std::filesystem::path settings_path;
 
     std::atomic<bool> session_running{false};
-    bool auto_attach_suppressed = false;
+    std::atomic<bool> auto_attach_suppressed{false};
+    uint32_t session_gen = 0;
+    bool suppress_ui_events = false;
     ofg::LiveSessionController controller;
     std::thread session_thread;
     ofg::LiveSessionStats last_stats{};
@@ -253,6 +255,13 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
 }
 
 void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
+    struct SuppressGuard {
+        bool& flag;
+        bool prev;
+        explicit SuppressGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~SuppressGuard() { flag = prev; }
+    } guard(st->suppress_ui_events);
+
     SetWindowTextW(st->edt_filter, utf8_to_wide(s.window_filter).c_str());
     SendMessageW(st->chk_auto_attach, BM_SETCHECK, s.auto_attach ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(st->chk_vrr_clamp, BM_SETCHECK, s.vrr_clamp ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -357,7 +366,7 @@ void update_status_text(GuiState* st) {
         next_text = st->info_notice;
     } else {
         const auto s = read_settings_from_ui(st);
-        if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
+        if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
             next_text = L"Armed: Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"...";
         } else if (!st->last_stats.exit_reason.empty()) {
             std::wostringstream oss;
@@ -384,6 +393,7 @@ void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
         st->session_thread.join();
     }
 
+    const uint32_t gen = ++st->session_gen;
     st->settings = read_settings_from_ui(st);
     ofg::save_user_settings(st->settings_path, st->settings);
     st->last_error.clear();
@@ -395,25 +405,30 @@ void start_session_for_hwnd(GuiState* st, HWND target_hwnd) {
 
     const ofg::LiveSessionOptions opts = build_session_options(st->settings, target_hwnd);
     HWND gui_hwnd = st->hwnd;
-    st->session_thread = std::thread([st, opts, gui_hwnd]() {
+    st->session_thread = std::thread([st, opts, gui_hwnd, gen]() {
         try {
             st->last_stats = ofg::run_live_session(opts, &st->controller);
         } catch (const std::exception& ex) {
             st->last_error = L"Error: " + utf8_to_wide(ex.what());
+            st->auto_attach_suppressed.store(true);
+        } catch (...) {
+            st->last_error = L"Error: unknown session failure";
+            st->auto_attach_suppressed.store(true);
         }
         st->session_running.store(false);
-        PostMessageW(gui_hwnd, kWmSessionEnded, 0, 0);
+        PostMessageW(gui_hwnd, kWmSessionEnded, static_cast<WPARAM>(gen), 0);
     });
 }
 
 void stop_active_session(GuiState* st, bool suppress_auto_attach) {
     if (suppress_auto_attach) {
-        st->auto_attach_suppressed = true;
+        st->auto_attach_suppressed.store(true);
     }
     st->controller.request_stop();
     if (st->session_thread.joinable()) {
         st->session_thread.join();
     }
+    ++st->session_gen;
     st->session_running.store(false);
     update_controls_enabled(st);
     update_status_text(st);
@@ -474,7 +489,7 @@ void handle_start_click(GuiState* st) {
         return;
     }
 
-    st->auto_attach_suppressed = false;
+    st->auto_attach_suppressed.store(false);
     st->info_notice.clear();
     st->settings = read_settings_from_ui(st);
     ofg::save_user_settings(st->settings_path, st->settings);
@@ -604,12 +619,15 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     populate_profile_list(st, prof->name);
                     st->info_notice = L"Loaded saved profile: " + utf8_to_wide(prof->name);
                 } else {
+                    const bool prev_sup = st->suppress_ui_events;
+                    st->suppress_ui_events = true;
                     SetWindowTextW(st->edt_filter, title_w.c_str());
+                    st->suppress_ui_events = prev_sup;
                     SendMessageW(st->cmb_profiles, CB_SETCURSEL, 0, 0);
                     st->info_notice.clear();
                 }
                 st->last_error.clear();
-                st->auto_attach_suppressed = false;
+                st->auto_attach_suppressed.store(false);
                 update_status_text(st);
             }
         } else if (id == kIdProfileCombo && code == CBN_SELCHANGE) {
@@ -656,15 +674,23 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             update_status_text(st);
         } else if (id == kIdFilterEdit && code == EN_CHANGE) {
-            st->auto_attach_suppressed = false;
-            st->last_error.clear();
+            if (!st->suppress_ui_events) {
+                st->auto_attach_suppressed.store(false);
+                st->last_error.clear();
+                st->info_notice.clear();
+                st->settings = read_settings_from_ui(st);
+                if (!st->self_test_mode) {
+                    ofg::save_user_settings(st->settings_path, st->settings);
+                }
+                update_status_text(st);
+            }
         } else if (id == kIdAutoAttachChk || id == kIdFpsOverlayChk || id == kIdStartMinChk ||
                    id == kIdVrrClampChk || id == kIdTearingChk ||
                    (id == kIdTargetFpsCombo && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE)) ||
                    (id == kIdBackendCombo && code == CBN_SELCHANGE) ||
                    (id == kIdHudCombo && code == CBN_SELCHANGE)) {
             if (id == kIdAutoAttachChk) {
-                st->auto_attach_suppressed = false;
+                st->auto_attach_suppressed.store(false);
                 st->last_error.clear();
             }
             st->info_notice.clear();
@@ -716,13 +742,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case kWmSessionEnded:
-        if (st) {
+        if (st && static_cast<uint32_t>(wp) == st->session_gen) {
             if (st->session_thread.joinable()) {
                 st->session_thread.join();
             }
             st->session_running.store(false);
             if (!st->last_error.empty()) {
-                st->auto_attach_suppressed = true;
+                st->auto_attach_suppressed.store(true);
             }
             update_controls_enabled(st);
             update_status_text(st);
@@ -757,10 +783,13 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == kTimerPoll) {
+            if (!st->session_running.load() && !IsWindowEnabled(st->btn_refresh)) {
+                update_controls_enabled(st);
+            }
             update_status_text(st);
             if (!st->session_running.load()) {
                 const auto s = read_settings_from_ui(st);
-                if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
+                if (s.auto_attach && !st->auto_attach_suppressed.load() && !s.window_filter.empty()) {
                     HWND match = ofg::find_window_by_title_substr(utf8_to_wide(s.window_filter));
                     if (match) {
                         int tlen = GetWindowTextLengthW(match);

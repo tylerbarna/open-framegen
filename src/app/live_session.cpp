@@ -180,6 +180,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
     std::atomic<bool> stop_requested{controller && controller->stop_requested()};
     std::atomic<bool> capture_active{initial_active};
+    std::atomic<uint64_t> pause_epoch{0};
     std::atomic<bool> resize_pending{false};
     std::atomic<uint64_t> heartbeat_us{clock.now_us()};
     const uint64_t start_us = clock.now_us();
@@ -268,6 +269,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         bool has_prev_present = false;
         uint64_t prev_present_us = 0;
         double last_present_dt_ms = 0.0;
+        bool was_paused = !capture_active.load();
+        uint64_t seen_pause_epoch = pause_epoch.load();
+        bool frame_ready_pending = false;
         HANDLE wait_handles[2] = {stop_event, capture->frame_event()};
 
         while (!stop_requested.load()) {
@@ -281,15 +285,33 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
             if (!capture_active.load()) {
                 pacer.reset();
+                interp.reset_temporal_state();
                 has_prev_present = false;
+                frame_ready_pending = false;
+                capture->consume_latest_frame([](const CapturedFrame&) {});
+                seen_pause_epoch = pause_epoch.load();
+                was_paused = true;
                 WaitForSingleObject(stop_event, 25);
                 continue;
             }
 
-            DWORD wait_rc = WaitForMultipleObjects(2, wait_handles, FALSE, 20);
-            if (wait_rc == WAIT_OBJECT_0 || stop_requested.load()) {
-                break;
+            if (was_paused || pause_epoch.load() != seen_pause_epoch) {
+                pacer.reset();
+                interp.reset_temporal_state();
+                has_prev_present = false;
+                frame_ready_pending = false;
+                capture->consume_latest_frame([](const CapturedFrame&) {});
+                seen_pause_epoch = pause_epoch.load();
+                was_paused = false;
             }
+
+            if (!frame_ready_pending) {
+                DWORD wait_rc = WaitForMultipleObjects(2, wait_handles, FALSE, 20);
+                if (wait_rc == WAIT_OBJECT_0 || stop_requested.load()) {
+                    break;
+                }
+            }
+            frame_ready_pending = false;
 
             capture->consume_latest_frame([&](const CapturedFrame& cf) {
                 if (stop_requested.load() || !capture_active.load()) {
@@ -316,11 +338,19 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     analysis_times_ms.push_back(interp.last_timings().analysis_total_ms());
                 }
 
-                const uint64_t arrival_us = clock.now_us();
+                const uint64_t arrival_us = (cf.arrival_qpc_us != 0) ? cf.arrival_qpc_us : clock.now_us();
                 auto jobs = pacer.on_input_frame(arrival_us, cf.system_relative_us);
                 if (controller) {
                     controller->effective_target_hz.store(
                         FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps()));
+                }
+
+                const double t_out_us = pacer.current_output_period_us();
+                const uint64_t late_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(0.75 * t_out_us));
+                bool cycle_overloaded = false;
+                if (opts.profile_gpu && interp.frame_count() >= 2 &&
+                    interp.last_timings().analysis_total_ms() * 1000.0 > 0.75 * pacer.estimated_input_period_us()) {
+                    cycle_overloaded = true;
                 }
 
                 for (size_t idx = 0; idx < jobs.size(); ++idx) {
@@ -330,17 +360,31 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     heartbeat_us.store(clock.now_us());
                     const auto& job = jobs[idx];
 
-                    if (!job.is_passthrough_only &&
-                        idx + 1 < jobs.size() &&
-                        clock.now_us() > job.present_deadline_us + 2000ULL) {
-                        ++stats.dropped_frames;
-                        if (controller) controller->dropped_frames.store(stats.dropped_frames);
-                        continue;
+                    const uint64_t pre_render_now = clock.now_us();
+                    if (!job.is_passthrough_only && pre_render_now > job.present_deadline_us + late_thresh_us) {
+                        const bool has_later_job = (idx + 1 < jobs.size());
+                        const HANDLE fev = capture->frame_event();
+                        const bool newer_waiting = (fev && WaitForSingleObject(fev, 0) == WAIT_OBJECT_0);
+                        if (newer_waiting) {
+                            frame_ready_pending = true;
+                        }
+                        if (has_later_job || newer_waiting || pre_render_now > job.present_deadline_us + 2ULL * late_thresh_us) {
+                            ++stats.dropped_frames;
+                            if (controller) controller->dropped_frames.store(stats.dropped_frames);
+                            cycle_overloaded = true;
+                            if (newer_waiting) {
+                                break;
+                            }
+                            continue;
+                        }
                     }
 
                     interp.render_phase(job.alpha, out_tex.Get());
                     if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         warp_times_ms.push_back(interp.last_timings().pass4_warp_ms);
+                        if (interp.last_timings().pass4_warp_ms * 1000.0 > 0.75 * t_out_us) {
+                            cycle_overloaded = true;
+                        }
                     }
                     if (opts.show_fps_overlay) {
                         const double in_hz = pacer.estimated_input_fps();
@@ -361,14 +405,45 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         interp.render_fps_overlay(out_tex.Get(), hud_buf);
                     }
 
-                    clock.sleep_until_us(job.present_deadline_us);
+                    overlay.wait_for_frame_latency(100);
                     if (stop_requested.load() || !capture_active.load()) {
                         break;
                     }
 
-                    HRESULT hr = overlay.present(out_tex.Get(), d3d.context());
+                    const void* wake_handles[2] = {stop_event, capture->frame_event()};
+                    const SleepResult wake_res = clock.sleep_until_us_interruptible(job.present_deadline_us, wake_handles, 2);
+                    if (stop_requested.load() || !capture_active.load()) {
+                        break;
+                    }
+                    if (wake_res.reason == SleepWakeReason::WakeHandleSignaled) {
+                        if (wake_res.wake_index == 0) {
+                            break;
+                        }
+                        if (wake_res.wake_index == 1) {
+                            frame_ready_pending = true;
+                            const uint64_t wake_now = clock.now_us();
+                            if (job.present_deadline_us > wake_now + 2000ULL) {
+                                if (!job.is_passthrough_only) {
+                                    ++stats.dropped_frames;
+                                    if (controller) controller->dropped_frames.store(stats.dropped_frames);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    HRESULT hr = overlay.present(out_tex.Get(), d3d.context(), false);
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
                         set_exit_reason("dxgi_device_lost");
+                        stop_requested.store(true);
+                        SetEvent(stop_event);
+                        PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
+                        break;
+                    }
+                    if (FAILED(hr)) {
+                        char err_buf[64]{};
+                        std::snprintf(err_buf, sizeof(err_buf), "dxgi_present_error_0x%08X", static_cast<unsigned int>(hr));
+                        set_exit_reason(err_buf);
                         stop_requested.store(true);
                         SetEvent(stop_event);
                         PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
@@ -392,6 +467,13 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         controller->presented_frames.store(stats.presented_frames);
                         controller->synthesized_frames.store(stats.synthesized_frames);
                     }
+                    if (frame_ready_pending) {
+                        break;
+                    }
+                }
+
+                if (cycle_overloaded) {
+                    pacer.report_gpu_overload(true);
                 }
             });
         }
@@ -430,6 +512,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
 
         if (should_active != capture_active.load()) {
+            pause_epoch.fetch_add(1);
             capture_active.store(should_active);
             overlay.set_visible(should_active);
             if (controller) controller->overlay_paused.store(!should_active);

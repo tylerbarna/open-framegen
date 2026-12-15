@@ -215,7 +215,7 @@ All shader passes share identical texture contracts so `Pass 1A` and `Pass 1B` a
   - Schedules `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `200 us` before each deadline (avoiding system-wide `timeBeginPeriod(1)` side effects).
   - Bridges the final `200 us` via `QueryPerformanceCounter` + `_mm_pause()` spin-wait for `< 0.1 ms` present jitter.
 - **Overload & Stall Guard:**
-  - If input capture stalls (`dt > 2.0 * T_in`, such as loading screens or shader compilation hitches) or GPU compute exceeds `0.75 * T_out`, the pacer automatically drops synthetic frame insertion and presents `F_t` directly until cadence stabilizes, preventing runaway latency buildup.
+  - If input capture stalls (`dt > 2.5 * T_in`, such as loading screens or shader compilation hitches) or GPU compute / deadline overrun exceeds `0.75 * T_out`, the pacer automatically drops synthetic frame insertion and presents `F_t` directly until cadence stabilizes, preventing runaway latency buildup.
 
 ### 4.5 G-Sync & FreeSync (VRR) Compatibility (`M5` / Post-MVP)
 Making external overlays play nicely with hardware Variable Refresh Rate (G-Sync / FreeSync) requires careful DWM swapchain management after the core fixed-rate pipeline is stable:
@@ -238,7 +238,7 @@ open-framegen/
 |   |-- open_framegen.rc            # Embedded resource script
 |   `-- app.manifest                # Common Controls v6 + PerMonitorV2 DPI manifest
 |-- scripts/
-|   |-- build_and_test.sh           # MSVC Release build + 12/12 CTest verification
+|   |-- build_and_test.sh           # MSVC Release build + 13/13 CTest verification
 |   |-- install_windows_app.sh      # Installs OpenFrameGen.exe + Start Menu shortcut
 |   `-- test_live_session.sh        # Self-terminating live WGC + overlay smoke test
 |-- third_party/
