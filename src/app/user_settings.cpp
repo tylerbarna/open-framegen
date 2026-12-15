@@ -87,7 +87,37 @@ std::string extract_json_string(const std::string& json, const std::string& key,
             if (next == 'n') val += '\n';
             else if (next == 'r') val += '\r';
             else if (next == 't') val += '\t';
-            else val += next;
+            else if (next == 'b') val += '\b';
+            else if (next == 'f') val += '\f';
+            else if (next == 'u' && i + 4 < json.size()) {
+                unsigned int cp = 0;
+                bool hex_ok = true;
+                for (int k = 1; k <= 4; ++k) {
+                    char hc = json[i + k];
+                    cp <<= 4;
+                    if (hc >= '0' && hc <= '9') cp |= static_cast<unsigned int>(hc - '0');
+                    else if (hc >= 'a' && hc <= 'f') cp |= static_cast<unsigned int>(hc - 'a' + 10);
+                    else if (hc >= 'A' && hc <= 'F') cp |= static_cast<unsigned int>(hc - 'A' + 10);
+                    else { hex_ok = false; break; }
+                }
+                if (hex_ok) {
+                    i += 4;
+                    if (cp < 0x80u) {
+                        val += static_cast<char>(cp);
+                    } else if (cp < 0x800u) {
+                        val += static_cast<char>(0xC0u | (cp >> 6));
+                        val += static_cast<char>(0x80u | (cp & 0x3Fu));
+                    } else {
+                        val += static_cast<char>(0xE0u | (cp >> 12));
+                        val += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                        val += static_cast<char>(0x80u | (cp & 0x3Fu));
+                    }
+                } else {
+                    val += next;
+                }
+            } else {
+                val += next;
+            }
         } else if (c == '"') {
             return val;
         } else {
@@ -326,16 +356,22 @@ bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate) 
     out_rate.auto_display_hz = false;
     out_rate.multiplier = 0.0;
 
-    if (lower == "auto" || lower.find("auto") != std::string::npos) {
+    if (lower == "auto" || lower.find("auto (") == 0) {
         out_rate.auto_display_hz = true;
         return true;
     }
 
     const size_t x_pos = lower.find('x');
     if (x_pos != std::string::npos) {
+        const std::string num_str = trim_ascii(lower.substr(0, x_pos));
+        const std::string suffix = trim_ascii(lower.substr(x_pos + 1));
+        if (num_str.empty() || (!suffix.empty() && suffix[0] != '(')) {
+            return false;
+        }
         try {
-            double mult = std::stod(lower.substr(0, x_pos));
-            if (mult >= 1.1 && mult <= 8.0) {
+            size_t consumed = 0;
+            double mult = std::stod(num_str, &consumed);
+            if (consumed == num_str.size() && mult >= 1.1 && mult <= 8.0) {
                 out_rate.multiplier = mult;
                 return true;
             }
@@ -346,8 +382,9 @@ bool parse_target_fps_mode(const std::string& mode, TargetRateConfig& out_rate) 
     }
 
     try {
-        double hz = std::stod(lower);
-        if (hz >= 24.0 && hz <= 500.0) {
+        size_t consumed = 0;
+        double hz = std::stod(lower, &consumed);
+        if (consumed == lower.size() && hz >= 24.0 && hz <= 500.0) {
             out_rate.target_fps = hz;
             return true;
         }

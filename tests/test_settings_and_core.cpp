@@ -1,0 +1,120 @@
+#include "app/live_session.h"
+#include "app/user_settings.h"
+#include "core/qpc_clock.h"
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <windows.h>
+
+#define ASSERT_TRUE(cond, msg)                                                      \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            std::cerr << "FAIL (" << __LINE__ << "): " << (msg) << "\n";            \
+            return 1;                                                               \
+        }                                                                           \
+    } while (0)
+
+int main() {
+    // 1. parse_target_fps_mode valid & invalid cases
+    {
+        ofg::TargetRateConfig r{};
+        ASSERT_TRUE(ofg::parse_target_fps_mode("auto", r) && r.auto_display_hz && r.multiplier == 0.0, "auto");
+        ASSERT_TRUE(ofg::parse_target_fps_mode("Auto (Display Hz)", r) && r.auto_display_hz, "Auto (Display Hz)");
+        ASSERT_TRUE(ofg::parse_target_fps_mode("144", r) && !r.auto_display_hz && r.multiplier == 0.0 && std::abs(r.target_fps - 144.0) < 1e-6, "144");
+        ASSERT_TRUE(ofg::parse_target_fps_mode("2x", r) && !r.auto_display_hz && std::abs(r.multiplier - 2.0) < 1e-6, "2x");
+        ASSERT_TRUE(ofg::parse_target_fps_mode("2.5x (Input)", r) && std::abs(r.multiplier - 2.5) < 1e-6, "2.5x (Input)");
+
+        // Invalid / trailing-garbage rejection
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("", r), "empty");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("0x", r), "0x");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("-5", r), "-5");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("2abcx", r), "2abcx");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("144abc", r), "144abc");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("NaNx", r), "NaNx");
+        ASSERT_TRUE(!ofg::parse_target_fps_mode("my_auto_game", r), "my_auto_game");
+    }
+
+    // 2. UserSettings JSON round-trip with escaped characters & profiles
+    {
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        std::filesystem::path p = std::filesystem::path(tmp) / L"ofg_test_settings_roundtrip.json";
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+
+        ofg::UserSettings s{};
+        s.window_filter = "Game \"Alpha\" \\ Test";
+        s.target_fps_mode = "2.5x";
+        s.backend = "hlsl";
+        s.hud_strength = "strong";
+        s.vrr_clamp = true;
+        s.allow_tearing = true;
+        s.auto_attach = true;
+        s.show_fps_overlay = true;
+        s.start_minimized = true;
+
+        ofg::WindowProfile p1{};
+        p1.name = "Short";
+        p1.window_filter = "Genshin";
+        p1.target_fps_mode = "144";
+        p1.backend = "nvof";
+        ofg::upsert_profile(s, p1);
+
+        ofg::WindowProfile p2{};
+        p2.name = "Specific";
+        p2.window_filter = "Genshin Impact";
+        p2.target_fps_mode = "165";
+        p2.backend = "auto";
+        p2.show_fps_overlay = true;
+        ofg::upsert_profile(s, p2);
+
+        ASSERT_TRUE(ofg::save_user_settings(p, s), "save_user_settings");
+        ofg::UserSettings loaded = ofg::load_user_settings(p);
+        std::filesystem::remove(p, ec);
+
+        ASSERT_TRUE(loaded.window_filter == s.window_filter, "escaped window_filter roundtrip");
+        ASSERT_TRUE(loaded.target_fps_mode == "2.5x", "target_fps_mode roundtrip");
+        ASSERT_TRUE(loaded.vrr_clamp && loaded.allow_tearing && loaded.auto_attach, "bool flags roundtrip");
+        ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized, "hud/minimized flags roundtrip");
+        ASSERT_TRUE(loaded.profiles.size() == 2, "profiles count");
+
+        const auto* matched = ofg::find_matching_profile(loaded, "Genshin Impact - Luna");
+        ASSERT_TRUE(matched != nullptr && matched->name == "Specific", "longest-match profile");
+
+        ASSERT_TRUE(ofg::remove_profile(loaded, "Specific"), "remove_profile");
+        ASSERT_TRUE(loaded.profiles.size() == 1, "profiles count after remove");
+    }
+
+    // 3. LiveSessionController::reset resets public counters
+    {
+        ofg::LiveSessionController ctrl;
+        ctrl.captured_frames.store(42);
+        ctrl.presented_frames.store(100);
+        ctrl.synthesized_frames.store(58);
+        ctrl.dropped_frames.store(3);
+        ctrl.effective_target_hz.store(144.0);
+        ctrl.recent_present_dt_ms.store(6.94);
+        ctrl.overlay_paused.store(true);
+        ctrl.reset();
+        ASSERT_TRUE(ctrl.captured_frames.load() == 0, "reset captured_frames");
+        ASSERT_TRUE(ctrl.presented_frames.load() == 0, "reset presented_frames");
+        ASSERT_TRUE(ctrl.synthesized_frames.load() == 0, "reset synthesized_frames");
+        ASSERT_TRUE(ctrl.dropped_frames.load() == 0, "reset dropped_frames");
+        ASSERT_TRUE(ctrl.effective_target_hz.load() == 0.0, "reset effective_target_hz");
+        ASSERT_TRUE(ctrl.recent_present_dt_ms.load() == 0.0, "reset recent_present_dt_ms");
+        ASSERT_TRUE(!ctrl.overlay_paused.load(), "reset overlay_paused");
+    }
+
+    // 4. QpcClock monotonicity
+    {
+        ofg::QpcClock clk;
+        uint64_t t0 = clk.now_us();
+        Sleep(2);
+        uint64_t t1 = clk.now_us();
+        ASSERT_TRUE(t1 >= t0, "QpcClock monotonic");
+    }
+
+    std::cout << "test_settings_and_core passed\n";
+    return 0;
+}

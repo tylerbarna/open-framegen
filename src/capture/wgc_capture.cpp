@@ -52,7 +52,7 @@ struct WgcCapture::Impl {
 };
 
 WgcCapture::WgcCapture(ID3D11Device* device)
-    : device_(device), impl_(std::make_unique<Impl>()) {
+    : device_(device), impl_(std::make_shared<Impl>()) {
     impl_->frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 }
 
@@ -123,13 +123,15 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
         ResetEvent(impl_->frame_event);
     }
 
+    std::weak_ptr<Impl> weak_impl = impl_;
     auto handler = Microsoft::WRL::Callback<
         Microsoft::WRL::Implements<
             Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
             __FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable,
             Microsoft::WRL::FtmBase>>(
-        [this](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* pool, IInspectable*) -> HRESULT {
-            if (!pool) return S_OK;
+        [weak_impl](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* pool, IInspectable*) -> HRESULT {
+            auto impl = weak_impl.lock();
+            if (!impl || !pool) return S_OK;
             Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> frame;
             if (FAILED(pool->TryGetNextFrame(&frame)) || !frame) {
                 return S_OK;
@@ -137,11 +139,11 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
 
             FrameCallback direct_cb;
             {
-                std::lock_guard<std::mutex> lk(impl_->mu);
-                if (impl_->callback) {
-                    direct_cb = impl_->callback;
+                std::lock_guard<std::mutex> lk(impl->mu);
+                if (impl->callback) {
+                    direct_cb = impl->callback;
                 } else {
-                    std::swap(impl_->pending_frame, frame);
+                    std::swap(impl->pending_frame, frame);
                 }
             }
 
@@ -149,8 +151,8 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
                 if (frame) {
                     close_winrt_object(frame.Get());
                 }
-                if (impl_->frame_event) {
-                    SetEvent(impl_->frame_event);
+                if (impl->frame_event) {
+                    SetEvent(impl->frame_event);
                 }
                 return S_OK;
             }

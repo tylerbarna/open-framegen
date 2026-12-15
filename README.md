@@ -10,7 +10,7 @@ An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-g
 
 ### Build, Install & Test (WSL + Windows SDK / MSVC)
 ```bash
-bash scripts/build_and_test.sh       # Compiles Release targets (-j 4) + runs 12/12 CTest GPU & WARP suites
+bash scripts/build_and_test.sh       # Compiles Release targets (-j 4) + runs 13/13 CTest GPU & WARP suites
 bash scripts/install_windows_app.sh  # Installs OpenFrameGen.exe to %LOCALAPPDATA%\Programs\OpenFrameGen + Start Menu shortcut
 bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + overlay smoke test
 ```
@@ -29,9 +29,10 @@ bash scripts/test_live_session.sh    # Runs self-terminating 60 -> 144 Hz WGC + 
 # 2. List capturable windows and sizes
 .\open-framegen.exe --list-windows
 
-# 3. Attach to a borderless/windowed game at 144 Hz, 2x multiplier, or saved profile
+# 3. Attach to a borderless/windowed game at 144 Hz, 2x multiplier, DXGI fallback, or saved profile
 .\open-framegen.exe --window-title "Genshin Impact" --target-fps 144 --backend auto --show-fps
 .\open-framegen.exe --window-title "Genshin Impact" --target-fps auto --vrr-clamp --allow-tearing
+.\open-framegen.exe --window-title "Genshin Impact" --capture auto --target-fps 2x
 .\open-framegen.exe --profile "Genshin Impact"
 ```
 
@@ -255,7 +256,7 @@ open-framegen/
 |   `-- fps_overlay.hlsl            # Optional compact VRAM-resident FPS / backend HUD pill
 |-- src/
 |   |-- core/                       # Logging, COM helpers, high-res QPC timer, config JSON
-|   |-- capture/                    # WGC FreeThreaded backend
+|   |-- capture/                    # WGC FreeThreaded + DXGI OutputDuplication fallback backend
 |   |-- gpu/                        # D3D11 device, shader/.cso loader, Pass 0..4 runner, NVOFA loader
 |   |-- overlay/                    # DirectComposition / ALLOW_TEARING click-through HWND
 |   |-- pacing/                     # Rolling T_in estimator + dual-deadline pacer + stall guard
@@ -269,8 +270,9 @@ open-framegen/
     |-- test_flow_accuracy.cpp
     |-- test_hud_mask.cpp
     |-- test_nvof_backend.cpp
+    |-- test_pacer_math.cpp
     |-- test_scene_cut.cpp
-    `-- test_pacer_math.cpp
+    `-- test_settings_and_core.cpp
 ```
 
 ---
@@ -301,7 +303,7 @@ Runs on either the local hardware GPU or headless Microsoft `WARP` (`D3D_DRIVER_
 
 | Milestone | Deliverable | Verification Status |
 | :--- | :--- | :--- |
-| **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` `.cso` shader compiler + fallback, `WARP` headless test runner | Done (`12/12` CTest GPU & WARP tests pass in `~5.8 s`) |
+| **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` `.cso` shader compiler + fallback, `WARP` headless test runner | Done (`13/13` CTest GPU & WARP tests pass in `~6 s`) |
 | **M1** | `WGC` `CreateForWindow` -> `DirectComposition` click-through `60 Hz` passthrough + `SetWinEventHook` + `Ctrl+Shift+F12` + `3.0 s` watchdog | Done (`test_live_session.sh`: clean teardown, zero leaked handles/processes) |
 | **M2** | Rolling `T_in` estimator + continuous-phase `N -> M Hz` pacer (`120 / 144 / 165 / 240 / custom Hz` via `CreateWaitableTimerExW` + waitable swapchain) | Done (`test_pacer_math` + live `60 -> 144 Hz` `present_dt p50/p95 = 6.99 / 7.25 ms`, `0` dropped frames) |
 | **M3** | Universal HLSL `cs_5_0` pipeline (`Pass 0, 1A, 2, 3, 4`) + `ofg-bench` CLI | Done (`2560x1440` RTX 2080 HLSL: `2.390 ms` flow, `3.366 ms` median full cycle) |

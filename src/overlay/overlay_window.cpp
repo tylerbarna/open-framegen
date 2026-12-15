@@ -128,14 +128,17 @@ void OverlayWindow::update_bounds(const RECT& bounds) {
         static_cast<int>(h),
         SWP_NOACTIVATE);
 
-    if ((w != width_ || h != height_) && swapchain_) {
-        width_ = w;
-        height_ = h;
-        const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                           (tearing_enabled_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
-        if (SUCCEEDED(swapchain_->ResizeBuffers(3, width_, height_, DXGI_FORMAT_R8G8B8A8_UNORM, flags))) {
-            if (dcomp_device_) {
-                dcomp_device_->Commit();
+    if (w != width_ || h != height_) {
+        std::lock_guard<std::mutex> lk(swapchain_mu_);
+        if ((w != width_ || h != height_) && swapchain_) {
+            width_ = w;
+            height_ = h;
+            const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                               (tearing_enabled_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+            if (SUCCEEDED(swapchain_->ResizeBuffers(3, width_, height_, DXGI_FORMAT_R8G8B8A8_UNORM, flags))) {
+                if (dcomp_device_) {
+                    dcomp_device_->Commit();
+                }
             }
         }
     }
@@ -148,10 +151,19 @@ void OverlayWindow::set_visible(bool visible) {
 }
 
 HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context) {
-    if (!swapchain_ || !frame_rgba8 || !context) return S_OK;
-    if (frame_latency_waitable_) {
-        WaitForSingleObjectEx(frame_latency_waitable_, 100, TRUE);
+    if (!frame_rgba8 || !context) return S_OK;
+    HANDLE waitable = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(swapchain_mu_);
+        if (!swapchain_) return S_OK;
+        waitable = frame_latency_waitable_;
     }
+    if (waitable) {
+        WaitForSingleObjectEx(waitable, 100, TRUE);
+    }
+
+    std::lock_guard<std::mutex> lk(swapchain_mu_);
+    if (!swapchain_) return S_OK;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backbuffer;
     HRESULT hr = swapchain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
@@ -185,14 +197,17 @@ HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext
 }
 
 void OverlayWindow::destroy() {
-    if (frame_latency_waitable_) {
-        CloseHandle(frame_latency_waitable_);
-        frame_latency_waitable_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(swapchain_mu_);
+        if (frame_latency_waitable_) {
+            CloseHandle(frame_latency_waitable_);
+            frame_latency_waitable_ = nullptr;
+        }
+        swapchain_.Reset();
+        dcomp_visual_.Reset();
+        dcomp_target_.Reset();
+        dcomp_device_.Reset();
     }
-    swapchain_.Reset();
-    dcomp_visual_.Reset();
-    dcomp_target_.Reset();
-    dcomp_device_.Reset();
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;

@@ -186,7 +186,15 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--width" && i + 1 < argc) width = static_cast<uint32_t>(std::stoul(argv[++i]));
+        if (arg == "--help" || arg == "-h") {
+            std::cout
+                << "ofg-bench - Offline frame-generation GPU pass profiler & sequence evaluator\n"
+                << "Usage:\n"
+                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --backend auto|nvof|hlsl --warp]\n"
+                << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --warp]\n";
+            return 0;
+        }
+        else if (arg == "--width" && i + 1 < argc) width = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--height" && i + 1 < argc) height = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--target-fps" && i + 1 < argc) target_fps = std::stod(argv[++i]);
         else if (arg == "--input-fps" && i + 1 < argc) input_fps = std::stod(argv[++i]);
@@ -210,38 +218,26 @@ int main(int argc, char** argv) {
                 ~CoUninitGuard() { CoUninitialize(); }
             } co_guard;
 
-            std::vector<LoadedImage> images;
-            {
-                Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
-                ofg::throw_if_failed(
-                    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)),
-                    "CoCreateInstance(WICImagingFactory) failed");
+            Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+            ofg::throw_if_failed(
+                CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)),
+                "CoCreateInstance(WICImagingFactory) failed");
 
-                std::vector<std::filesystem::path> files;
-                for (const auto& entry : std::filesystem::directory_iterator(utf8_to_wide(frames_dir))) {
-                    if (entry.is_regular_file() && has_image_ext(entry.path())) {
-                        files.push_back(entry.path());
-                    }
-                }
-                std::sort(files.begin(), files.end());
-                if (files.size() < 3) {
-                    std::cerr << "ofg-bench --frames-dir requires at least 3 image frames.\n";
-                    return 1;
-                }
-
-                images.reserve(files.size());
-                for (const auto& f : files) {
-                    auto img = load_image_rgba_wic(wic.Get(), f);
-                    if (!images.empty() && (img.width != images[0].width || img.height != images[0].height)) {
-                        std::cerr << "Frame dimensions mismatch in " << f.string() << "\n";
-                        return 1;
-                    }
-                    images.push_back(std::move(img));
+            std::vector<std::filesystem::path> files;
+            for (const auto& entry : std::filesystem::directory_iterator(utf8_to_wide(frames_dir))) {
+                if (entry.is_regular_file() && has_image_ext(entry.path())) {
+                    files.push_back(entry.path());
                 }
             }
+            std::sort(files.begin(), files.end());
+            if (files.size() < 3) {
+                std::cerr << "ofg-bench --frames-dir requires at least 3 image frames.\n";
+                return 1;
+            }
 
-            width = images[0].width;
-            height = images[0].height;
+            LoadedImage first_img = load_image_rgba_wic(wic.Get(), files[0]);
+            width = first_img.width;
+            height = first_img.height;
             ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend);
             interp.initialize(width, height);
             interp.set_profiling_enabled(true);
@@ -250,18 +246,26 @@ int main(int argc, char** argv) {
             auto out_tex = interp.create_output_texture(width, height);
 
             std::vector<double> psnrs, ssims, analysis_ms, warp_ms;
-            interp.upload_rgba8(in_tex.Get(), images[0].rgba, width, height);
+            interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
             interp.push_frame(in_tex.Get());
+            first_img.rgba.clear();
 
-            for (size_t idx = 2; idx < images.size(); idx += 2) {
-                interp.upload_rgba8(in_tex.Get(), images[idx].rgba, width, height);
+            for (size_t idx = 2; idx < files.size(); idx += 2) {
+                auto curr_even = load_image_rgba_wic(wic.Get(), files[idx]);
+                auto gt_odd = load_image_rgba_wic(wic.Get(), files[idx - 1]);
+                if (curr_even.width != width || curr_even.height != height ||
+                    gt_odd.width != width || gt_odd.height != height) {
+                    std::cerr << "Frame dimensions mismatch near " << files[idx].string() << "\n";
+                    return 1;
+                }
+
+                interp.upload_rgba8(in_tex.Get(), curr_even.rgba, width, height);
                 interp.push_frame(in_tex.Get());
                 interp.render_phase(0.5f, out_tex.Get());
 
                 auto pred = interp.download_rgba8(out_tex.Get(), width, height);
-                const auto& gt = images[idx - 1].rgba;
-                psnrs.push_back(compute_psnr_rgb(pred, gt));
-                ssims.push_back(compute_luma_ssim(pred, gt, width, height));
+                psnrs.push_back(compute_psnr_rgb(pred, gt_odd.rgba));
+                ssims.push_back(compute_luma_ssim(pred, gt_odd.rgba, width, height));
                 analysis_ms.push_back(interp.last_timings().analysis_total_ms());
                 warp_ms.push_back(interp.last_timings().pass4_warp_ms);
             }
@@ -269,7 +273,7 @@ int main(int argc, char** argv) {
             double mean_psnr = std::accumulate(psnrs.begin(), psnrs.end(), 0.0) / std::max<size_t>(1, psnrs.size());
             double mean_ssim = std::accumulate(ssims.begin(), ssims.end(), 0.0) / std::max<size_t>(1, ssims.size());
             std::wcout << L"ofg-bench sequence: " << ctx.adapter_info().description
-                       << L" (" << width << L"x" << height << L", " << images.size()
+                       << L" (" << width << L"x" << height << L", " << files.size()
                        << L" frames, backend=" << (interp.active_backend() == ofg::BackendKind::NvOf ? L"NVOFA" : L"HLSL") << L")\n";
             std::cout << std::fixed << std::setprecision(3);
             std::cout << "Evaluated odd frames: " << psnrs.size() << "\n";

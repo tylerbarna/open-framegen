@@ -1,6 +1,7 @@
 #include "app/live_session.h"
 
 #include "app/window_finder.h"
+#include "capture/dxgi_dup_capture.h"
 #include "capture/wgc_capture.h"
 #include "core/qpc_clock.h"
 #include "gpu/d3d11_context.h"
@@ -107,7 +108,7 @@ void CALLBACK live_win_event_proc(
         return;
     }
 
-    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+    if (event >= EVENT_OBJECT_CREATE && event <= EVENT_OBJECT_LOCATIONCHANGE) {
         if (hwnd != ctx->target_hwnd || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
             return;
         }
@@ -151,8 +152,28 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     auto out_tex = interp.create_output_texture(overlay.width(), overlay.height());
 
     FramePacer pacer(cfg.rate);
-    WgcCapture capture(d3d.device());
-    capture.start(opts.target_hwnd, nullptr);
+    std::unique_ptr<ICaptureBackend> capture;
+    std::string capture_name = "WGC";
+    if (opts.capture_mode == CaptureMode::DxgiDup) {
+        capture = std::make_unique<DxgiDupCapture>(d3d.device());
+        capture->start(opts.target_hwnd, nullptr);
+        capture_name = "DXGI_Dup";
+    } else {
+        auto wgc = std::make_unique<WgcCapture>(d3d.device());
+        try {
+            wgc->start(opts.target_hwnd, nullptr);
+            capture = std::move(wgc);
+            capture_name = "WGC";
+        } catch (...) {
+            if (opts.capture_mode == CaptureMode::Wgc) {
+                throw;
+            }
+            auto dup = std::make_unique<DxgiDupCapture>(d3d.device());
+            dup->start(opts.target_hwnd, nullptr);
+            capture = std::move(dup);
+            capture_name = "DXGI_Dup";
+        }
+    }
 
     HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE render_done_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -191,8 +212,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         : FALSE;
 
     LiveSessionStats stats{};
-    stats.border_suppressed = capture.is_borderless_suppressed();
+    stats.border_suppressed = capture->is_borderless_suppressed();
     stats.active_backend = backend_label(interp.active_backend());
+    stats.active_capture = capture_name;
     std::vector<double> present_dts_ms;
     std::vector<double> analysis_times_ms;
     std::vector<double> warp_times_ms;
@@ -242,9 +264,11 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     });
 
     std::thread render_thread([&]() {
+        try {
         bool has_prev_present = false;
         uint64_t prev_present_us = 0;
-        HANDLE wait_handles[2] = {stop_event, capture.frame_event()};
+        double last_present_dt_ms = 0.0;
+        HANDLE wait_handles[2] = {stop_event, capture->frame_event()};
 
         while (!stop_requested.load()) {
             heartbeat_us.store(clock.now_us());
@@ -267,7 +291,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 break;
             }
 
-            capture.consume_latest_frame([&](const CapturedFrame& cf) {
+            capture->consume_latest_frame([&](const CapturedFrame& cf) {
                 if (stop_requested.load() || !capture_active.load()) {
                     return;
                 }
@@ -321,8 +345,8 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     if (opts.show_fps_overlay) {
                         const double in_hz = pacer.estimated_input_fps();
                         const double out_hz = FramePacer::effective_target_fps(cfg.rate, in_hz);
-                        const double dt_ms = has_prev_present && controller
-                            ? controller->recent_present_dt_ms.load()
+                        const double dt_ms = has_prev_present
+                            ? last_present_dt_ms
                             : (1000.0 / std::max(out_hz, 1.0));
                         char hud_buf[64]{};
                         std::snprintf(
@@ -354,6 +378,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     uint64_t present_now = clock.now_us();
                     if (has_prev_present && present_now >= prev_present_us) {
                         double dt_ms = static_cast<double>(present_now - prev_present_us) / 1000.0;
+                        last_present_dt_ms = dt_ms;
                         present_dts_ms.push_back(dt_ms);
                         if (controller) controller->recent_present_dt_ms.store(dt_ms);
                     }
@@ -369,6 +394,19 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
                 }
             });
+        }
+        } catch (const std::exception& ex) {
+            set_exit_reason(std::string("render_error: ") + ex.what());
+            stop_requested.store(true);
+            if (stop_event) SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+            PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
+        } catch (...) {
+            set_exit_reason("render_error_unknown");
+            stop_requested.store(true);
+            if (stop_event) SetEvent(stop_event);
+            if (overlay.hwnd()) ShowWindowAsync(overlay.hwnd(), SW_HIDE);
+            PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
         }
 
         if (render_done_event) {
@@ -480,7 +518,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         watchdog_thread.join();
     }
 
-    capture.stop();
+    capture->stop();
     overlay.destroy();
 
     if (controller) {

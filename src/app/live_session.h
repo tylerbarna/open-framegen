@@ -11,9 +11,16 @@
 
 namespace ofg {
 
+enum class CaptureMode {
+    Auto = 0,
+    Wgc = 1,
+    DxgiDup = 2
+};
+
 struct LiveSessionOptions {
     HWND target_hwnd = nullptr;
     AppConfig app_cfg{};
+    CaptureMode capture_mode = CaptureMode::Auto;
     bool allow_tearing = false;
     bool show_fps_overlay = false;
     bool no_foreground_gate = false;
@@ -35,6 +42,7 @@ struct LiveSessionStats {
     double effective_target_hz = 0.0;
     bool border_suppressed = false;
     std::string active_backend;
+    std::string active_capture;
     std::string exit_reason;
 };
 
@@ -45,13 +53,13 @@ public:
         stop_requested_.store(false);
         session_tid_ = 0;
         stop_event_ = nullptr;
-        captured_frames_.store(0);
-        presented_frames_.store(0);
-        synthesized_frames_.store(0);
-        dropped_frames_.store(0);
-        effective_target_hz_.store(0.0);
-        recent_present_dt_ms_.store(0.0);
-        overlay_paused_.store(false);
+        captured_frames.store(0);
+        presented_frames.store(0);
+        synthesized_frames.store(0);
+        dropped_frames.store(0);
+        effective_target_hz.store(0.0);
+        recent_present_dt_ms.store(0.0);
+        overlay_paused.store(false);
         active_backend_.clear();
     }
 
@@ -111,14 +119,6 @@ private:
     std::atomic<bool> stop_requested_{false};
     DWORD session_tid_ = 0;
     HANDLE stop_event_ = nullptr;
-
-    std::atomic<uint64_t> captured_frames_{0};
-    std::atomic<uint64_t> presented_frames_{0};
-    std::atomic<uint64_t> synthesized_frames_{0};
-    std::atomic<uint64_t> dropped_frames_{0};
-    std::atomic<double> effective_target_hz_{0.0};
-    std::atomic<double> recent_present_dt_ms_{0.0};
-    std::atomic<bool> overlay_paused_{false};
     std::string active_backend_;
 };
 

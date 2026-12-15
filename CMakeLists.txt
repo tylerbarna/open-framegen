@@ -91,6 +91,7 @@ add_library(ofg_core STATIC
     src/gpu/frame_interpolator.cpp
     src/pacing/frame_pacer.cpp
     src/capture/wgc_capture.cpp
+    src/capture/dxgi_dup_capture.cpp
     src/overlay/overlay_window.cpp
 )
 add_dependencies(ofg_core ofg_validate_shaders)
@@ -154,6 +155,14 @@ add_executable(test_pacer_math tests/test_pacer_math.cpp)
 target_compile_options(test_pacer_math PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(test_pacer_math PRIVATE ofg_core)
 add_test(NAME test_pacer_math COMMAND test_pacer_math)
+
+add_executable(test_settings_and_core
+    tests/test_settings_and_core.cpp
+    src/app/user_settings.cpp
+)
+target_compile_options(test_settings_and_core PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(test_settings_and_core PRIVATE ofg_core)
+add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
 
 ofg_add_gpu_test(test_scene_cut tests/test_scene_cut.cpp)
 ofg_add_gpu_test(test_flow_accuracy tests/test_flow_accuracy.cpp)

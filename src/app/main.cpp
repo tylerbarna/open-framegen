@@ -37,9 +37,10 @@ void print_help() {
         << "  --list-windows          List visible capturable windows and their sizes\n"
         << "  --window-title <substr> Case-insensitive substring match for target window\n"
         << "  --hwnd <hex_or_dec>     Explicit target window HWND\n"
-        << "  --target-fps <hz|auto>  Target output FPS (e.g. 120, 144, 165, 240, or auto)\n"
+        << "  --target-fps <hz|auto>  Target output FPS (e.g. 120, 144, 165, 240, 2x, or auto)\n"
         << "  --multiplier <m>        Multiplier relative to input FPS (e.g. 2.0, 2.4, 2.75)\n"
         << "  --backend <mode>        Motion backend: auto (default), nvof, or hlsl\n"
+        << "  --capture <mode>        Capture backend: auto (default), wgc, or dxgi\n"
         << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / Independent Flip)\n"
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
     RoInitialize(RO_INIT_MULTITHREADED);
 
     ofg::AppConfig cfg{};
+    ofg::CaptureMode capture_mode = ofg::CaptureMode::Auto;
     bool probe = false;
     bool list_windows = false;
     bool allow_tearing = false;
@@ -70,104 +72,134 @@ int main(int argc, char** argv) {
     std::string profile_name;
     HWND explicit_hwnd = nullptr;
 
-    // First pass: check if --profile was provided so explicit CLI flags override profile values
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--profile" && i + 1 < argc) {
-            profile_name = argv[++i];
-        }
-    }
-    if (!profile_name.empty()) {
-        const auto settings = ofg::load_user_settings(ofg::default_settings_path());
-        const ofg::WindowProfile* matched = nullptr;
-        for (const auto& p : settings.profiles) {
-            if (_stricmp(p.name.c_str(), profile_name.c_str()) == 0 ||
-                _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0) {
-                matched = &p;
-                break;
+    try {
+        // First pass: check if --profile was provided so explicit CLI flags override profile values
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--profile" && i + 1 < argc) {
+                profile_name = argv[++i];
             }
         }
-        if (!matched) {
-            matched = ofg::find_matching_profile(settings, profile_name);
-        }
-        if (!matched) {
-            std::cerr << "Saved profile \"" << profile_name << "\" not found in settings.json.\n";
-            RoUninitialize();
-            return 1;
-        }
-        window_title_substr = matched->window_filter;
-        ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
-        cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
-        allow_tearing = matched->allow_tearing;
-        show_fps_overlay = matched->show_fps_overlay;
-        if (matched->backend == "nvof") cfg.backend = ofg::BackendKind::NvOf;
-        else if (matched->backend == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
-        else cfg.backend = ofg::BackendKind::Auto;
-        if (matched->hud_strength == "strong") {
-            cfg.shader.hud_diff_thresh = 0.025f;
-            cfg.shader.hud_edge_thresh = 0.08f;
-        } else if (matched->hud_strength == "off") {
-            cfg.shader.hud_diff_thresh = 0.0f;
-            cfg.shader.hud_edge_thresh = 999.0f;
-        }
-    }
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_help();
-            RoUninitialize();
-            return 0;
-        } else if (arg == "--probe") {
-            probe = true;
-        } else if (arg == "--list-windows") {
-            list_windows = true;
-        } else if (arg == "--warp") {
-            cfg.force_warp = true;
-        } else if (arg == "--vrr-clamp") {
-            cfg.rate.vrr_ceiling_clamp = true;
-        } else if (arg == "--allow-tearing") {
-            allow_tearing = true;
-        } else if (arg == "--show-fps") {
-            show_fps_overlay = true;
-        } else if (arg == "--profile" && i + 1 < argc) {
-            ++i;
-        } else if (arg == "--no-foreground-gate") {
-            no_fg_gate = true;
-        } else if (arg == "--profile-gpu") {
-            profile_gpu = true;
-        } else if (arg == "--max-seconds" && i + 1 < argc) {
-            max_seconds = std::stod(argv[++i]);
-        } else if (arg == "--window-title" && i + 1 < argc) {
-            window_title_substr = argv[++i];
-        } else if (arg == "--hwnd" && i + 1 < argc) {
-            explicit_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::stoull(argv[++i], nullptr, 0)));
-        } else if (arg == "--target-fps" && i + 1 < argc) {
-            std::string v = argv[++i];
-            if (v == "auto") {
-                cfg.rate.auto_display_hz = true;
-            } else {
-                cfg.rate.target_fps = std::stod(v);
+        if (!profile_name.empty()) {
+            const auto settings = ofg::load_user_settings(ofg::default_settings_path());
+            const ofg::WindowProfile* matched = nullptr;
+            for (const auto& p : settings.profiles) {
+                if (_stricmp(p.name.c_str(), profile_name.c_str()) == 0 ||
+                    _stricmp(p.window_filter.c_str(), profile_name.c_str()) == 0) {
+                    matched = &p;
+                    break;
+                }
             }
-        } else if (arg == "--multiplier" && i + 1 < argc) {
-            cfg.rate.multiplier = std::stod(argv[++i]);
-        } else if (arg == "--backend" && i + 1 < argc) {
-            std::string b = argv[++i];
-            if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
-            else if (b == "nvof") cfg.backend = ofg::BackendKind::NvOf;
+            if (!matched) {
+                matched = ofg::find_matching_profile(settings, profile_name);
+            }
+            if (!matched) {
+                std::cerr << "Saved profile \"" << profile_name << "\" not found in settings.json.\n";
+                RoUninitialize();
+                return 1;
+            }
+            window_title_substr = matched->window_filter;
+            ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
+            cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
+            allow_tearing = matched->allow_tearing;
+            show_fps_overlay = matched->show_fps_overlay;
+            if (matched->backend == "nvof") cfg.backend = ofg::BackendKind::NvOf;
+            else if (matched->backend == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
             else cfg.backend = ofg::BackendKind::Auto;
-        } else if (arg == "--hud" && i + 1 < argc) {
-            std::string h = argv[++i];
-            if (h == "strong") {
+            if (matched->hud_strength == "strong") {
                 cfg.shader.hud_diff_thresh = 0.025f;
                 cfg.shader.hud_edge_thresh = 0.08f;
-            } else if (h == "off") {
+            } else if (matched->hud_strength == "off") {
                 cfg.shader.hud_diff_thresh = 0.0f;
                 cfg.shader.hud_edge_thresh = 999.0f;
             }
         }
-    }
 
-    try {
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                print_help();
+                RoUninitialize();
+                return 0;
+            } else if (arg == "--probe") {
+                probe = true;
+            } else if (arg == "--list-windows") {
+                list_windows = true;
+            } else if (arg == "--warp") {
+                cfg.force_warp = true;
+            } else if (arg == "--vrr-clamp") {
+                cfg.rate.vrr_ceiling_clamp = true;
+            } else if (arg == "--allow-tearing") {
+                allow_tearing = true;
+            } else if (arg == "--show-fps") {
+                show_fps_overlay = true;
+            } else if (arg == "--profile" && i + 1 < argc) {
+                ++i;
+            } else if (arg == "--no-foreground-gate") {
+                no_fg_gate = true;
+            } else if (arg == "--profile-gpu") {
+                profile_gpu = true;
+            } else if (arg == "--max-seconds" && i + 1 < argc) {
+                size_t pos = 0;
+                std::string v = argv[++i];
+                max_seconds = std::stod(v, &pos);
+                if (pos != v.size() || max_seconds < 0.0) {
+                    throw std::runtime_error("Invalid --max-seconds value: " + v);
+                }
+            } else if (arg == "--window-title" && i + 1 < argc) {
+                window_title_substr = argv[++i];
+            } else if (arg == "--hwnd" && i + 1 < argc) {
+                size_t pos = 0;
+                std::string v = argv[++i];
+                uintptr_t raw_hwnd = static_cast<uintptr_t>(std::stoull(v, &pos, 0));
+                if (pos != v.size() || raw_hwnd == 0) {
+                    throw std::runtime_error("Invalid --hwnd value: " + v);
+                }
+                explicit_hwnd = reinterpret_cast<HWND>(raw_hwnd);
+            } else if (arg == "--target-fps" && i + 1 < argc) {
+                std::string v = argv[++i];
+                if (!ofg::parse_target_fps_mode(v, cfg.rate)) {
+                    throw std::runtime_error("Invalid --target-fps value: " + v);
+                }
+            } else if (arg == "--multiplier" && i + 1 < argc) {
+                size_t pos = 0;
+                std::string v = argv[++i];
+                double mult = std::stod(v, &pos);
+                if (pos != v.size() || mult < 1.1 || mult > 8.0) {
+                    throw std::runtime_error("Invalid --multiplier value (expected 1.1..8.0): " + v);
+                }
+                cfg.rate.auto_display_hz = false;
+                cfg.rate.multiplier = mult;
+            } else if (arg == "--backend" && i + 1 < argc) {
+                std::string b = argv[++i];
+                if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
+                else if (b == "nvof") cfg.backend = ofg::BackendKind::NvOf;
+                else if (b == "auto") cfg.backend = ofg::BackendKind::Auto;
+                else throw std::runtime_error("Invalid --backend value: " + b);
+            } else if (arg == "--capture" && i + 1 < argc) {
+                std::string c = argv[++i];
+                if (c == "wgc") capture_mode = ofg::CaptureMode::Wgc;
+                else if (c == "dxgi") capture_mode = ofg::CaptureMode::DxgiDup;
+                else if (c == "auto") capture_mode = ofg::CaptureMode::Auto;
+                else throw std::runtime_error("Invalid --capture value: " + c);
+            } else if (arg == "--hud" && i + 1 < argc) {
+                std::string h = argv[++i];
+                if (h == "strong") {
+                    cfg.shader.hud_diff_thresh = 0.025f;
+                    cfg.shader.hud_edge_thresh = 0.08f;
+                } else if (h == "off") {
+                    cfg.shader.hud_diff_thresh = 0.0f;
+                    cfg.shader.hud_edge_thresh = 999.0f;
+                } else if (h == "standard") {
+                    ofg::ShaderParamsConfig def{};
+                    cfg.shader.hud_diff_thresh = def.hud_diff_thresh;
+                    cfg.shader.hud_edge_thresh = def.hud_edge_thresh;
+                } else {
+                    throw std::runtime_error("Invalid --hud value: " + h);
+                }
+            } else {
+                throw std::runtime_error("Unknown or incomplete argument: " + arg);
+            }
+        }
         if (list_windows) {
             auto windows = ofg::enumerate_capturable_windows();
             std::cout << "Capturable windows (" << windows.size() << "):\n";
@@ -225,6 +257,7 @@ int main(int argc, char** argv) {
         ofg::LiveSessionOptions opts{};
         opts.target_hwnd = target;
         opts.app_cfg = cfg;
+        opts.capture_mode = capture_mode;
         opts.allow_tearing = allow_tearing;
         opts.show_fps_overlay = show_fps_overlay;
         opts.no_foreground_gate = no_fg_gate;
@@ -236,6 +269,7 @@ int main(int argc, char** argv) {
 
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "Session exited (" << stats.exit_reason << "):\n"
+                  << "  active_capture      = " << stats.active_capture << "\n"
                   << "  active_backend      = " << stats.active_backend << "\n"
                   << "  effective_target_hz = " << stats.effective_target_hz << "\n"
                   << "  border_suppressed   = " << (stats.border_suppressed ? "yes" : "no") << "\n"

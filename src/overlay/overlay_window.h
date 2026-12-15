@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <mutex>
 
 namespace ofg {
 
@@ -43,6 +44,7 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcomp_visual_;
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapchain_;
     HANDLE frame_latency_waitable_ = nullptr;
+    mutable std::mutex swapchain_mu_;
 };
 
 } // namespace ofg

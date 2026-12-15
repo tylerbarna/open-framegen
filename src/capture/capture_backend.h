@@ -22,6 +22,8 @@ public:
     virtual void start(HWND target_hwnd, FrameCallback on_frame = nullptr) = 0;
     virtual void stop() = 0;
     virtual bool is_borderless_suppressed() const = 0;
+    virtual HANDLE frame_event() const = 0;
+    virtual bool consume_latest_frame(const std::function<void(const CapturedFrame&)>& consumer) = 0;
 };
 
 } // namespace ofg

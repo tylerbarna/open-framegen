@@ -81,6 +81,15 @@ std::wstring get_control_text(HWND ctrl) {
     return buf;
 }
 
+struct LayoutItem {
+    HWND hwnd = nullptr;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    bool bold = false;
+};
+
 struct GuiState {
     HINSTANCE hinst = nullptr;
     HWND hwnd = nullptr;
@@ -110,6 +119,7 @@ struct GuiState {
     HWND btn_start_stop = nullptr;
     HWND btn_tray = nullptr;
     HWND lbl_status = nullptr;
+    std::vector<LayoutItem> layout_items;
 
     std::vector<ofg::WindowEntry> listed_windows;
     ofg::UserSettings settings;
@@ -122,15 +132,45 @@ struct GuiState {
     ofg::LiveSessionStats last_stats{};
     std::wstring last_error;
     std::wstring info_notice;
+    std::wstring last_status_text;
 };
 
-int scaled(HWND hwnd, int px) {
-    UINT dpi = GetDpiForWindow(hwnd);
+int scaled_for_dpi(UINT dpi, int px) {
     return MulDiv(px, static_cast<int>(dpi > 0 ? dpi : 96), 96);
+}
+
+int scaled(HWND hwnd, int px) {
+    return scaled_for_dpi(GetDpiForWindow(hwnd), px);
 }
 
 void set_font(HWND child, HFONT font) {
     SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+void rebuild_fonts_and_relayout(GuiState* st, UINT dpi) {
+    HFONT new_ui = CreateFontW(-scaled_for_dpi(dpi, 14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT new_bold = CreateFontW(-scaled_for_dpi(dpi, 14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+    for (const auto& item : st->layout_items) {
+        if (!item.hwnd) continue;
+        set_font(item.hwnd, item.bold ? new_bold : new_ui);
+        MoveWindow(
+            item.hwnd,
+            scaled_for_dpi(dpi, item.x),
+            scaled_for_dpi(dpi, item.y),
+            scaled_for_dpi(dpi, item.w),
+            scaled_for_dpi(dpi, item.h),
+            TRUE);
+    }
+
+    if (st->ui_font) DeleteObject(st->ui_font);
+    if (st->bold_font) DeleteObject(st->bold_font);
+    st->ui_font = new_ui;
+    st->bold_font = new_bold;
 }
 
 void populate_window_list(GuiState* st) {
@@ -172,16 +212,31 @@ ofg::UserSettings read_settings_from_ui(GuiState* st) {
     s.show_fps_overlay = (SendMessageW(st->chk_fps_overlay, BM_GETCHECK, 0, 0) == BST_CHECKED);
     s.start_minimized = (SendMessageW(st->chk_start_minimized, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    std::wstring fps_txt = get_control_text(st->cmb_fps);
-    if (fps_txt.find(L"Auto") != std::wstring::npos || fps_txt == L"auto") {
-        s.target_fps_mode = "auto";
-    } else if (!fps_txt.empty()) {
-        std::string utf8 = wide_to_utf8(fps_txt);
-        const size_t paren = utf8.find(" (");
-        if (paren != std::string::npos) {
-            utf8 = utf8.substr(0, paren);
+    std::wstring fps_txt;
+    LRESULT fps_sel = SendMessageW(st->cmb_fps, CB_GETCURSEL, 0, 0);
+    if (fps_sel != CB_ERR) {
+        LRESULT len = SendMessageW(st->cmb_fps, CB_GETLBTEXTLEN, static_cast<WPARAM>(fps_sel), 0);
+        if (len > 0) {
+            fps_txt.resize(static_cast<size_t>(len) + 1, L'\0');
+            LRESULT got = SendMessageW(st->cmb_fps, CB_GETLBTEXT, static_cast<WPARAM>(fps_sel), reinterpret_cast<LPARAM>(fps_txt.data()));
+            if (got > 0) fps_txt.resize(static_cast<size_t>(got));
+            else fps_txt.clear();
         }
-        s.target_fps_mode = utf8;
+    }
+    if (fps_txt.empty()) {
+        fps_txt = get_control_text(st->cmb_fps);
+    }
+    std::string fps_u8 = wide_to_utf8(fps_txt);
+    std::string fps_lower = fps_u8;
+    for (char& ch : fps_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (fps_lower == "auto" || fps_lower.find("auto (") == 0) {
+        s.target_fps_mode = "auto";
+    } else if (!fps_u8.empty()) {
+        const size_t paren = fps_u8.find(" (");
+        if (paren != std::string::npos) {
+            fps_u8 = fps_u8.substr(0, paren);
+        }
+        s.target_fps_mode = fps_u8;
     }
 
     LRESULT b_idx = SendMessageW(st->cmb_backend, CB_GETCURSEL, 0, 0);
@@ -205,16 +260,23 @@ void apply_settings_to_ui(GuiState* st, const ofg::UserSettings& s) {
     SendMessageW(st->chk_fps_overlay, BM_SETCHECK, s.show_fps_overlay ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(st->chk_start_minimized, BM_SETCHECK, s.start_minimized ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    if (s.target_fps_mode == "auto") {
+    if (_stricmp(s.target_fps_mode.c_str(), "auto") == 0) {
         SendMessageW(st->cmb_fps, CB_SETCURSEL, 4, 0);
-    } else if (s.target_fps_mode == "2x") {
+    } else if (_stricmp(s.target_fps_mode.c_str(), "2x") == 0) {
         SendMessageW(st->cmb_fps, CB_SETCURSEL, 5, 0);
-    } else if (s.target_fps_mode == "3x") {
+    } else if (_stricmp(s.target_fps_mode.c_str(), "3x") == 0) {
         SendMessageW(st->cmb_fps, CB_SETCURSEL, 6, 0);
-    } else if (s.target_fps_mode == "4x") {
+    } else if (_stricmp(s.target_fps_mode.c_str(), "4x") == 0) {
         SendMessageW(st->cmb_fps, CB_SETCURSEL, 7, 0);
     } else {
-        SetWindowTextW(st->cmb_fps, utf8_to_wide(s.target_fps_mode).c_str());
+        std::wstring mode_w = utf8_to_wide(s.target_fps_mode);
+        LRESULT idx = SendMessageW(st->cmb_fps, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(mode_w.c_str()));
+        if (idx != CB_ERR) {
+            SendMessageW(st->cmb_fps, CB_SETCURSEL, idx, 0);
+        } else {
+            SendMessageW(st->cmb_fps, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+            SetWindowTextW(st->cmb_fps, mode_w.c_str());
+        }
     }
 
     if (s.backend == "nvof") SendMessageW(st->cmb_backend, CB_SETCURSEL, 1, 0);
@@ -274,6 +336,7 @@ void update_controls_enabled(GuiState* st) {
 }
 
 void update_status_text(GuiState* st) {
+    std::wstring next_text;
     if (st->session_running.load()) {
         std::wostringstream oss;
         std::wstring backend = utf8_to_wide(st->controller.active_backend());
@@ -287,32 +350,29 @@ void update_status_text(GuiState* st) {
                 << L" | Pres: " << st->controller.presented_frames.load()
                 << L" | Dt: " << std::setprecision(2) << st->controller.recent_present_dt_ms.load() << L" ms";
         }
-        SetWindowTextW(st->lbl_status, oss.str().c_str());
-        return;
-    }
-
-    if (!st->last_error.empty()) {
-        SetWindowTextW(st->lbl_status, st->last_error.c_str());
-        return;
-    }
-
-    if (!st->info_notice.empty()) {
-        SetWindowTextW(st->lbl_status, st->info_notice.c_str());
-        return;
-    }
-
-    const auto s = read_settings_from_ui(st);
-    if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
-        std::wstring msg = L"Armed: Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"...";
-        SetWindowTextW(st->lbl_status, msg.c_str());
-    } else if (!st->last_stats.exit_reason.empty()) {
-        std::wostringstream oss;
-        oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
-            << L") | Pres: " << st->last_stats.presented_frames
-            << L", P50 dt: " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
-        SetWindowTextW(st->lbl_status, oss.str().c_str());
+        next_text = oss.str();
+    } else if (!st->last_error.empty()) {
+        next_text = st->last_error;
+    } else if (!st->info_notice.empty()) {
+        next_text = st->info_notice;
     } else {
-        SetWindowTextW(st->lbl_status, L"Idle - select a running window, load a profile, or enable Auto-attach.");
+        const auto s = read_settings_from_ui(st);
+        if (s.auto_attach && !st->auto_attach_suppressed && !s.window_filter.empty()) {
+            next_text = L"Armed: Waiting for window matching \"" + utf8_to_wide(s.window_filter) + L"\"...";
+        } else if (!st->last_stats.exit_reason.empty()) {
+            std::wostringstream oss;
+            oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
+                << L") | Pres: " << st->last_stats.presented_frames
+                << L", P50 dt: " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
+            next_text = oss.str();
+        } else {
+            next_text = L"Idle - select a running window, load a profile, or enable Auto-attach.";
+        }
+    }
+
+    if (next_text != st->last_status_text) {
+        st->last_status_text = std::move(next_text);
+        SetWindowTextW(st->lbl_status, st->last_status_text.c_str());
     }
 }
 
@@ -452,15 +512,15 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD ex, int x, int y, int w, int h, int id) {
+        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD ex, int x, int y, int w, int h, int id, bool bold = false) {
             HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
                 S(x), S(y), S(w), S(h), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), st->hinst, nullptr);
-            set_font(c, st->ui_font);
+            set_font(c, bold ? st->bold_font : st->ui_font);
+            st->layout_items.push_back(LayoutItem{c, x, y, w, h, bold});
             return c;
         };
 
-        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_LEFT | SS_NOPREFIX, 0, 16, 12, 508, 20, kIdHeaderLbl);
-        set_font(st->lbl_header, st->bold_font);
+        st->lbl_header = mk(L"STATIC", L"Detecting D3D11 GPU...", SS_LEFT | SS_NOPREFIX, 0, 16, 12, 508, 20, kIdHeaderLbl, true);
 
         mk(L"BUTTON", L"Target Game Window", BS_GROUPBOX, 0, 14, 38, 512, 152, 0);
         mk(L"STATIC", L"Running:", SS_LEFT, 0, 26, 66, 68, 20, 0);
@@ -502,8 +562,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->chk_start_minimized = mk(L"BUTTON", L"Start Minimized to Tray", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 266, 320, 248, 22, kIdStartMinChk);
         mk(L"STATIC", L"Tip: Run borderless windowed capped at 60 FPS (or 30-48 FPS with 2x/3x) for cleanest pacing.", SS_LEFT, 0, 26, 348, 488, 20, 0);
 
-        st->btn_start_stop = mk(L"BUTTON", L"Start Frame Generation", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 14, 390, 348, 34, kIdStartStopBtn);
-        set_font(st->btn_start_stop, st->bold_font);
+        st->btn_start_stop = mk(L"BUTTON", L"Start Frame Generation", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 14, 390, 348, 34, kIdStartStopBtn, true);
         st->btn_tray = mk(L"BUTTON", L"Minimize to Tray", BS_PUSHBUTTON | WS_TABSTOP, 0, 372, 390, 154, 34, kIdTrayBtn);
 
         st->lbl_status = mk(L"STATIC", L"Idle", SS_LEFT | SS_NOPREFIX, 0, 16, 436, 508, 36, kIdStatusLbl);
@@ -536,20 +595,20 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LRESULT sel = SendMessageW(st->cmb_windows, CB_GETCURSEL, 0, 0);
             if (sel != CB_ERR && static_cast<size_t>(sel) < st->listed_windows.size()) {
                 const std::wstring& title_w = st->listed_windows[static_cast<size_t>(sel)].title;
-                SetWindowTextW(st->edt_filter, title_w.c_str());
                 const std::string title_u8 = wide_to_utf8(title_w);
                 if (const auto* prof = ofg::find_matching_profile(st->settings, title_u8)) {
                     ofg::UserSettings next = read_settings_from_ui(st);
                     ofg::apply_profile_to_settings(next, *prof);
-                    next.window_filter = title_u8;
                     st->settings = next;
                     apply_settings_to_ui(st, st->settings);
                     populate_profile_list(st, prof->name);
                     st->info_notice = L"Loaded saved profile: " + utf8_to_wide(prof->name);
                 } else {
+                    SetWindowTextW(st->edt_filter, title_w.c_str());
                     SendMessageW(st->cmb_profiles, CB_SETCURSEL, 0, 0);
                     st->info_notice.clear();
                 }
+                st->last_error.clear();
                 st->auto_attach_suppressed = false;
                 update_status_text(st);
             }
@@ -596,13 +655,23 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->info_notice = L"Select a saved profile to delete.";
             }
             update_status_text(st);
-        } else if (id == kIdAutoAttachChk || id == kIdFpsOverlayChk || id == kIdStartMinChk) {
+        } else if (id == kIdFilterEdit && code == EN_CHANGE) {
+            st->auto_attach_suppressed = false;
+            st->last_error.clear();
+        } else if (id == kIdAutoAttachChk || id == kIdFpsOverlayChk || id == kIdStartMinChk ||
+                   id == kIdVrrClampChk || id == kIdTearingChk ||
+                   (id == kIdTargetFpsCombo && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE)) ||
+                   (id == kIdBackendCombo && code == CBN_SELCHANGE) ||
+                   (id == kIdHudCombo && code == CBN_SELCHANGE)) {
             if (id == kIdAutoAttachChk) {
                 st->auto_attach_suppressed = false;
+                st->last_error.clear();
             }
             st->info_notice.clear();
             st->settings = read_settings_from_ui(st);
-            ofg::save_user_settings(st->settings_path, st->settings);
+            if (!st->self_test_mode) {
+                ofg::save_user_settings(st->settings_path, st->settings);
+            }
             update_status_text(st);
         } else if (id == kIdStartStopBtn) {
             handle_start_click(st);
@@ -652,8 +721,27 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->session_thread.join();
             }
             st->session_running.store(false);
+            if (!st->last_error.empty()) {
+                st->auto_attach_suppressed = true;
+            }
             update_controls_enabled(st);
             update_status_text(st);
+        }
+        return 0;
+
+    case WM_DPICHANGED:
+        if (st && lp) {
+            const UINT new_dpi = HIWORD(wp);
+            const auto* suggested = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(
+                hwnd,
+                nullptr,
+                suggested->left,
+                suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            rebuild_fonts_and_relayout(st, new_dpi);
         }
         return 0;
 
@@ -743,6 +831,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
         if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND existing = FindWindowW(L"OpenFrameGenGuiClass", nullptr);
             if (existing) {
+                ShowWindow(existing, SW_SHOW);
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
             }

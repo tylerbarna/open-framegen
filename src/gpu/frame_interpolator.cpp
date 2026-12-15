@@ -430,11 +430,13 @@ void FrameInterpolator::render_fps_overlay(ID3D11Texture2D* out_rgba8, const std
     }
 
     const uint32_t scale = (height_ >= 900) ? 2u : 1u;
-    const uint32_t max_chars = std::min<uint32_t>(48u, static_cast<uint32_t>(text.size()));
-    const uint32_t box_w = std::min<uint32_t>(width_ - 8u, (max_chars * 5u + 9u) * scale);
-    const uint32_t box_h = std::min<uint32_t>(height_ - 8u, 12u * scale);
     const uint32_t origin_x = (width_ >= 400) ? 14u : 6u;
     const uint32_t origin_y = (height_ >= 400) ? 14u : 6u;
+    const uint32_t max_chars = std::min<uint32_t>(48u, static_cast<uint32_t>(text.size()));
+    const uint32_t avail_w = (width_ > origin_x + 2u) ? (width_ - origin_x - 2u) : 16u;
+    const uint32_t avail_h = (height_ > origin_y + 2u) ? (height_ - origin_y - 2u) : 12u;
+    const uint32_t box_w = std::min<uint32_t>(avail_w, (max_chars * 5u + 9u) * scale);
+    const uint32_t box_h = std::min<uint32_t>(avail_h, 12u * scale);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     throw_if_failed(

@@ -30,7 +30,10 @@ QpcClock::~QpcClock() {
 uint64_t QpcClock::now_us() const {
     LARGE_INTEGER cnt{};
     QueryPerformanceCounter(&cnt);
-    return static_cast<uint64_t>((cnt.QuadPart * 1000000ULL) / static_cast<uint64_t>(freq_hz_));
+    if (cnt.QuadPart <= 0) return 0ULL;
+    const uint64_t q = static_cast<uint64_t>(cnt.QuadPart);
+    const uint64_t f = static_cast<uint64_t>(freq_hz_);
+    return (q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f;
 }
 
 void QpcClock::sleep_until_us(uint64_t target_us) const {
