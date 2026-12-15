@@ -183,7 +183,8 @@ var
   OrigPath, NewPath, Target: string;
   Removed: Boolean;
 begin
-  if CurUninstallStep <> usPostUninstall then
+  { Run during usUninstall so ChangesEnvironment=yes broadcasts WM_SETTINGCHANGE afterward }
+  if CurUninstallStep <> usUninstall then
     exit;
 
   if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then

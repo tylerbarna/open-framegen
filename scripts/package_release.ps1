@@ -62,6 +62,9 @@ if (-not $Iscc) {
 
 if ($Iscc) {
     & $Iscc "/DMyAppVersion=$Version" "/DStageDir=$StageDir" "/DOutputDir=$OutDir" (Join-Path $RepoRoot "packaging\OpenFrameGen.iss")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Inno Setup compiler ($Iscc) failed with exit code $LASTEXITCODE"
+    }
 }
 
 $Lines = @()

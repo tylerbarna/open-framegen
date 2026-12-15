@@ -8,6 +8,9 @@ param(
 $ErrorActionPreference = "Stop"
 $SourceDir = $PSScriptRoot
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+if ($InstallDir.Length -gt 3) {
+    $InstallDir = $InstallDir.TrimEnd('\')
+}
 $SrcGuiExe = Join-Path $SourceDir "OpenFrameGen.exe"
 if (-not (Test-Path $SrcGuiExe)) {
     throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"
@@ -46,6 +49,7 @@ if (-not (Test-Path $GuiExe)) {
 }
 
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
 $ShortcutPath = Join-Path $StartMenuDir "OpenFrameGen.lnk"
 $WshShell = New-Object -ComObject WScript.Shell
 $Shortcut = $WshShell.CreateShortcut($ShortcutPath)

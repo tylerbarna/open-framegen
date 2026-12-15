@@ -142,6 +142,11 @@ add_executable(OpenFrameGen WIN32
 )
 target_compile_options(OpenFrameGen PRIVATE /W4 /permissive- /EHsc /utf-8)
 target_link_libraries(OpenFrameGen PRIVATE ofg_core comctl32 shell32 gdiplus uxtheme)
+if(MSVC)
+    # resources/open_framegen.rc embeds resources/app.manifest as RT_MANIFEST (ID 1);
+    # suppress the linker's default manifest to prevent CVT1100 duplicate resource errors on newer MSVC/CMake.
+    target_link_options(OpenFrameGen PRIVATE /MANIFEST:NO)
+endif()
 
 add_executable(ofg-bench tools/ofg_bench/main.cpp)
 target_compile_options(ofg-bench PRIVATE /W4 /permissive- /EHsc /utf-8)

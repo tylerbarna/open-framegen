@@ -13,10 +13,13 @@ if (-not $InstallDir) {
     }
 }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+if ($InstallDir.Length -gt 3) {
+    $InstallDir = $InstallDir.TrimEnd('\')
+}
 Write-Host "Uninstalling OpenFrameGen from $InstallDir..."
 
 foreach ($p in @("OpenFrameGen", "open-framegen", "ofg-bench")) {
-    Get-Process -Name $p | Stop-Process -Force
+    Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 Start-Sleep -Milliseconds 300
 
@@ -78,10 +81,9 @@ if ($RemoveSettings) {
 }
 
 if (Test-Path $InstallDir) {
-    # Defer directory deletion if Uninstall.ps1 itself is inside $InstallDir
-    $EscDir = $InstallDir.Replace("'", "''")
-    $Cmd = "Start-Sleep -Milliseconds 700; Remove-Item -LiteralPath '$EscDir' -Recurse -Force -ErrorAction SilentlyContinue"
-    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-Command", $Cmd)
+    Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ine "Uninstall.ps1" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # Defer directory deletion from $env:TEMP using cmd.exe so the child process starts fast and holds no CWD lock
+    Start-Process -FilePath "cmd.exe" -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @("/d", "/c", "ping -n 2 127.0.0.1 >nul & rmdir /s /q `"$InstallDir`"")
 }
 
 Write-Host "OpenFrameGen uninstalled."

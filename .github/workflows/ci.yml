@@ -37,7 +37,12 @@ jobs:
           build\open-framegen.exe --probe --warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Wait on WIN32 GUI subsystem executable and verify exit code 0
-          $guiProc = Start-Process -FilePath "build\OpenFrameGen.exe" -ArgumentList "--self-test-gui" -Wait -PassThru
+          $guiProc = Start-Process -FilePath "build\OpenFrameGen.exe" -ArgumentList "--self-test-gui" -PassThru
+          $null = $guiProc.Handle
+          if (-not $guiProc.WaitForExit(15000)) {
+            $guiProc.Kill()
+            throw "build\OpenFrameGen.exe --self-test-gui timed out after 15s"
+          }
           if ($guiProc.ExitCode -ne 0) {
             throw "build\OpenFrameGen.exe --self-test-gui exited with $($guiProc.ExitCode)"
           }
