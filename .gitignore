@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+bin/
+obj/
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+
+# Compiled binaries, symbols, and shader blobs
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.cso
+
+# Benchmarks, raw frame captures, and system traces
+benchmarks/captures/
+benchmarks/results/*.csv
+*.dmp
+*.etl

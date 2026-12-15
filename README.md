@@ -1,0 +1,246 @@
+# open-framegen
+
+An open-source (MIT), zero-injection Windows 10/11 Direct3D 11 real-time frame-generation utility (`60 -> 120 Hz`, `2x` interpolation) for borderless and windowed applications.
+
+`open-framegen` runs completely outside the target game process: it captures compositor surfaces via `Windows.Graphics.Capture` (`WGC`), computes optical flow, disocclusion masks, and static-HUD preservation in GPU VRAM, and presents paced `2x` frames through a click-through `DirectComposition` overlay window.
+
+---
+
+## 1. Overview & Core Design Invariants
+
+`open-framegen` is designed around three strict architectural invariants. Every pull request and milestone must preserve all three:
+
+1. **Invariant 1: Zero Process Touch (Anti-Cheat Safe by Construction)**
+   - Never opens a handle to the target game process (`OpenProcess`).
+   - Never reads or writes target process memory (`ReadProcessMemory`, `WriteProcessMemory`).
+   - Never injects DLLs (`dxgi.dll`, `d3d11.dll`, `Detours`, or `SetWindowsHookEx` DLL hooks).
+   - Never loads a kernel driver and runs strictly as an unprivileged standard user process.
+   - All frames enter through the Desktop Window Manager (`DWM`) via `Windows.Graphics.Capture` (or `IDXGIOutputDuplication` fallback), and all output renders to an independent click-through `DirectComposition` overlay `HWND`.
+
+2. **Invariant 2: 100% Open-Source Repository (MIT, Zero Proprietary Binaries)**
+   - All baseline motion estimation, scene-cut detection, forward-backward disocclusion masking, 3-frame static-HUD preservation, and bicubic bidirectional warping live in open-source HLSL Compute Shaders (`cs_5_0`).
+   - The HLSL baseline runs on any Direct3D 11 GPU (AMD, Intel, NVIDIA) as well as headless Microsoft `WARP` (`D3D_DRIVER_TYPE_WARP`) in automated CI.
+   - An optional hardware motion-vector backend dynamically loads the driver-resident `C:\Windows\System32\nvofapi64.dll` at runtime using NVIDIA's MIT-licensed `nvOpticalFlowCommon.h` and `nvOpticalFlowD3D11.h` headers (the same dynamic driver-loading boundary `FFmpeg` uses for `nvenc`). This unlocks the dedicated fixed-function `NVOFA` silicon on Turing (`TU104` RTX 2080 and newer, excluding `TU117`), Ampere, Ada, and Blackwell while still executing our own open-source HLSL HUD-mask, disocclusion, and warp shaders. NVIDIA's closed-source `NvOFFRUC.dll` black-box interpolator is intentionally avoided because it cannot integrate custom HUD preservation or scene-cut rules.
+
+3. **Invariant 3: Strict VRAM Residency**
+   - Every captured frame, luma pyramid mip, motion-vector field, confidence mask, HUD mask, and swapchain surface remains in GPU VRAM as `ID3D11Texture2D` resources.
+   - Zero `D3D11_USAGE_STAGING` CPU readbacks occur anywhere in the real-time render or pacing loop.
+
+---
+
+## 2. Why Clean-Room C++20 + Pure Direct3D 11
+
+### Single-API Zero-Interop Alignment
+Every core Windows subsystem required for external frame generation speaks Direct3D 11 natively:
+
+| Subsystem | Native Interface | Shared Resource Type |
+| :--- | :--- | :--- |
+| Window Capture | `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool`) | `ID3D11Texture2D` |
+| Compute Shaders | D3D11 Compute Pipeline (`d3dcompiler_47.dll`, `cs_5_0`) | `ID3D11Texture2D` (`SRV` / `UAV`) |
+| Optional Hardware Flow | `nvofapi64.dll` (`NvOFAPICreateInstanceD3D11`) | `ID3D11Texture2D` |
+| Click-Through Presentation | `DirectComposition` + `IDXGISwapChain2` (Waitable Flip) | `ID3D11Texture2D` |
+
+Staying in pure D3D11 eliminates `D3D11On12` translation overhead, cross-API NT shared handles (`OpenSharedHandle`), and `IDXGIKeyedMutex` synchronization stalls.
+
+### Asynchronous `1-In -> 2-Timed-Out` Scheduler vs. Spatial Upscalers
+Existing open-source window scalers such as `Blinue/Magpie` (`GPL-3.0`) are architected around synchronous `1-frame-in -> 1-frame-out` spatial shader graphs alongside heavy WinUI 3 and VS 2022 SDK dependencies. Real-time frame generation requires:
+- A temporal 3-frame GPU ring buffer (`F_{t-2}`, `F_{t-1}`, `F_t`) decoupled from frame arrival.
+- A sub-millisecond dual-deadline presentation thread pacing `Mid(N-1, N)` and `Frame N` onto a waitable flip swapchain.
+- Permissive `MIT` licensing and a lean (~3,000 LOC) standalone C++20 + CMake codebase that compiles cleanly against Windows 10 SDK `10.0.19041.0+` using explicit COM interface GUIDs.
+
+---
+
+## 3. System Architecture & Causality / Latency Budget
+
+### VRAM Pipeline Dataflow
+
+```mermaid
+flowchart LR
+    WGC["WGC FreeThreaded Pool<br/>(ID3D11Texture2D)"] --> RING["3-Frame VRAM Ring Buffer<br/>(F_{t-2}, F_{t-1}, F_t)"]
+    RING --> P0["Pass 0: Luma Pyramid &<br/>Scene-Cut Reduction<br/>(pyramid_cut.hlsl)"]
+    P0 --> P1A["Pass 1A: HLSL Pyramid Flow<br/>(flow_pyramid.hlsl, Universal)"]
+    P0 --> P1B["Pass 1B: NvOFD3D11 NVOFA<br/>(nvof_backend.cpp, Optional)"]
+    P1A --> P2["Pass 2: Fwd-Bwd<br/>Disocclusion Check<br/>(disocclusion.hlsl)"]
+    P1B --> P2
+    RING --> P3["Pass 3: 3-Frame<br/>Static-HUD Mask<br/>(hud_mask.hlsl)"]
+    P2 --> P4["Pass 4: Occlusion-Aware<br/>Bicubic Warp & HUD Composite<br/>(warp_composite.hlsl)"]
+    P3 --> P4
+    P0 --> P4
+    P4 --> PACER["Dual-Deadline Frame Pacer<br/>(WaitableTimerExW + QPC)"]
+    RING --> PACER
+    PACER --> SC["Waitable Flip SwapChain /<br/>DirectComposition Overlay"]
+```
+
+### Causality & `60 -> 120 Hz` Dual-Present Timeline
+You cannot interpolate the midpoint frame `Mid(N-1, N)` between `Frame N-1` and `Frame N` until `Frame N` has actually been presented by the game and captured by `WGC`. This imposes an unavoidable `1-input-frame` (`16.67 ms` at `60 Hz`) algorithmic holdback on real `Frame N`:
+
+```text
+Input Capture (WGC, T_in = 16.67 ms):
+  t = -16.67 ms : Frame N-1 arrives (buffered as F_{t-1})
+  t =   0.00 ms : Frame N   arrives (buffered as F_t)
+                    |
+                    +-> [0.00 .. <= 3.00 ms] Run Pass 0..4 on GPU -> Present Mid(N-1, N)
+                    |
+  t =  +8.33 ms : Dual-deadline timer fires (no compute) --------> Present buffered real Frame N
+                    |
+  t = +16.67 ms : Frame N+1 arrives (buffered as F_t, cycle repeats)
+```
+
+Uniform `8.33 ms` spacing (`T_out = T_in / 2`) matters more to perceived smoothness than peak throughput; alternating `3 ms` and `13.6 ms` present intervals reintroduce visible judder.
+
+### Per-Pass GPU Time Budget (`2560x1440` on RTX 2080)
+Target while the game occupies `60-80%` GPU utilization: **`<= 3.0 ms` median (`P99 <= 4.0 ms`)**.
+
+| Pass | Shader / Backend | Input / Output Surfaces | RTX 2080 `1440p` Target |
+| :--- | :--- | :--- | :--- |
+| Copy / Color Prep | `ID3D11DeviceContext::CopyResource` | WGC `B8G8R8A8_UNORM` -> Ring Slot | `<= 0.10 ms` |
+| Pass 0 | `pyramid_cut.hlsl` | 4-level `R16_FLOAT` luma mips + 64-bin cut flag | `<= 0.25 ms` |
+| Pass 1A (Universal) | `flow_pyramid.hlsl` | Coarse-to-fine `R16G16_FLOAT` fwd & bwd flow (`1/4` res) | `<= 1.45 ms` |
+| Pass 1B (Optional) | `nvof_backend.cpp` (`NVOFA`) | `4x4` `S10.5` `NVOFA` vectors -> `R16G16_FLOAT` | `<= 0.80 ms` (dedicated ASIC) |
+| Pass 2 | `disocclusion.hlsl` | Forward-backward consistency -> `(w_prev, w_curr)` (`R8G8_UNORM`) | `<= 0.20 ms` |
+| Pass 3 | `hud_mask.hlsl` | 3-frame stationarity + Sobel edge -> `R8_UNORM` dilated mask | `<= 0.25 ms` |
+| Pass 4 | `warp_composite.hlsl` | Catmull-Rom bidirectional warp + HUD composite -> Backbuffer | `<= 0.65 ms` |
+| **Total (HLSL)** | Universal open baseline | Full `Pass 0..4` compute | **`<= 2.90 ms`** |
+| **Total (NVOFA)** | RTX 2080+ hybrid | Offloaded flow + HLSL `Pass 0, 2, 3, 4` | **`<= 2.25 ms`** |
+
+---
+
+## 4. Detailed Component Design
+
+### 4.1 Capture Backend (`src/capture/`)
+- **Primary (`WGC`):**
+  - Acquire `GraphicsCaptureItem` via `IGraphicsCaptureItemInterop::CreateForWindow(targetHwnd)`.
+  - Create `Direct3D11CaptureFramePool::CreateFreeThreaded` on a dedicated capture worker thread so Windows UI message-pump stalls never jitter frame arrival timestamps.
+  - Query raw COM interfaces explicitly by GUID so the project compiles cleanly on Windows 10 SDK `10.0.19041.0+`:
+    - `IID_IGraphicsCaptureSession2`: call `put_IsCursorCaptureEnabled(FALSE)` so Windows keeps rendering the hardware cursor directly at native `120+ Hz` with zero ghosting or input lag.
+    - `IID_IGraphicsCaptureSession3`: probe via `QueryInterface` and call `put_IsBorderRequired(FALSE)` on Windows 11 / build `20348+` (gracefully ignored if `E_NOINTERFACE` on older Windows 10 builds).
+  - Read `frame.SystemRelativeTime()` directly as the authoritative QPC presentation timestamp for input period estimation.
+- **Fallback (`IDXGIOutputDuplication`):**
+  - Used only when `WGC` is unavailable or unstable on a target window configuration.
+  - Pair with `SetWindowDisplayAffinity(overlayHwnd, WDA_EXCLUDEFROMCAPTURE)` on the overlay window so DWM omits our overlay from the duplicated desktop surface, preventing recursive self-capture.
+
+### 4.2 Motion Estimation, Disocclusion & Static-HUD Shader Pipeline (`shaders/` & `src/gpu/`)
+All shader passes share identical texture contracts so `Pass 1A` and `Pass 1B` are hot-swappable without altering downstream passes:
+
+- **`Pass 0: Luma Pyramid & Scene-Cut Reduction (shaders/pyramid_cut.hlsl)`**
+  - Converts `F_t` to Rec.709 luminance (`Y = 0.2126 R + 0.7152 G + 0.0722 B`) and generates a 4-level box/Gaussian pyramid (`1/2`, `1/4`, `1/8`, `1/16`).
+  - Computes a 64-bin global luma histogram delta and coarse `1/16` MAD (Mean Absolute Difference) between `F_{t-1}` and `F_t` into a `1x1` `R32_UINT` GPU flag (`cut_detected`).
+  - When `cut_detected == 1` (camera cuts, teleport loading screens, elemental burst close-ups), `Pass 4` skips warping and outputs `F_t` directly to avoid 1-frame melted morph artifacts.
+
+- **`Pass 1A: Universal HLSL Pyramid Optical Flow (shaders/flow_pyramid.hlsl)`**
+  - Coarse-to-fine 4-level hierarchical block matching (`8x8` down to `4x4` pixel blocks, outputting `R16G16_FLOAT` forward `v_fwd` and backward `v_bwd` fields at `1/4` resolution).
+  - Evaluates symmetric Census/SAD costs centered around `t - 0.5`, followed by single-step Lucas-Kanade spatial-gradient sub-pixel refinement and a `3x3` vector median filter to suppress isolated block outliers.
+
+- **`Pass 1B: Optional NVOFA Hardware Backend (src/gpu/nvof_backend.cpp)`**
+  - Dynamically resolves `LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)` and `NvOFAPICreateInstanceD3D11`.
+  - Executes `NV_OF_MODE_OPTICALFLOW` on a `4x4` grid (`NV_OF_OUTPUT_VECTOR_GRID_SIZE_4`), converting NVIDIA's packed `S10.5` fixed-point vectors into the same `R16G16_FLOAT` forward/backward texture layout produced by `Pass 1A`.
+  - Automatically falls back to `Pass 1A` if `nvofapi64.dll` is absent or returns `NV_OF_ERR_DEVICE_DOES_NOT_EXIST` (non-NVIDIA GPUs or `TU117`).
+
+- **`Pass 2: Forward-Backward Disocclusion Mask (shaders/disocclusion.hlsl)`**
+  - Evaluates cycle consistency across the motion field:
+    `e_occ(x) = || v_fwd(x) + v_bwd(x + v_fwd(x)) ||_2`
+  - Regions where `e_occ > tau_occ` indicate newly uncovered background or newly occluded geometry (common behind fast-moving dark anime/cel-shaded outlines).
+  - Outputs `(w_prev, w_curr)` in `R8G8_UNORM` so occluded pixels sample unidirectionally from the non-occluded frame rather than ghosting between foreground and background.
+
+- **`Pass 3: 3-Frame Static-HUD Mask (shaders/hud_mask.hlsl)`**
+  - Detects stationary UI elements (minimaps, HP bars, party icons, damage text, subtitles) without needing a game depth or UI buffer:
+    1. Checks 3-frame temporal stationarity: `|F_t - F_{t-1}| < eps_static` and `|F_{t-1} - F_{t-2}| < eps_static`.
+    2. Checks local spatial edge strength (Sobel gradient magnitude `|grad(F_t)| > tau_edge`) paired with non-zero motion vectors in an outer neighborhood ring (distinguishing crisp static HUD text from flat stationary sky/walls).
+    3. Applies a morphological dilation pass (`R8_UNORM` `hud_alpha`) to cover sub-pixel font anti-aliasing fringes.
+
+- **`Pass 4: Occlusion-Aware Warp & Composite (shaders/warp_composite.hlsl)`**
+  - If `cut_detected == 1`: copies `F_t` verbatim.
+  - Otherwise: performs Catmull-Rom bicubic sampling of `F_{t-1}` at `x - 0.5 * v_fwd` and `F_t` at `x + 0.5 * v_bwd`, blends using `(w_prev, w_curr)`, and composites unwarped `F_t` over pixels marked by `hud_alpha`.
+
+### 4.3 Click-Through Overlay & Window Lifecycle (`src/overlay/`)
+- **Window Styles:** Unpackaged Win32 `WS_POPUP` window created with:
+  `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+  All mouse clicks, drags, and keyboard inputs pass directly through to the target game window underneath.
+- **SwapChain & Composition:**
+  - `DirectComposition` visual tree (`IDCompositionDevice` -> `IDCompositionTarget` -> `IDCompositionVisual`) bound to a `DXGI_SWAP_EFFECT_FLIP_DISCARD` swapchain (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(1)`).
+  - Enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` / `DXGI_PRESENT_ALLOW_TEARING` when VRR/G-Sync compatibility conditions permit.
+- **Lifecycle & Safety Guards:**
+  - `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_DESTROY`) tracks the target `HWND`.
+  - Immediately hides and pauses capture/compute whenever `Alt+Tab` switches focus to another window so desktop apps over the game are never obscured.
+  - Exits immediately when the target window closes or when the global panic hotkey (`Ctrl+Shift+F12`) is pressed.
+
+### 4.4 High-Precision Frame Pacer (`src/pacing/`)
+- **Input Period Estimation:** Maintains a rolling median/trimmed estimator of `T_in` from `WGC` `SystemRelativeTime` timestamps to handle `60 Hz` (`16.67 ms`), `45 Hz`, or `30 Hz` locks cleanly.
+- **Two-Stage Hybrid Wait:**
+  - Schedules `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `200 us` before the `+0.5 * T_in` real-frame deadline (avoids polluting system-wide timer resolution via `timeBeginPeriod(1)`).
+  - Bridges the final `200 us` via `QueryPerformanceCounter` + `_mm_pause()` spin-wait for `< 0.1 ms` present jitter.
+- **Overload & Stall Guard:**
+  - If input capture stalls (`dt > 2.0 * T_in`, such as loading screens or shader compilation hitches) or GPU compute exceeds `0.75 * T_out`, the pacer automatically drops synthetic frame insertion and presents `F_t` directly until cadence stabilizes, preventing runaway latency buildup.
+
+---
+
+## 5. Proposed Repository Layout
+
+```text
+open-framegen/
+|-- CMakeLists.txt
+|-- LICENSE
+|-- .gitignore
+|-- README.md
+|-- third_party/
+|   `-- nvof/                       # MIT-licensed NVIDIA Optical Flow SDK headers only (no binaries)
+|       |-- nvOpticalFlowCommon.h
+|       `-- nvOpticalFlowD3D11.h
+|-- shaders/
+|   |-- common.hlsli
+|   |-- pyramid_cut.hlsl            # Pass 0: Rec.709 luma pyramid + 64-bin scene-cut detection
+|   |-- flow_pyramid.hlsl           # Pass 1A: Universal HLSL cs_5_0 bidirectional flow
+|   |-- disocclusion.hlsl           # Pass 2: Forward-backward consistency & occlusion weights
+|   |-- hud_mask.hlsl               # Pass 3: 3-frame static-UI detector & dilation
+|   `-- warp_composite.hlsl         # Pass 4: Bicubic warp + HUD composite / cut passthrough
+|-- src/
+|   |-- core/                       # Logging, COM helpers, high-res QPC timer, config JSON
+|   |-- capture/                    # WGC FreeThreaded backend + DXGI OutputDuplication fallback
+|   |-- gpu/                        # D3D11 device, shader compiler, Pass 0..4 runner, NVOFA loader
+|   |-- overlay/                    # DirectComposition click-through HWND + WinEvent lifecycle
+|   |-- pacing/                     # Rolling T_in estimator + dual-deadline pacer + stall guard
+|   `-- app/                        # CLI / system-tray entry point & hotkey handler
+|-- tools/
+|   `-- ofg_bench/                  # Offline 120 FPS even->odd frame evaluator & GPU pass profiler
+`-- tests/
+    |-- test_flow_accuracy.cpp
+    |-- test_hud_mask.cpp
+    |-- test_scene_cut.cpp
+    |-- test_disocclusion.cpp
+    `-- test_pacer_math.cpp
+```
+
+---
+
+## 6. Reliability & Non-Vacuous Verification Strategy
+
+Every feature is gated by quantitative regression tests designed to fail immediately if motion accuracy, HUD preservation, cut detection, or frame pacing regresses.
+
+### Tier 1: Headless Deterministic Shader & Invariant Tests (`ctest`)
+Runs on either the local hardware GPU or headless Microsoft `WARP` (`D3D_DRIVER_TYPE_WARP`) in GitHub Actions Windows CI:
+- **Synthetic Translation Flow Accuracy (`test_flow_accuracy`):** Generates textured patterns translated at known sub-pixel and multi-pixel velocities (`0.5 px` to `16 px/frame`); asserts flow endpoint error `< 0.25 px` and interpolated midpoint `PSNR >= 38 dB`.
+- **Static-HUD Non-Smear Regression Gate (`test_hud_mask`):** Renders stationary `1 px` text and HUD rings over a `16 px/frame` panning background across 3 frames; asserts HUD-region `PSNR >= 45 dB` and max per-channel pixel error `<= 2/255`.
+- **Hard Scene-Cut Gate (`test_scene_cut`):** Feeds an uncorrelated frame pair; asserts `cut_detected == 1` and bit-exact `F_t` output (`0` morphing pixels).
+- **Disocclusion Halo Gate (`test_disocclusion`):** Translates an opaque cel-shaded foreground silhouette across a textured background; asserts forward-backward consistency masking beats naive `50/50` blending by `>= 3 dB` PSNR inside the disocclusion wake.
+
+### Tier 2: Offline Ground-Truth `120 FPS` Video Benchmark (`ofg-bench`)
+- Feeds even frames (`60 FPS`) from real recorded `120 FPS` gameplay clips (fast camera pans with static HUD, cel-shaded combat, and elemental burst camera cuts) through both `Pass 1A (HLSL)` and `Pass 1B (NvOFD3D11)`.
+- Scores synthesized odd frames against held-out ground-truth odd frames (`PSNR`, `SSIM`, `HUD-ROI PSNR`).
+- Records `D3D11_QUERY_TIMESTAMP` per-pass GPU timings at `2560x1440` (asserting `<= 3.0 ms` total on RTX 2080).
+
+### Tier 3: Live Pacing & Zero-Intrusion Audits
+- **Frame-Pacing Audit (`PresentMon`):** Captures `MsBetweenPresents` on live `60 -> 120 Hz` sessions and verifies `P95` jitter `< 1.0 ms` around `8.33 ms`.
+- **Zero-Intrusion Audit (`Handle` / Process Explorer):** Inspects the running `open-framegen.exe` process and verifies `0` open handles to the target game PID and `0` injected modules in the game process.
+
+---
+
+## 7. Phased Implementation Roadmap (`M0` - `M5`)
+
+| Milestone | Deliverable | Exit Gate |
+| :--- | :--- | :--- |
+| **M0** | CMake + MSVC/WinSDK build, D3D11 device wrapper, offline `cs_5_0` shader compiler, `WARP` headless test runner | `ctest` builds and runs `WARP` compute smoke test in `< 5 s` |
+| **M1** | `WGC` `CreateForWindow` -> `DirectComposition` click-through `60 Hz` zero-copy passthrough + `SetWinEventHook` + `Ctrl+Shift+F12` | Zero-copy passthrough tracks target window, hides on `Alt+Tab`, `0` handles to game PID |
+| **M2** | Rolling `T_in` estimator + dual-deadline `1 -> 2` pacer (`CreateWaitableTimerExW` + waitable swapchain) with placeholder `50/50` blend | `PresentMon` `MsBetweenPresents` centered at `8.33 ms` with `P95` jitter `< 1.0 ms` |
+| **M3** | Universal HLSL `cs_5_0` pipeline (`Pass 0, 1A, 2, 3, 4`) + `ofg-bench` CLI | Passes all Tier 1 `ctest` gates + Tier 2 `<= 2.90 ms` `1440p` GPU budget |
+| **M4** | Optional dynamic `nvofapi64.dll` (`NVOFA`) backend + A/B comparison in `ofg-bench` | Matches or exceeds `HLSL` quality on `120 FPS` clips at `<= 2.25 ms` total GPU time on RTX 2080 |
+| **M5** | Tray/CLI launcher, per-window JSON profiles, optional compact frame-time HUD, GitHub Actions CI + release builds | Automated `WARP` CI green on every push; clean reproducible `.exe` release |
