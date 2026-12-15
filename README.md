@@ -50,6 +50,7 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
    - Choose **Target Rate** (`Auto (Display Hz)`, `120`, `144`, `165`, `240`, `2x`, `3x`, `4x`, or a custom number).
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
    - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**.
+   - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
@@ -59,6 +60,9 @@ Settings and per-window profiles are saved locally in `%APPDATA%\OpenFrameGen\se
 ```powershell
 # Inspect all detected GPUs, UMA/iGPU status, ALLOW_TEARING, and NVOFA readiness
 open-framegen.exe --probe
+
+# Run CPU, timer, display, GPU, and pipeline timing compatibility checks
+open-framegen.exe --check
 
 # List visible capturable windows
 open-framegen.exe --list-windows

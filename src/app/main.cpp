@@ -1,4 +1,5 @@
 #include "app/live_session.h"
+#include "app/system_check.h"
 #include "app/user_settings.h"
 #include "app/window_finder.h"
 #include "core/config.h"
@@ -70,11 +71,13 @@ void print_help() {
         << "open-framegen v" << OFG_VERSION_STRING << " (Zero-Injection D3D11 Frame Generation)\n"
         << "Usage:\n"
         << "  open-framegen --probe [--adapter <idx|name>] [--warp]\n"
+        << "  open-framegen --check [--adapter <idx|name>] [--target-fps <hz|auto>] [--quality <preset>] [--backend <mode>] [--warp]\n"
         << "  open-framegen --list-windows\n"
         << "  open-framegen --window-title \"Game\" --target-fps 144 [--backend auto|nvof|hlsl] [--quality auto|quality|balanced|performance]\n"
         << "  open-framegen --hwnd 0x12345 --target-fps auto [--vrr-clamp --allow-tearing]\n\n"
         << "Options:\n"
         << "  --probe                 Inspect D3D11 adapters, UMA/iGPU, tearing support, shaders, and NVOFA\n"
+        << "  --check                 Run CPU, timer, display, GPU, and pipeline timing compatibility checks\n"
         << "  --list-windows          List visible capturable windows and their sizes\n"
         << "  --window-title <substr> Case-insensitive substring match for target window\n"
         << "  --hwnd <hex_or_dec>     Explicit target window HWND\n"
@@ -113,6 +116,7 @@ int wmain(int argc, wchar_t** argv) {
     ofg::AppConfig cfg{};
     ofg::CaptureMode capture_mode = ofg::CaptureMode::Auto;
     bool probe = false;
+    bool run_check = false;
     bool list_windows = false;
     bool allow_tearing = false;
     bool show_fps_overlay = false;
@@ -122,6 +126,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string window_title_substr;
     std::string profile_name;
     HWND explicit_hwnd = nullptr;
+    bool explicit_rate = false;
 
     try {
         // First pass: check if --profile was provided so explicit CLI flags override profile values
@@ -150,6 +155,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             window_title_substr = matched->window_filter;
             ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
+            explicit_rate = true;
             cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
             allow_tearing = matched->allow_tearing;
             show_fps_overlay = matched->show_fps_overlay;
@@ -158,13 +164,7 @@ int wmain(int argc, wchar_t** argv) {
             else cfg.backend = ofg::BackendKind::Auto;
             ofg::parse_quality_preset(matched->quality, cfg.quality);
             parse_adapter_arg(settings.adapter, cfg.adapter_index, cfg.adapter_filter);
-            if (matched->hud_strength == "strong") {
-                cfg.shader.hud_diff_thresh = 0.025f;
-                cfg.shader.hud_edge_thresh = 0.08f;
-            } else if (matched->hud_strength == "off") {
-                cfg.shader.hud_diff_thresh = 0.0f;
-                cfg.shader.hud_edge_thresh = 999.0f;
-            }
+            cfg.shader = ofg::resolve_shader_params(matched->hud_strength, matched->shader_params);
         }
 
         for (int i = 1; i < argc; ++i) {
@@ -179,6 +179,8 @@ int wmain(int argc, wchar_t** argv) {
                 return 0;
             } else if (arg == "--probe") {
                 probe = true;
+            } else if (arg == "--check") {
+                run_check = true;
             } else if (arg == "--list-windows") {
                 list_windows = true;
             } else if (arg == "--warp") {
@@ -217,6 +219,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!ofg::parse_target_fps_mode(v, cfg.rate)) {
                     throw std::runtime_error("Invalid --target-fps value: " + v);
                 }
+                explicit_rate = true;
             } else if (arg == "--multiplier" && i + 1 < argc) {
                 size_t pos = 0;
                 const std::string& v = args_u8[++i];
@@ -226,6 +229,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 cfg.rate.auto_display_hz = false;
                 cfg.rate.multiplier = mult;
+                explicit_rate = true;
             } else if (arg == "--backend" && i + 1 < argc) {
                 const std::string& b = args_u8[++i];
                 if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
@@ -313,6 +317,42 @@ int wmain(int argc, wchar_t** argv) {
                       << ofg::FramePacer::effective_target_fps(cfg.rate, 60.0) << " Hz\n";
             RoUninitialize();
             return 0;
+        }
+
+        if (run_check) {
+            ofg::SystemCheckOptions check_opts{};
+            check_opts.app_cfg = cfg;
+            if (!explicit_rate) {
+                check_opts.app_cfg.rate.auto_display_hz = true;
+            }
+            check_opts.run_pipeline_probe = true;
+            const auto rep = ofg::run_system_compatibility_check(check_opts);
+            std::cout << std::fixed << std::setprecision(2);
+            std::cout << "Compatibility Check: " << ofg::verdict_label(rep.overall) << "\n"
+                      << "  [CPU]     " << ofg::verdict_label(rep.cpu_verdict) << " | " << rep.cpu_name
+                      << " (" << rep.logical_cores << " threads, QPC " << rep.qpc_mhz << " MHz, "
+                      << "hi-res timer=" << (rep.hires_timer_supported ? "yes" : "no")
+                      << ", max wake jitter=" << rep.timer_jitter_ms << " ms) - " << rep.cpu_note << "\n"
+                      << "  [Display] " << ofg::verdict_label(rep.display_verdict) << " | " << rep.display_name
+                      << " (" << rep.display_width << "x" << rep.display_height << " @ " << rep.display_hz << " Hz, "
+                      << "DWM=" << (rep.dwm_composition ? "on" : "off")
+                      << ", ALLOW_TEARING=" << (rep.allow_tearing_supported ? "yes" : "no") << ") - "
+                      << rep.display_note << "\n"
+                      << "  [GPU]     " << ofg::verdict_label(rep.gpu_verdict) << " | " << rep.gpu_name
+                      << " (" << rep.gpu_vendor << ", VRAM=" << rep.gpu_vram_mb << " MB, "
+                      << (rep.gpu_is_uma ? "UMA/iGPU" : (rep.gpu_is_warp ? "WARP" : "Discrete"))
+                      << ", NVOFA=" << (rep.nvof_available ? "yes" : "no")
+                      << ", WGC=" << (rep.wgc_supported ? "yes" : "no") << ") - " << rep.gpu_note << "\n"
+                      << "  [Engine]  " << ofg::verdict_label(rep.pipeline_verdict) << " | "
+                      << rep.active_backend << " (" << rep.active_quality << ")";
+            if (rep.pipeline_tested) {
+                std::cout << " @ " << rep.probe_width << "x" << rep.probe_height
+                          << " -> analysis=" << rep.analysis_ms << " ms, warp=" << rep.warp_ms
+                          << " ms, total=" << rep.cycle_ms << " ms (budget " << rep.frame_budget_ms << " ms)";
+            }
+            std::cout << " - " << rep.pipeline_note << "\n";
+            RoUninitialize();
+            return (rep.overall == ofg::CheckVerdict::Fail) ? 1 : 0;
         }
 
         HWND target = explicit_hwnd;

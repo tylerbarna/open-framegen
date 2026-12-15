@@ -4,6 +4,7 @@
 
 #include <d3dcompiler.h>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -39,6 +40,60 @@ bool try_read_binary(const std::filesystem::path& path, std::vector<uint8_t>& ou
     return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out_bytes.data()), sz));
 }
 
+Microsoft::WRL::ComPtr<ID3DBlob> compile_hlsl_blob(
+    const std::wstring& hlsl_path,
+    const char* entry_point,
+    const char* target) {
+    UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+#if defined(_DEBUG)
+    flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+    flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+    Microsoft::WRL::ComPtr<ID3DBlob> errors;
+    HRESULT hr = D3DCompileFromFile(
+        hlsl_path.c_str(),
+        nullptr,
+        D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        entry_point,
+        target,
+        flags,
+        0,
+        &bytecode,
+        &errors);
+
+    if (FAILED(hr)) {
+        std::string msg = "D3DCompileFromFile failed for ";
+        msg += entry_point;
+        if (errors && errors->GetBufferPointer()) {
+            msg += ": ";
+            msg.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+        }
+        throw std::runtime_error(msg);
+    }
+    return bytecode;
+}
+
+Microsoft::WRL::ComPtr<ID3DBlob> load_or_compile_bytecode(
+    const std::wstring& hlsl_path,
+    const char* entry_point,
+    const char* target) {
+    std::filesystem::path hlsl(hlsl_path);
+    std::filesystem::path cso_path = hlsl.parent_path() / (std::string(entry_point) + ".cso");
+
+    std::vector<uint8_t> cso_bytes;
+    if (try_read_binary(cso_path, cso_bytes)) {
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        if (SUCCEEDED(D3DCreateBlob(cso_bytes.size(), &blob)) && blob) {
+            std::memcpy(blob->GetBufferPointer(), cso_bytes.data(), cso_bytes.size());
+            return blob;
+        }
+    }
+    return compile_hlsl_blob(hlsl_path, entry_point, target);
+}
+
 } // namespace
 
 std::wstring default_shader_dir() {
@@ -59,51 +114,51 @@ Microsoft::WRL::ComPtr<ID3D11ComputeShader> compile_compute_shader(
     ID3D11Device* device,
     const std::wstring& hlsl_path,
     const char* entry_point) {
-    std::filesystem::path hlsl(hlsl_path);
-    std::filesystem::path cso_path = hlsl.parent_path() / (std::string(entry_point) + ".cso");
-
-    std::vector<uint8_t> cso_bytes;
-    if (try_read_binary(cso_path, cso_bytes)) {
-        Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
-        if (SUCCEEDED(device->CreateComputeShader(cso_bytes.data(), cso_bytes.size(), nullptr, &shader))) {
-            return shader;
-        }
-    }
-
-    UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-#if defined(_DEBUG)
-    flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#else
-    flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-
-    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    HRESULT hr = D3DCompileFromFile(
-        hlsl_path.c_str(),
-        nullptr,
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        entry_point,
-        "cs_5_0",
-        flags,
-        0,
-        &bytecode,
-        &errors);
-
-    if (FAILED(hr)) {
-        std::string msg = "D3DCompileFromFile failed for ";
-        msg += entry_point;
-        if (errors && errors->GetBufferPointer()) {
-            msg += ": ";
-            msg.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
-        }
-        throw std::runtime_error(msg);
-    }
-
+    auto blob = load_or_compile_bytecode(hlsl_path, entry_point, "cs_5_0");
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
-    throw_if_failed(
-        device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &shader),
-        "CreateComputeShader failed");
+    HRESULT hr = device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader);
+    if (FAILED(hr)) {
+        blob = compile_hlsl_blob(hlsl_path, entry_point, "cs_5_0");
+        throw_if_failed(
+            device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader),
+            "CreateComputeShader failed");
+    }
+    return shader;
+}
+
+Microsoft::WRL::ComPtr<ID3D11VertexShader> compile_vertex_shader(
+    ID3D11Device* device,
+    const std::wstring& hlsl_path,
+    const char* entry_point,
+    Microsoft::WRL::ComPtr<ID3DBlob>* out_bytecode) {
+    auto blob = load_or_compile_bytecode(hlsl_path, entry_point, "vs_5_0");
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> shader;
+    HRESULT hr = device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader);
+    if (FAILED(hr)) {
+        blob = compile_hlsl_blob(hlsl_path, entry_point, "vs_5_0");
+        throw_if_failed(
+            device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader),
+            "CreateVertexShader failed");
+    }
+    if (out_bytecode) {
+        *out_bytecode = blob;
+    }
+    return shader;
+}
+
+Microsoft::WRL::ComPtr<ID3D11PixelShader> compile_pixel_shader(
+    ID3D11Device* device,
+    const std::wstring& hlsl_path,
+    const char* entry_point) {
+    auto blob = load_or_compile_bytecode(hlsl_path, entry_point, "ps_5_0");
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> shader;
+    HRESULT hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader);
+    if (FAILED(hr)) {
+        blob = compile_hlsl_blob(hlsl_path, entry_point, "ps_5_0");
+        throw_if_failed(
+            device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader),
+            "CreatePixelShader failed");
+    }
     return shader;
 }
 

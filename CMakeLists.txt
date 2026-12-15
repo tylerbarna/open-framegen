@@ -47,6 +47,7 @@ set(OFG_SHADER_FILES
     "${OFG_SHADER_SRC_DIR}/warp_composite.hlsl"
     "${OFG_SHADER_SRC_DIR}/nvof_convert.hlsl"
     "${OFG_SHADER_SRC_DIR}/fps_overlay.hlsl"
+    "${OFG_SHADER_SRC_DIR}/test_scene.hlsl"
 )
 
 set(OFG_SHADER_COPIES "")
@@ -63,6 +64,17 @@ foreach(src_file IN LISTS OFG_SHADER_FILES)
 endforeach()
 
 set(OFG_CSO_OUTPUTS "")
+function(ofg_validate_shader hlsl_file entry_point profile)
+    set(out_cso "${OFG_SHADER_BIN_DIR}/${entry_point}.cso")
+    add_custom_command(
+        OUTPUT "${out_cso}"
+        COMMAND "${FXC_EXECUTABLE}" /nologo /T "${profile}" /E "${entry_point}" /Ges /WX /I "${OFG_SHADER_SRC_DIR}" /Fo "${out_cso}" "${OFG_SHADER_SRC_DIR}/${hlsl_file}"
+        DEPENDS "${OFG_SHADER_SRC_DIR}/${hlsl_file}" "${OFG_SHADER_SRC_DIR}/common.hlsli"
+        COMMENT "Validating HLSL ${profile} ${hlsl_file}:${entry_point}"
+    )
+    set(OFG_CSO_OUTPUTS "${OFG_CSO_OUTPUTS};${out_cso}" PARENT_SCOPE)
+endfunction()
+
 function(ofg_validate_cs hlsl_file entry_point)
     set(out_cso "${OFG_SHADER_BIN_DIR}/${entry_point}.cso")
     add_custom_command(
@@ -87,6 +99,11 @@ ofg_validate_cs("warp_composite.hlsl" "CSWarpComposite")
 ofg_validate_cs("nvof_convert.hlsl" "CSPackLumaR8")
 ofg_validate_cs("nvof_convert.hlsl" "CSConvertNvOfFlow")
 ofg_validate_cs("fps_overlay.hlsl" "CSFpsOverlay")
+ofg_validate_shader("test_scene.hlsl" "VSTestQuad" "vs_5_0")
+ofg_validate_shader("test_scene.hlsl" "VS3DScene" "vs_5_0")
+ofg_validate_shader("test_scene.hlsl" "PS2DScene" "ps_5_0")
+ofg_validate_shader("test_scene.hlsl" "PS3DScene" "ps_5_0")
+ofg_validate_shader("test_scene.hlsl" "PSHudOverlay" "ps_5_0")
 
 add_custom_target(ofg_validate_shaders ALL
     DEPENDS ${OFG_SHADER_COPIES} ${OFG_CSO_OUTPUTS}
@@ -103,6 +120,8 @@ add_library(ofg_core STATIC
     src/capture/wgc_capture.cpp
     src/capture/dxgi_dup_capture.cpp
     src/overlay/overlay_window.cpp
+    src/app/system_check.cpp
+    src/app/test_viewport.cpp
 )
 add_dependencies(ofg_core ofg_validate_shaders)
 target_include_directories(ofg_core
@@ -135,6 +154,7 @@ target_link_libraries(open-framegen PRIVATE ofg_core)
 
 add_executable(OpenFrameGen WIN32
     src/gui/gui_main.cpp
+    src/gui/test_window.cpp
     src/app/window_finder.cpp
     src/app/live_session.cpp
     src/app/user_settings.cpp
@@ -184,6 +204,17 @@ ofg_add_gpu_test(test_flow_accuracy tests/test_flow_accuracy.cpp)
 ofg_add_gpu_test(test_hud_mask tests/test_hud_mask.cpp)
 ofg_add_gpu_test(test_disocclusion tests/test_disocclusion.cpp)
 ofg_add_gpu_test(test_nvof_backend tests/test_nvof_backend.cpp)
+
+add_executable(test_diagnostics_and_viewport
+    tests/test_diagnostics_and_viewport.cpp
+    src/app/live_session.cpp
+    src/app/user_settings.cpp
+    src/app/window_finder.cpp
+)
+target_compile_options(test_diagnostics_and_viewport PRIVATE /W4 /permissive- /EHsc /utf-8)
+target_link_libraries(test_diagnostics_and_viewport PRIVATE ofg_core)
+add_test(NAME test_diagnostics_and_viewport COMMAND test_diagnostics_and_viewport)
+add_test(NAME test_diagnostics_and_viewport_warp COMMAND test_diagnostics_and_viewport --warp)
 
 add_test(NAME test_gui_smoke COMMAND OpenFrameGen --self-test-gui)
 
