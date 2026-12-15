@@ -394,9 +394,57 @@ int main() {
         ASSERT_TRUE(!ofg::parse_semver("invalid").valid, "invalid semver rejected");
 
         ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "github.com allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://api.github.com/repos/tylerbarna/open-framegen/releases/latest"), "api.github.com repo allowed");
         ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://objects.githubusercontent.com/some/path"), "objects.githubusercontent.com allowed");
-        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("http://github.com/tylerbarna/open-framegen"), "http rejected");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://release-assets.githubusercontent.com/some/path"), "release-assets.githubusercontent.com allowed");
+        ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://github.com:443/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "explicit :443 allowed");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("http://github.com/tylerbarna/open-framegen/releases"), "http rejected");
         ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://example.com/evil.exe"), "non-github domain rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/other/repo/releases/download/v1.0/app.zip"), "other github repo rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://api.github.com/repos/other/repo/releases/latest"), "other api.github repo rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com@evil.com/tylerbarna/open-framegen/releases"), "userinfo @ rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com:8443/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "non-443 port rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/../../other/repo"), "dot-dot path traversal rejected");
+        ASSERT_TRUE(!ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/\\evil"), "backslash rejected");
+
+        // Release page URL validation & fallback sanitization
+        ASSERT_TRUE(ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen"), "repo root release URL allowed");
+        ASSERT_TRUE(ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen/releases/tag/v0.3.0"), "release tag URL allowed");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen-evil/releases"), "lookalike repo prefix rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen@evil.com"), "userinfo suffix rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("https://github.com/tylerbarna/open-framegen/../other/evil"), "release page traversal rejected");
+        ASSERT_TRUE(!ofg::is_trusted_release_page_url("javascript:alert(1)"), "non-https release URL rejected");
+        ASSERT_TRUE(
+            ofg::sanitize_release_page_url("https://evil.example.com/phish") ==
+                "https://github.com/tylerbarna/open-framegen/releases",
+            "untrusted release URL falls back safely");
+
+        // Redirect URL resolution & validation
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "/tylerbarna/open-framegen/releases/tag/v0.3.0") ==
+                "https://github.com/tylerbarna/open-framegen/releases/tag/v0.3.0",
+            "origin-relative redirect resolved");
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip",
+                "//objects.githubusercontent.com/github-production-release-asset/123") ==
+                "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "protocol-relative redirect resolved");
+        ASSERT_TRUE(
+            !ofg::is_trusted_github_asset_url(ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "http://objects.githubusercontent.com/downgrade")),
+            "http downgrade redirect rejected");
+        ASSERT_TRUE(
+            !ofg::is_trusted_github_asset_url(ofg::resolve_redirect_url(
+                "https://github.com/tylerbarna/open-framegen/releases/latest",
+                "https://evil.example.com/payload.exe")),
+            "untrusted host redirect rejected");
+        ASSERT_TRUE(
+            ofg::resolve_redirect_url("https://github.com/tylerbarna/open-framegen/releases/latest", "relative/no-slash").empty(),
+            "ambiguous relative redirect rejected");
 
         const std::string mock_release = R"({
             "tag_name": "v0.3.0",
@@ -438,6 +486,18 @@ int main() {
         ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":true})", "0.2.0", draft_res), "draft rejected");
         ofg::UpdateCheckResult pre_res{};
         ASSERT_TRUE(!ofg::parse_github_release_json(R"({"tag_name":"v0.3.0","draft":false,"prerelease":true})", "0.2.0", pre_res), "prerelease rejected");
+
+        const std::string malicious_url_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "html_url": "https://github.com/tylerbarna/open-framegen-phish/releases/tag/v0.3.0",
+            "assets": []
+        })";
+        ofg::UpdateCheckResult mal_url_res{};
+        ASSERT_TRUE(ofg::parse_github_release_json(malicious_url_release, "0.2.0", mal_url_res), "malicious html_url release parsed");
+        ASSERT_TRUE(
+            mal_url_res.release_url == "https://github.com/tylerbarna/open-framegen/releases",
+            "malicious html_url sanitized to canonical releases page");
 
         const std::string traversal_release = R"({
             "tag_name": "v0.3.0",
@@ -495,29 +555,92 @@ int main() {
             !ofg::is_inno_install_dir_match(L"", std::filesystem::path(L"C:\\OpenFrameGen")),
             "Empty Inno InstallLocation rejected");
 
-        const std::string zip_ps = ofg::build_update_helper_script(
-            1234,
-            std::filesystem::path(L"C:\\Temp\\pkg.zip"),
-            std::filesystem::path(L"D:\\Portable\\OpenFrameGen"),
-            std::filesystem::path(L"C:\\Temp\\stage"),
-            false,
-            true);
+        const std::string zip_ps = ofg::build_update_helper_script(false, true);
+        ASSERT_TRUE(zip_ps.find("param(") != std::string::npos, "portable script uses param()");
+        ASSERT_TRUE(zip_ps.find("$env:OFG_UPDATE_ASSET_PATH") != std::string::npos, "portable script reads env/param without path interpolation");
         ASSERT_TRUE(zip_ps.find("Stop-Process -Force") != std::string::npos, "portable script stops sibling processes");
         ASSERT_TRUE(zip_ps.find("'ofg-bench'") != std::string::npos, "portable script includes ofg-bench");
-        ASSERT_TRUE(zip_ps.find("Copy-Item -Path (Join-Path $ext '*') -Destination $dst -Recurse -Force\n") != std::string::npos,
-                    "portable script keeps Copy-Item terminating on error");
+        ASSERT_TRUE(zip_ps.find("Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force") != std::string::npos,
+                    "portable script uses -LiteralPath for Expand-Archive");
+        ASSERT_TRUE(zip_ps.find("Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n") != std::string::npos,
+                    "portable script keeps Copy-Item -LiteralPath terminating on error");
         ASSERT_TRUE(zip_ps.find("MessageBox]::Show") != std::string::npos && zip_ps.find("exit 1") != std::string::npos,
                     "portable script surfaces error and exits non-zero on failure");
 
-        const std::string setup_ps = ofg::build_update_helper_script(
-            1234,
-            std::filesystem::path(L"C:\\Temp\\setup.exe"),
-            std::filesystem::path(L"C:\\Users\\Demo\\AppData\\Local\\Programs\\OpenFrameGen"),
-            std::filesystem::path(L"C:\\Temp\\stage"),
-            true,
-            false);
+        const std::string setup_ps = ofg::build_update_helper_script(true, false);
         ASSERT_TRUE(setup_ps.find("$proc.ExitCode -ne 0") != std::string::npos, "installer script checks exit code");
         ASSERT_TRUE(setup_ps.find("MessageBox]::Show") == std::string::npos, "non-GUI CLI update skips MessageBox");
+
+        // PowerShell 5.1 end-to-end check with curly apostrophes (U+2018/U+2019), ASCII ', and [ ] brackets
+        {
+            wchar_t sys_dir[MAX_PATH]{};
+            const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+            ASSERT_TRUE(sys_len > 0 && sys_len < MAX_PATH, "GetSystemDirectoryW");
+            const std::filesystem::path ps_exe =
+                std::filesystem::path(std::wstring(sys_dir, sys_len)) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+            const std::filesystem::path ps_root =
+                std::filesystem::path(tmp) / L"ofg_ps51_\u2018curly\u2019_'apos'_[1]";
+            const std::filesystem::path ps_src = ps_root / L"src_[a]";
+            const std::filesystem::path ps_dst = ps_root / L"dst_[b]";
+            std::filesystem::remove_all(ps_root, ec);
+            std::filesystem::create_directories(ps_src, ec);
+            std::filesystem::create_directories(ps_dst, ec);
+            {
+                std::ofstream ofs(ps_src / L"payload_[1].txt", std::ios::binary | std::ios::trunc);
+                ofs << "ok";
+            }
+
+            const std::filesystem::path ps_script = ps_root / L"check_paths.ps1";
+            {
+                std::ofstream ps(ps_script, std::ios::binary | std::ios::trunc);
+                static constexpr char kBom[3] = {'\xEF', '\xBB', '\xBF'};
+                ps.write(kBom, 3);
+                ps << "param(\n"
+                   << "  [string]$SrcDir = $env:OFG_TEST_SRC,\n"
+                   << "  [string]$DstDir = $env:OFG_TEST_DST\n"
+                   << ")\n"
+                   << "$ErrorActionPreference = 'Stop'\n"
+                   << "if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) { throw 'Missing SrcDir' }\n"
+                   << "Get-ChildItem -LiteralPath $SrcDir -Force | ForEach-Object {\n"
+                   << "  Copy-Item -LiteralPath $_.FullName -Destination $DstDir -Recurse -Force\n"
+                   << "}\n"
+                   << "if (-not (Test-Path -LiteralPath (Join-Path $DstDir 'payload_[1].txt') -PathType Leaf)) { throw 'Copy failed' }\n";
+            }
+
+            SetEnvironmentVariableW(L"OFG_TEST_SRC", ps_src.c_str());
+            SetEnvironmentVariableW(L"OFG_TEST_DST", ps_dst.c_str());
+            std::wstring cmd = ofg::build_powershell_file_command_line(ps_exe, ps_script);
+            ASSERT_TRUE(cmd.find(L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ") != std::wstring::npos,
+                        "build_powershell_file_command_line format");
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            const BOOL launched = CreateProcessW(
+                ps_exe.c_str(),
+                cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                ps_root.c_str(),
+                &si,
+                &pi);
+            SetEnvironmentVariableW(L"OFG_TEST_SRC", nullptr);
+            SetEnvironmentVariableW(L"OFG_TEST_DST", nullptr);
+            ASSERT_TRUE(launched != FALSE, "CreateProcessW PowerShell 5.1 curly/bracket path launch");
+            WaitForSingleObject(pi.hProcess, 15000);
+            DWORD ps_exit = 99;
+            GetExitCodeProcess(pi.hProcess, &ps_exit);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            const bool copied_ok = std::filesystem::exists(ps_dst / L"payload_[1].txt", ec);
+            std::filesystem::remove_all(ps_root, ec);
+            ASSERT_TRUE(ps_exit == 0 && copied_ok, "PowerShell 5.1 handled curly apostrophes and [ ] brackets cleanly");
+        }
     }
 
     std::cout << "test_settings_and_core passed\n";

@@ -202,6 +202,7 @@ std::string wide_to_utf8(const std::wstring& w) {
 #endif
 
 int wmain(int argc, wchar_t** argv) {
+    SetDllDirectoryW(L"");
     SetConsoleOutputCP(CP_UTF8);
     uint32_t width = 2560;
     uint32_t height = 1440;

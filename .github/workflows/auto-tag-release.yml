@@ -18,14 +18,13 @@ on:
           - minor
           - major
 
-permissions:
-  contents: write
-  pull-requests: write
-
 jobs:
   bump-pr:
     if: github.event_name == 'workflow_dispatch' && inputs.bump != 'tag_current'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     env:
       BUMP_KIND: ${{ inputs.bump }}
       # Optional RELEASE_PAT (Contents + Pull Requests write) lets PRs opened by this job trigger
@@ -34,7 +33,7 @@ jobs:
       HAS_RELEASE_PAT: ${{ secrets.RELEASE_PAT != '' }}
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           token: ${{ secrets.RELEASE_PAT || github.token }}
           fetch-depth: 0
@@ -94,12 +93,14 @@ jobs:
   tag:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.bump == 'tag_current')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       created: ${{ steps.check_tag.outputs.created }}
       tag_name: ${{ steps.check_tag.outputs.tag_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -160,7 +161,8 @@ jobs:
   release:
     needs: tag
     if: needs.tag.outputs.created == 'true'
+    permissions:
+      contents: write
     uses: ./.github/workflows/release.yml
     with:
       tag_name: ${{ needs.tag.outputs.tag_name }}
-    secrets: inherit

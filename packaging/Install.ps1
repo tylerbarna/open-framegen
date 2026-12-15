@@ -12,10 +12,10 @@ if ($InstallDir.Length -gt 3) {
     $InstallDir = $InstallDir.TrimEnd('\')
 }
 $SrcGuiExe = Join-Path $SourceDir "OpenFrameGen.exe"
-if (-not (Test-Path $SrcGuiExe)) {
+if (-not (Test-Path -LiteralPath $SrcGuiExe -PathType Leaf)) {
     throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"
 }
-$Version = (Get-Item $SrcGuiExe).VersionInfo.ProductVersion
+$Version = (Get-Item -LiteralPath $SrcGuiExe).VersionInfo.ProductVersion
 if (-not $Version) {
     $Version = "0.2.0"
 }
@@ -33,25 +33,29 @@ New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "shaders") | Ou
 $CoreFiles = @("OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe", "README.md", "LICENSE", "CHANGELOG.md", "Uninstall.ps1")
 foreach ($file in $CoreFiles) {
     $src = Join-Path $SourceDir $file
-    if (Test-Path $src) {
-        Copy-Item -Path $src -Destination (Join-Path $InstallDir $file) -Force
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $file) -Force
     }
 }
 
 $ShaderSrc = Join-Path $SourceDir "shaders"
-if (Test-Path $ShaderSrc) {
-    Copy-Item -Path (Join-Path $ShaderSrc "*") -Destination (Join-Path $InstallDir "shaders") -Force
+if (Test-Path -LiteralPath $ShaderSrc -PathType Container) {
+    Get-ChildItem -LiteralPath $ShaderSrc -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir "shaders") -Recurse -Force
+    }
 }
 
 $ProfileSrc = Join-Path $SourceDir "profiles\community"
-if (Test-Path $ProfileSrc) {
+if (Test-Path -LiteralPath $ProfileSrc -PathType Container) {
     $ProfileDst = Join-Path $InstallDir "profiles\community"
     New-Item -ItemType Directory -Force -Path $ProfileDst | Out-Null
-    Copy-Item -Path (Join-Path $ProfileSrc "*.json") -Destination $ProfileDst -Force
+    Get-ChildItem -LiteralPath $ProfileSrc -Filter "*.json" -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $ProfileDst -Force
+    }
 }
 
 $GuiExe = Join-Path $InstallDir "OpenFrameGen.exe"
-if (-not (Test-Path $GuiExe)) {
+if (-not (Test-Path -LiteralPath $GuiExe -PathType Leaf)) {
     throw "Installation failed: OpenFrameGen.exe was not found in $SourceDir"
 }
 
@@ -119,7 +123,8 @@ Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value $Version
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "OpenFrameGen Contributors"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$GuiExe,0"
-Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'Uninstall.ps1')`" -InstallDir `"$InstallDir`""
+$PowerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+Set-ItemProperty -Path $UninstallKey -Name "UninstallString" -Value "`"$PowerShellExe`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'Uninstall.ps1')`" -InstallDir `"$InstallDir`""
 Set-ItemProperty -Path $UninstallKey -Name "NoModify" -Value 1 -Type DWord
 Set-ItemProperty -Path $UninstallKey -Name "NoRepair" -Value 1 -Type DWord
 

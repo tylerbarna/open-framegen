@@ -2,7 +2,6 @@
 
 #include <windows.h>
 #include <bcrypt.h>
-#include <shellapi.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -11,6 +10,7 @@
 #include <cwctype>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace ofg {
@@ -179,6 +179,37 @@ std::vector<std::string> extract_json_object_array(const std::string& json, cons
     return objs;
 }
 
+constexpr size_t kMaxInMemoryResponseBytes = 16u * 1024u * 1024u;
+constexpr int kMaxHttpRedirects = 5;
+constexpr const char* kDefaultReleasesUrl = "https://github.com/tylerbarna/open-framegen/releases";
+
+bool has_disallowed_url_chars(const std::string& s) {
+    for (unsigned char uc : s) {
+        if (uc <= 0x20u || uc == 0x7Fu || uc == '\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_dot_dot_segment(const std::string& path_only) {
+    size_t i = 0;
+    while (i < path_only.size()) {
+        while (i < path_only.size() && path_only[i] == '/') ++i;
+        if (i >= path_only.size()) break;
+        const size_t next = path_only.find('/', i);
+        const std::string seg = (next == std::string::npos)
+            ? path_only.substr(i)
+            : path_only.substr(i, next - i);
+        if (seg == "..") {
+            return true;
+        }
+        if (next == std::string::npos) break;
+        i = next + 1;
+    }
+    return false;
+}
+
 bool http_get_to_string_or_file(
     const std::string& url,
     const std::string& accept_header,
@@ -187,172 +218,264 @@ bool http_get_to_string_or_file(
     const std::filesystem::path* out_file,
     std::string& out_error,
     DWORD* out_status = nullptr) {
-    if (!is_trusted_github_asset_url(url)) {
-        out_error = "Refusing untrusted update URL: " + url;
-        return false;
-    }
-
-    const std::wstring url_w = utf8_to_wide(url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t path[2048]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-
-    if (!WinHttpCrackUrl(url_w.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
-        out_error = "Invalid HTTPS URL";
-        return false;
-    }
-
+    std::string current_url = trim_ascii(url);
     const std::wstring ua_w = utf8_to_wide(user_agent);
-    HINTERNET h_session = WinHttpOpen(ua_w.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!h_session) {
-        h_session = WinHttpOpen(ua_w.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!h_session) {
-        out_error = "WinHttpOpen failed";
-        return false;
-    }
-    WinHttpSetTimeouts(h_session, 8000, 8000, 10000, 30000);
 
-    HINTERNET h_conn = WinHttpConnect(h_session, host, uc.nPort, 0);
-    if (!h_conn) {
-        WinHttpCloseHandle(h_session);
-        out_error = "Failed to connect to GitHub";
-        return false;
-    }
+    for (int hop = 0; hop <= kMaxHttpRedirects; ++hop) {
+        if (!is_trusted_github_asset_url(current_url)) {
+            out_error = (hop == 0)
+                ? ("Refusing untrusted update URL: " + current_url)
+                : ("Redirected to untrusted update host: " + current_url);
+            return false;
+        }
 
-    HINTERNET h_req = WinHttpOpenRequest(
-        h_conn,
-        L"GET",
-        path[0] ? path : L"/",
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE);
-    if (!h_req) {
-        WinHttpCloseHandle(h_conn);
-        WinHttpCloseHandle(h_session);
-        out_error = "WinHttpOpenRequest failed";
-        return false;
-    }
+        const std::wstring url_w = utf8_to_wide(current_url);
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256]{};
+        wchar_t path[4096]{};
+        uc.lpszHostName = host;
+        uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
+        uc.lpszUrlPath = path;
+        uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
 
-    if (!accept_header.empty()) {
-        std::wstring hdr = L"Accept: " + utf8_to_wide(accept_header) + L"\r\n";
-        WinHttpAddRequestHeaders(h_req, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
-    }
+        if (!WinHttpCrackUrl(url_w.c_str(), 0, 0, &uc) ||
+            uc.nScheme != INTERNET_SCHEME_HTTPS ||
+            uc.dwHostNameLength == 0 ||
+            uc.dwUserNameLength != 0 ||
+            uc.dwPasswordLength != 0) {
+            out_error = "Invalid HTTPS URL";
+            return false;
+        }
 
-    BOOL sent = WinHttpSendRequest(h_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (!sent || !WinHttpReceiveResponse(h_req, nullptr)) {
-        WinHttpCloseHandle(h_req);
-        WinHttpCloseHandle(h_conn);
-        WinHttpCloseHandle(h_session);
-        out_error = "Network request failed";
-        return false;
-    }
+        HINTERNET h_session = WinHttpOpen(ua_w.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!h_session) {
+            h_session = WinHttpOpen(ua_w.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        if (!h_session) {
+            out_error = "WinHttpOpen failed";
+            return false;
+        }
+        WinHttpSetTimeouts(h_session, 8000, 8000, 10000, 30000);
 
-    DWORD status_code = 0;
-    DWORD status_sz = sizeof(status_code);
-    WinHttpQueryHeaders(
-        h_req,
-        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        &status_code,
-        &status_sz,
-        WINHTTP_NO_HEADER_INDEX);
-    if (out_status) {
-        *out_status = status_code;
-    }
+        HINTERNET h_conn = WinHttpConnect(h_session, host, uc.nPort, 0);
+        if (!h_conn) {
+            WinHttpCloseHandle(h_session);
+            out_error = "Failed to connect to GitHub";
+            return false;
+        }
 
-    // Verify any HTTP redirect target stays on trusted GitHub release hosts.
-    wchar_t final_url[4096]{};
-    DWORD final_url_sz = sizeof(final_url);
-    if (WinHttpQueryOption(h_req, WINHTTP_OPTION_URL, final_url, &final_url_sz)) {
+        HINTERNET h_req = WinHttpOpenRequest(
+            h_conn,
+            L"GET",
+            path[0] ? path : L"/",
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE);
+        if (!h_req) {
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "WinHttpOpenRequest failed";
+            return false;
+        }
+
+        DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(h_req, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy))) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "WinHttpSetOption(REDIRECT_POLICY) failed";
+            return false;
+        }
+
+        if (!accept_header.empty()) {
+            std::wstring hdr = L"Accept: " + utf8_to_wide(accept_header) + L"\r\n";
+            WinHttpAddRequestHeaders(h_req, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        }
+
+        BOOL sent = WinHttpSendRequest(h_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if (!sent || !WinHttpReceiveResponse(h_req, nullptr)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Network request failed";
+            return false;
+        }
+
+        DWORD status_code = 0;
+        DWORD status_sz = sizeof(status_code);
+        if (!WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status_code,
+                &status_sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Failed to read HTTP status code";
+            return false;
+        }
+        if (out_status) {
+            *out_status = status_code;
+        }
+
+        wchar_t final_url[4096]{};
+        DWORD final_url_sz = sizeof(final_url);
+        if (!WinHttpQueryOption(h_req, WINHTTP_OPTION_URL, final_url, &final_url_sz)) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "Failed to verify final request URL";
+            return false;
+        }
         const std::string final_u8 = wide_to_utf8(final_url);
         if (!is_trusted_github_asset_url(final_u8)) {
             WinHttpCloseHandle(h_req);
             WinHttpCloseHandle(h_conn);
             WinHttpCloseHandle(h_session);
-            out_error = "Redirected to untrusted update host";
+            out_error = "Request resolved to untrusted update host";
             return false;
         }
-    }
 
-    if (status_code < 200 || status_code >= 300) {
+        if (status_code == 301 || status_code == 302 || status_code == 303 ||
+            status_code == 307 || status_code == 308) {
+            if (hop >= kMaxHttpRedirects) {
+                WinHttpCloseHandle(h_req);
+                WinHttpCloseHandle(h_conn);
+                WinHttpCloseHandle(h_session);
+                out_error = "Too many HTTP redirects";
+                return false;
+            }
+            DWORD loc_sz = 0;
+            WinHttpQueryHeaders(h_req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &loc_sz, WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || loc_sz == 0 || loc_sz > 16384) {
+                WinHttpCloseHandle(h_req);
+                WinHttpCloseHandle(h_conn);
+                WinHttpCloseHandle(h_session);
+                out_error = "Redirect missing valid Location header";
+                return false;
+            }
+            std::wstring loc_w(loc_sz / sizeof(wchar_t), L'\0');
+            if (!WinHttpQueryHeaders(h_req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc_w.data(), &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                WinHttpCloseHandle(h_req);
+                WinHttpCloseHandle(h_conn);
+                WinHttpCloseHandle(h_session);
+                out_error = "Failed to read redirect Location header";
+                return false;
+            }
+            while (!loc_w.empty() && loc_w.back() == L'\0') {
+                loc_w.pop_back();
+            }
+
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+
+            const std::string next_url = resolve_redirect_url(current_url, wide_to_utf8(loc_w));
+            if (!is_trusted_github_asset_url(next_url)) {
+                out_error = "Redirected to untrusted update host";
+                return false;
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if (status_code < 200 || status_code >= 300) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            out_error = "GitHub returned HTTP " + std::to_string(status_code);
+            return false;
+        }
+
+        if (out_body) {
+            out_body->clear();
+        }
+
+        std::ofstream ofs;
+        bool file_opened = false;
+        if (out_file) {
+            std::error_code ec;
+            if (out_file->has_parent_path()) {
+                std::filesystem::create_directories(out_file->parent_path(), ec);
+            }
+            ofs.open(*out_file, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                WinHttpCloseHandle(h_req);
+                WinHttpCloseHandle(h_conn);
+                WinHttpCloseHandle(h_session);
+                out_error = "Unable to write downloaded file";
+                return false;
+            }
+            file_opened = true;
+        }
+
+        auto fail_transfer = [&](const std::string& msg) -> bool {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_session);
+            if (file_opened) {
+                ofs.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(*out_file, rm_ec);
+            }
+            if (out_body) {
+                out_body->clear();
+            }
+            out_error = msg;
+            return false;
+        };
+
+        std::vector<char> buf(65536);
+        DWORD avail = 0;
+        for (;;) {
+            if (!WinHttpQueryDataAvailable(h_req, &avail)) {
+                return fail_transfer("Network read failed while querying response data");
+            }
+            if (avail == 0) {
+                break;
+            }
+            DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+            DWORD read = 0;
+            if (!WinHttpReadData(h_req, buf.data(), to_read, &read)) {
+                return fail_transfer("Network read failed while reading response data");
+            }
+            if (read == 0) {
+                break;
+            }
+            if (out_body) {
+                if (out_body->size() + static_cast<size_t>(read) > kMaxInMemoryResponseBytes) {
+                    return fail_transfer("Response exceeded 16 MB in-memory size limit");
+                }
+                out_body->append(buf.data(), read);
+            }
+            if (out_file) {
+                ofs.write(buf.data(), static_cast<std::streamsize>(read));
+                if (!ofs.good()) {
+                    return fail_transfer("Disk write failed while downloading update");
+                }
+            }
+        }
+
+        if (out_file) {
+            ofs.flush();
+            if (!ofs.good()) {
+                return fail_transfer("Disk write failed while downloading update");
+            }
+            ofs.close();
+        }
+
         WinHttpCloseHandle(h_req);
         WinHttpCloseHandle(h_conn);
         WinHttpCloseHandle(h_session);
-        out_error = "GitHub returned HTTP " + std::to_string(status_code);
-        return false;
+        return true;
     }
 
-    std::ofstream ofs;
-    if (out_file) {
-        std::error_code ec;
-        if (out_file->has_parent_path()) {
-            std::filesystem::create_directories(out_file->parent_path(), ec);
-        }
-        ofs.open(*out_file, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_session);
-            out_error = "Unable to write downloaded file";
-            return false;
-        }
-    }
-
-    std::vector<char> buf(65536);
-    DWORD avail = 0;
-    for (;;) {
-        if (!WinHttpQueryDataAvailable(h_req, &avail)) {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_session);
-            out_error = "Network read failed while querying response data";
-            return false;
-        }
-        if (avail == 0) {
-            break;
-        }
-        DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
-        DWORD read = 0;
-        if (!WinHttpReadData(h_req, buf.data(), to_read, &read)) {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_session);
-            out_error = "Network read failed while reading response data";
-            return false;
-        }
-        if (read == 0) {
-            break;
-        }
-        if (out_body) {
-            out_body->append(buf.data(), read);
-        }
-        if (out_file) {
-            ofs.write(buf.data(), static_cast<std::streamsize>(read));
-        }
-    }
-
-    if (out_file) {
-        ofs.flush();
-        if (!ofs.good()) {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_session);
-            out_error = "Disk write failed while downloading update";
-            return false;
-        }
-    }
-
-    WinHttpCloseHandle(h_req);
-    WinHttpCloseHandle(h_conn);
-    WinHttpCloseHandle(h_session);
-    return true;
+    out_error = "Too many HTTP redirects";
+    return false;
 }
 
 std::filesystem::path current_exe_dir() {
@@ -432,14 +555,83 @@ bool is_inno_setup_installed_at(const std::filesystem::path& exe_dir) {
     return false;
 }
 
-std::string ps_escape_single(const std::string& in) {
-    std::string out;
-    out.reserve(in.size() + 8);
-    for (char c : in) {
-        if (c == '\'') out += "''";
-        else out += c;
+std::wstring quote_win32_arg(const std::wstring& arg) {
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
     }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
     return out;
+}
+
+std::vector<wchar_t> build_child_env_block(const std::vector<std::pair<std::wstring, std::wstring>>& overrides) {
+    std::vector<std::wstring> drive_entries;
+    std::vector<std::pair<std::wstring, std::wstring>> vars;
+
+    auto is_override = [&](const std::wstring& name) {
+        for (const auto& ov : overrides) {
+            if (CompareStringOrdinal(name.c_str(), -1, ov.first.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (LPWCH raw = GetEnvironmentStringsW()) {
+        for (const wchar_t* cur = raw; *cur != L'\0'; ) {
+            const size_t len = wcslen(cur);
+            std::wstring entry(cur, len);
+            cur += len + 1;
+            if (!entry.empty() && entry[0] == L'=') {
+                drive_entries.push_back(std::move(entry));
+                continue;
+            }
+            const size_t eq = entry.find(L'=');
+            if (eq == std::wstring::npos || eq == 0) {
+                continue;
+            }
+            std::wstring key = entry.substr(0, eq);
+            std::wstring val = entry.substr(eq + 1);
+            if (!is_override(key)) {
+                vars.emplace_back(std::move(key), std::move(val));
+            }
+        }
+        FreeEnvironmentStringsW(raw);
+    }
+
+    for (const auto& ov : overrides) {
+        vars.push_back(ov);
+    }
+
+    std::sort(vars.begin(), vars.end(), [](const auto& a, const auto& b) {
+        return CompareStringOrdinal(a.first.c_str(), -1, b.first.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+
+    std::vector<wchar_t> block;
+    for (const auto& de : drive_entries) {
+        block.insert(block.end(), de.begin(), de.end());
+        block.push_back(L'\0');
+    }
+    for (const auto& kv : vars) {
+        block.insert(block.end(), kv.first.begin(), kv.first.end());
+        block.push_back(L'=');
+        block.insert(block.end(), kv.second.begin(), kv.second.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
 }
 
 } // namespace
@@ -495,20 +687,116 @@ int compare_semver(const SemVer& a, const SemVer& b) {
 }
 
 bool is_trusted_github_asset_url(const std::string& url) {
-    const std::string low = to_lower_ascii(trim_ascii(url));
+    const std::string trimmed = trim_ascii(url);
+    if (trimmed.empty() || has_disallowed_url_chars(trimmed)) {
+        return false;
+    }
+    const std::string low = to_lower_ascii(trimmed);
     if (low.compare(0, 8, "https://") != 0) {
         return false;
     }
     const size_t host_start = 8;
-    const size_t slash = low.find('/', host_start);
-    const std::string host = (slash == std::string::npos)
+    const size_t delim = low.find_first_of("/?#", host_start);
+    const std::string authority = (delim == std::string::npos)
         ? low.substr(host_start)
-        : low.substr(host_start, slash - host_start);
+        : low.substr(host_start, delim - host_start);
+    if (authority.empty() || authority.find('@') != std::string::npos) {
+        return false;
+    }
 
-    return host == "api.github.com" ||
-           host == "github.com" ||
-           host == "objects.githubusercontent.com" ||
-           host == "release-assets.githubusercontent.com";
+    std::string host = authority;
+    const size_t colon = authority.find(':');
+    if (colon != std::string::npos) {
+        if (authority.substr(colon) != ":443") {
+            return false;
+        }
+        host = authority.substr(0, colon);
+    }
+
+    if (delim == std::string::npos || low[delim] != '/') {
+        return false;
+    }
+    const size_t path_end = low.find_first_of("?#", delim);
+    const std::string path_only = (path_end == std::string::npos)
+        ? low.substr(delim)
+        : low.substr(delim, path_end - delim);
+    if (has_dot_dot_segment(path_only)) {
+        return false;
+    }
+
+    if (host == "objects.githubusercontent.com" ||
+        host == "release-assets.githubusercontent.com") {
+        return path_only.size() > 1;
+    }
+    if (host == "github.com") {
+        constexpr std::string_view kRepoPrefix = "/tylerbarna/open-framegen/";
+        return path_only.compare(0, kRepoPrefix.size(), kRepoPrefix) == 0;
+    }
+    if (host == "api.github.com") {
+        constexpr std::string_view kApiExact = "/repos/tylerbarna/open-framegen";
+        constexpr std::string_view kApiPrefix = "/repos/tylerbarna/open-framegen/";
+        return path_only == kApiExact ||
+               path_only.compare(0, kApiPrefix.size(), kApiPrefix) == 0;
+    }
+    return false;
+}
+
+bool is_trusted_release_page_url(const std::string& url) {
+    const std::string trimmed = trim_ascii(url);
+    if (trimmed.empty() || has_disallowed_url_chars(trimmed)) {
+        return false;
+    }
+    const std::string low = to_lower_ascii(trimmed);
+    const std::string prefix = "https://github.com/tylerbarna/open-framegen";
+    if (low.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    if (low.size() == prefix.size()) {
+        return true;
+    }
+    const char next = low[prefix.size()];
+    if (next != '/' && next != '?' && next != '#') {
+        return false;
+    }
+    const size_t path_start = 18; // strlen("https://github.com")
+    const size_t path_end = low.find_first_of("?#", path_start);
+    const std::string path_only = (path_end == std::string::npos)
+        ? low.substr(path_start)
+        : low.substr(path_start, path_end - path_start);
+    return !has_dot_dot_segment(path_only);
+}
+
+std::string sanitize_release_page_url(const std::string& url) {
+    const std::string trimmed = trim_ascii(url);
+    if (is_trusted_release_page_url(trimmed)) {
+        return trimmed;
+    }
+    return kDefaultReleasesUrl;
+}
+
+std::string resolve_redirect_url(const std::string& base_url, const std::string& location) {
+    const std::string loc = trim_ascii(location);
+    if (loc.empty() || has_disallowed_url_chars(loc)) {
+        return {};
+    }
+    const std::string loc_low = to_lower_ascii(loc);
+    if (loc_low.compare(0, 8, "https://") == 0 || loc_low.compare(0, 7, "http://") == 0) {
+        return loc;
+    }
+    if (loc.compare(0, 2, "//") == 0) {
+        return "https:" + loc;
+    }
+    if (loc[0] == '/') {
+        const std::string base = trim_ascii(base_url);
+        const std::string base_low = to_lower_ascii(base);
+        if (base_low.compare(0, 8, "https://") != 0) {
+            return {};
+        }
+        const size_t delim = base.find_first_of("/?#", 8);
+        const std::string origin = (delim == std::string::npos) ? base : base.substr(0, delim);
+        return origin + loc;
+    }
+    return {};
 }
 
 bool paths_match_normalized(const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -544,56 +832,56 @@ bool is_inno_install_dir_match(const std::wstring& reg_install_location, const s
     return paths_match_normalized(std::filesystem::path(reg_install_location.substr(a, b - a)), exe_dir);
 }
 
-std::string build_update_helper_script(
-    unsigned long caller_pid,
-    const std::filesystem::path& asset_path,
-    const std::filesystem::path& install_dir,
-    const std::filesystem::path& stage_dir,
-    bool using_installer,
-    bool relaunch_gui) {
-    const std::string asset_u8 = wide_to_utf8(asset_path.wstring());
-    const std::string install_u8 = wide_to_utf8(install_dir.wstring());
-    const std::string log_u8 = wide_to_utf8((stage_dir / L"update.log").wstring());
-
+std::string build_update_helper_script(bool using_installer, bool relaunch_gui) {
     std::ostringstream ps;
-    ps << "$ErrorActionPreference = 'Stop'\n"
-       << "$logFile = '" << ps_escape_single(log_u8) << "'\n"
+    ps << "param(\n"
+       << "  [int]$CallerPid = $(if ($env:OFG_UPDATE_CALLER_PID) { [int]$env:OFG_UPDATE_CALLER_PID } else { 0 }),\n"
+       << "  [string]$AssetPath = $env:OFG_UPDATE_ASSET_PATH,\n"
+       << "  [string]$InstallDir = $env:OFG_UPDATE_INSTALL_DIR,\n"
+       << "  [string]$StageDir = $env:OFG_UPDATE_STAGE_DIR\n"
+       << ")\n"
+       << "$ErrorActionPreference = 'Stop'\n"
+       << "if ([string]::IsNullOrWhiteSpace($AssetPath) -or [string]::IsNullOrWhiteSpace($InstallDir) -or [string]::IsNullOrWhiteSpace($StageDir)) {\n"
+       << "  throw 'Missing required update parameters.'\n"
+       << "}\n"
+       << "$logFile = Join-Path $StageDir 'update.log'\n"
        << "function Write-UpdateLog([string]$msg) {\n"
-       << "  try { Add-Content -Path $logFile -Value (\"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg\") -Encoding UTF8 } catch {}\n"
+       << "  try { Add-Content -LiteralPath $logFile -Value (\"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg\") -Encoding UTF8 } catch {}\n"
        << "}\n"
        << "try {\n"
-       << "  try { Wait-Process -Id " << caller_pid << " -Timeout 15 -ErrorAction SilentlyContinue } catch {}\n"
+       << "  if ($CallerPid -gt 0) {\n"
+       << "    try { Wait-Process -Id $CallerPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}\n"
+       << "  }\n"
        << "  Start-Sleep -Milliseconds 300\n";
 
     if (using_installer) {
-        ps << "  $pkg = '" << ps_escape_single(asset_u8) << "'\n"
-           << "  $dst = '" << ps_escape_single(install_u8) << "'\n"
+        ps << "  $pkg = $AssetPath\n"
+           << "  $dst = $InstallDir\n"
            << "  Write-UpdateLog \"Running installer: $pkg\"\n"
            << "  $proc = Start-Process -FilePath $pkg -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS') -Wait -PassThru\n"
            << "  if ($null -eq $proc -or $proc.ExitCode -ne 0) {\n"
            << "    $code = if ($proc) { $proc.ExitCode } else { -1 }\n"
            << "    throw \"Installer exited with code $code.\"\n"
            << "  }\n"
-           << "  Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n"
+           << "  Remove-Item -LiteralPath $pkg -Force -ErrorAction SilentlyContinue\n"
            << "  Write-UpdateLog 'Installer completed successfully.'\n";
         if (relaunch_gui) {
             ps << "  $appDir = $dst\n"
                << "  foreach ($rk in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8D6B4F43-2E68-4A9E-B1F2-5C8C7F9C1021}_is1')) {\n"
-               << "    if (Test-Path $rk) {\n"
-               << "      $loc = (Get-ItemProperty $rk -ErrorAction SilentlyContinue).InstallLocation\n"
+               << "    if (Test-Path -LiteralPath $rk) {\n"
+               << "      $loc = (Get-ItemProperty -LiteralPath $rk -ErrorAction SilentlyContinue).InstallLocation\n"
                << "      if ($loc) { $appDir = $loc.TrimEnd('\\'); break }\n"
                << "    }\n"
                << "  }\n"
                << "  $gui = Join-Path $appDir 'OpenFrameGen.exe'\n"
-               << "  if ((Test-Path $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
+               << "  if ((Test-Path -LiteralPath $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
                << "    Start-Process -FilePath $gui -WorkingDirectory $appDir\n"
                << "  }\n";
         }
     } else {
-        const std::string extract_u8 = wide_to_utf8((stage_dir / L"extracted").wstring());
-        ps << "  $pkg = '" << ps_escape_single(asset_u8) << "'\n"
-           << "  $ext = '" << ps_escape_single(extract_u8) << "'\n"
-           << "  $dst = '" << ps_escape_single(install_u8) << "'\n"
+        ps << "  $pkg = $AssetPath\n"
+           << "  $ext = Join-Path $StageDir 'extracted'\n"
+           << "  $dst = $InstallDir\n"
            << "  Write-UpdateLog \"Applying portable ZIP update to $dst\"\n"
            << "  foreach ($pn in @('OpenFrameGen', 'open-framegen', 'ofg-bench')) {\n"
            << "    $procs = @(Get-Process -Name $pn -ErrorAction SilentlyContinue)\n"
@@ -603,16 +891,18 @@ std::string build_update_helper_script(
            << "    }\n"
            << "  }\n"
            << "  Start-Sleep -Milliseconds 300\n"
-           << "  if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }\n"
-           << "  Expand-Archive -Path $pkg -DestinationPath $ext -Force\n"
-           << "  Copy-Item -Path (Join-Path $ext '*') -Destination $dst -Recurse -Force\n"
-           << "  Remove-Item -Path $ext -Recurse -Force -ErrorAction SilentlyContinue\n"
-           << "  Remove-Item -Path $pkg -Force -ErrorAction SilentlyContinue\n"
+           << "  if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }\n"
+           << "  Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force\n"
+           << "  Get-ChildItem -LiteralPath $ext -Force | ForEach-Object {\n"
+           << "    Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n"
+           << "  }\n"
+           << "  Remove-Item -LiteralPath $ext -Recurse -Force -ErrorAction SilentlyContinue\n"
+           << "  Remove-Item -LiteralPath $pkg -Force -ErrorAction SilentlyContinue\n"
            << "  Write-UpdateLog 'Portable update completed successfully.'\n";
         if (relaunch_gui) {
-            const std::string gui_u8 = wide_to_utf8((install_dir / L"OpenFrameGen.exe").wstring());
-            ps << "  if (Test-Path '" << ps_escape_single(gui_u8) << "') {\n"
-               << "    Start-Process -FilePath '" << ps_escape_single(gui_u8) << "' -WorkingDirectory $dst\n"
+            ps << "  $gui = Join-Path $dst 'OpenFrameGen.exe'\n"
+               << "  if (Test-Path -LiteralPath $gui) {\n"
+               << "    Start-Process -FilePath $gui -WorkingDirectory $dst\n"
                << "  }\n";
         }
     }
@@ -636,6 +926,14 @@ std::string build_update_helper_script(
        << "}\n";
 
     return ps.str();
+}
+
+std::wstring build_powershell_file_command_line(
+    const std::filesystem::path& ps_exe,
+    const std::filesystem::path& script_path) {
+    return quote_win32_arg(ps_exe.wstring()) +
+           L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
+           quote_win32_arg(script_path.wstring());
 }
 
 bool parse_github_release_json(
@@ -667,7 +965,7 @@ bool parse_github_release_json(
     }
 
     out_result.latest_version = std::to_string(lat.major) + "." + std::to_string(lat.minor) + "." + std::to_string(lat.patch);
-    out_result.release_url = extract_json_string(json, "html_url", "https://github.com/tylerbarna/open-framegen/releases");
+    out_result.release_url = sanitize_release_page_url(extract_json_string(json, "html_url", kDefaultReleasesUrl));
     out_result.release_notes = extract_json_string(json, "body");
     out_result.update_available = (compare_semver(cur, lat) < 0);
 
@@ -848,10 +1146,18 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
     }
 
     wchar_t tmp_buf[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmp_buf);
-    const std::filesystem::path stage_dir = std::filesystem::path(tmp_buf) / L"OpenFrameGen-Update";
+    const DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_buf);
+    if (tmp_len == 0 || tmp_len >= MAX_PATH) {
+        out.error = "Unable to resolve a valid temporary directory for update staging.";
+        return out;
+    }
+    const std::filesystem::path stage_dir = std::filesystem::path(std::wstring(tmp_buf, tmp_len)) / L"OpenFrameGen-Update";
     std::error_code ec;
     std::filesystem::create_directories(stage_dir, ec);
+    if (!std::filesystem::is_directory(stage_dir, ec)) {
+        out.error = "Unable to create update staging directory.";
+        return out;
+    }
 
     const std::string ua = "OpenFrameGen/" + info.current_version;
     std::string manifest_txt;
@@ -900,13 +1206,7 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         // Write UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII user paths accurately.
         static constexpr char kUtf8Bom[3] = {'\xEF', '\xBB', '\xBF'};
         ps.write(kUtf8Bom, 3);
-        const std::string script = build_update_helper_script(
-            static_cast<unsigned long>(pid),
-            asset_path,
-            install_dir,
-            stage_dir,
-            using_installer,
-            relaunch_gui);
+        const std::string script = build_update_helper_script(using_installer, relaunch_gui);
         ps.write(script.data(), static_cast<std::streamsize>(script.size()));
         if (!ps.good()) {
             out.error = "Failed to write update helper script.";
@@ -914,12 +1214,44 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         }
     }
 
-    const std::wstring ps_args = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script_path.wstring() + L"\"";
-    HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"powershell.exe", ps_args.c_str(), stage_dir.wstring().c_str(), SW_HIDE);
-    if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (sys_len == 0 || sys_len >= MAX_PATH) {
+        out.error = "Unable to resolve Windows System32 directory.";
+        return out;
+    }
+    const std::filesystem::path ps_exe =
+        std::filesystem::path(std::wstring(sys_dir, sys_len)) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+
+    std::wstring cmd_line = build_powershell_file_command_line(ps_exe, script_path);
+    std::vector<wchar_t> env_block = build_child_env_block({
+        {L"OFG_UPDATE_CALLER_PID", std::to_wstring(pid)},
+        {L"OFG_UPDATE_ASSET_PATH", asset_path.wstring()},
+        {L"OFG_UPDATE_INSTALL_DIR", install_dir.wstring()},
+        {L"OFG_UPDATE_STAGE_DIR", stage_dir.wstring()},
+    });
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(
+            ps_exe.c_str(),
+            cmd_line.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.data(),
+            stage_dir.c_str(),
+            &si,
+            &pi)) {
         out.error = "Failed to launch update helper.";
         return out;
     }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
 
     out.launched = true;
     out.used_installer = using_installer;

@@ -22,7 +22,6 @@ DefaultGroupName=OpenFrameGen
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
 OutputBaseFilename=OpenFrameGen-v{#MyAppVersion}-win64-Setup
 SetupIconFile=..\resources\open_framegen.ico
@@ -59,7 +58,7 @@ Name: "{autodesktop}\OpenFrameGen"; Filename: "{app}\OpenFrameGen.exe"; Tasks: d
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:GetPathWithApp}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-Filename: "{app}\OpenFrameGen.exe"; Description: "{cm:LaunchProgram,OpenFrameGen}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\OpenFrameGen.exe"; Description: "{cm:LaunchProgram,OpenFrameGen}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function NormalizePathEntry(const S: string): string;

@@ -114,6 +114,7 @@ void print_help() {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    SetDllDirectoryW(L"");
     SetConsoleOutputCP(CP_UTF8);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RoInitialize(RO_INIT_MULTITHREADED);

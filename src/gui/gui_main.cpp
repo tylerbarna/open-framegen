@@ -1368,7 +1368,8 @@ void handle_update_check_done(GuiState* st) {
                 }
             });
         } else if (clicked == kBtnOpenWeb) {
-            ShellExecuteW(nullptr, L"open", utf8_to_wide(res.release_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            const std::string safe_url = ofg::sanitize_release_page_url(res.release_url);
+            ShellExecuteW(nullptr, L"open", utf8_to_wide(safe_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
 }
@@ -2117,6 +2118,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
+    SetDllDirectoryW(L"");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RoInitialize(RO_INIT_MULTITHREADED);
     set_uxtheme_app_mode(query_system_prefers_dark());
@@ -2177,8 +2179,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd_line, int nCmdShow) {
 
     if (self_test) {
         wchar_t tmp[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmp);
-        state.settings_path = std::filesystem::path(tmp) / L"ofg_gui_self_test_settings.json";
+        const DWORD tmp_len = GetTempPathW(MAX_PATH, tmp);
+        if (tmp_len == 0 || tmp_len >= MAX_PATH) {
+            if (gp_token) Gdiplus::GdiplusShutdown(gp_token);
+            RoUninitialize();
+            return 2;
+        }
+        state.settings_path = std::filesystem::path(std::wstring(tmp, tmp_len)) / L"ofg_gui_self_test_settings.json";
         ofg::UserSettings test_s{};
         test_s.window_filter = "Sample Game";
         test_s.target_fps_mode = "2x";
