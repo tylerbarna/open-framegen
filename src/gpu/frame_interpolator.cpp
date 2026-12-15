@@ -1,0 +1,512 @@
+#include "gpu/frame_interpolator.h"
+
+#include "core/hr_check.h"
+#include "gpu/shader_compiler.h"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+
+namespace ofg {
+
+namespace {
+
+uint32_t div_ceil_2(uint32_t v) {
+    return std::max(1u, (v + 1u) / 2u);
+}
+
+} // namespace
+
+FrameInterpolator::FrameInterpolator(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    const ShaderParamsConfig& shader_cfg,
+    const std::wstring& shader_dir)
+    : device_(device), context_(context), cfg_(shader_cfg) {
+    std::wstring dir = shader_dir.empty() ? default_shader_dir() : shader_dir;
+    std::filesystem::path base(dir);
+
+    cs_luma_half_     = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSLumaHalf");
+    cs_downsample_2x_ = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSDownsample2x");
+    cs_scene_cut_     = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSSceneCut");
+    cs_flow_level_    = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowLevel");
+    cs_flow_median_   = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowMedian");
+    cs_disocclusion_  = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSDisocclusion");
+    cs_hud_mask_      = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudMask");
+    cs_hud_dilate_    = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudDilate");
+    cs_warp_composite_= compile_compute_shader(device_, (base / L"warp_composite.hlsl").wstring(), "CSWarpComposite");
+
+    D3D11_BUFFER_DESC cb_desc{};
+    cb_desc.ByteWidth = sizeof(FrameParamsCB);
+    cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    throw_if_failed(device_->CreateBuffer(&cb_desc, nullptr, &cbuffer_), "CreateBuffer(FrameParamsCB) failed");
+
+    D3D11_SAMPLER_DESC samp_desc{};
+    samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samp_desc.MaxLOD = D3D11_FLOAT32_MAX;
+    throw_if_failed(device_->CreateSamplerState(&samp_desc, &linear_clamp_), "CreateSamplerState failed");
+
+    D3D11_BUFFER_DESC cut_desc{};
+    cut_desc.ByteWidth = sizeof(uint32_t);
+    cut_desc.Usage = D3D11_USAGE_DEFAULT;
+    cut_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    cut_desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    cut_desc.StructureByteStride = sizeof(uint32_t);
+    throw_if_failed(device_->CreateBuffer(&cut_desc, nullptr, &cut_flag_buf_), "CreateBuffer(cut_flag) failed");
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc{};
+    uav_desc.Format = DXGI_FORMAT_UNKNOWN;
+    uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.Buffer.NumElements = 1;
+    throw_if_failed(device_->CreateUnorderedAccessView(cut_flag_buf_.Get(), &uav_desc, &cut_flag_uav_), "CreateUAV(cut_flag) failed");
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srv_desc.Buffer.NumElements = 1;
+    throw_if_failed(device_->CreateShaderResourceView(cut_flag_buf_.Get(), &srv_desc, &cut_flag_srv_), "CreateSRV(cut_flag) failed");
+
+    D3D11_QUERY_DESC qd_disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    throw_if_failed(device_->CreateQuery(&qd_disjoint, &ts_disjoint_), "CreateQuery(disjoint) failed");
+    D3D11_QUERY_DESC qd_ts{D3D11_QUERY_TIMESTAMP, 0};
+    for (auto& q : ts_queries_) {
+        throw_if_failed(device_->CreateQuery(&qd_ts, &q), "CreateQuery(timestamp) failed");
+    }
+}
+
+FrameInterpolator::TexView FrameInterpolator::create_tex2d(uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bind_flags) const {
+    TexView tv{};
+    tv.w = w;
+    tv.h = h;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = fmt;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = bind_flags;
+
+    throw_if_failed(device_->CreateTexture2D(&desc, nullptr, &tv.tex), "CreateTexture2D failed");
+
+    if (bind_flags & D3D11_BIND_SHADER_RESOURCE) {
+        throw_if_failed(device_->CreateShaderResourceView(tv.tex.Get(), nullptr, &tv.srv), "CreateSRV failed");
+    }
+    if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) {
+        throw_if_failed(device_->CreateUnorderedAccessView(tv.tex.Get(), nullptr, &tv.uav), "CreateUAV failed");
+    }
+    return tv;
+}
+
+void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT input_format) {
+    width_ = width;
+    height_ = height;
+    input_format_ = input_format;
+    frame_count_ = 0;
+
+    for (auto& r : ring_) {
+        r = create_tex2d(width, height, input_format_, D3D11_BIND_SHADER_RESOURCE);
+    }
+
+    uint32_t lw = div_ceil_2(width);
+    uint32_t lh = div_ceil_2(height);
+    for (int lvl = 0; lvl < 4; ++lvl) {
+        luma_pyr_[0][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        luma_pyr_[1][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        lw = div_ceil_2(lw);
+        lh = div_ceil_2(lh);
+    }
+
+    flow_l3_    = create_tex2d(luma_pyr_[0][3].w, luma_pyr_[0][3].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    flow_l2_    = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    flow_l1_    = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    flow_final_ = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    occ_conf_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+}
+
+void FrameInterpolator::update_cb(
+    uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t level, float alpha) {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(context_->Map(cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Map(cbuffer) failed");
+    auto* cb = static_cast<FrameParamsCB*>(mapped.pData);
+    cb->full_size[0] = width_;
+    cb->full_size[1] = height_;
+    cb->src_level_size[0] = src_w;
+    cb->src_level_size[1] = src_h;
+    cb->dst_level_size[0] = dst_w;
+    cb->dst_level_size[1] = dst_h;
+    cb->pyramid_level = level;
+    cb->alpha = alpha;
+    cb->cut_mad_thresh = cfg_.cut_mad_thresh;
+    cb->occ_thresh = cfg_.occ_thresh;
+    cb->hud_diff_thresh = cfg_.hud_diff_thresh;
+    cb->hud_edge_thresh = cfg_.hud_edge_thresh;
+    context_->Unmap(cbuffer_.Get(), 0);
+}
+
+void FrameInterpolator::dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h) {
+    context_->CSSetShader(cs, nullptr, 0);
+    ID3D11Buffer* cbs[] = {cbuffer_.Get()};
+    context_->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11SamplerState* samps[] = {linear_clamp_.Get()};
+    context_->CSSetSamplers(0, 1, samps);
+    context_->Dispatch((w + 15u) / 16u, (h + 15u) / 16u, 1u);
+}
+
+void FrameInterpolator::clear_cs_bindings() {
+    ID3D11ShaderResourceView* null_srvs[6] = {};
+    ID3D11UnorderedAccessView* null_uavs[2] = {};
+    context_->CSSetShaderResources(0, 6, null_srvs);
+    context_->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
+}
+
+void FrameInterpolator::stamp(int idx) {
+    if (profiling_enabled_) {
+        context_->End(ts_queries_[idx].Get());
+    }
+}
+
+double FrameInterpolator::elapsed_ms(int start_idx, int end_idx, uint64_t freq) const {
+    uint64_t t0 = 0;
+    uint64_t t1 = 0;
+    while (context_->GetData(ts_queries_[start_idx].Get(), &t0, sizeof(t0), 0) == S_FALSE) {}
+    while (context_->GetData(ts_queries_[end_idx].Get(), &t1, sizeof(t1), 0) == S_FALSE) {}
+    if (t1 <= t0 || freq == 0) return 0.0;
+    return static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq);
+}
+
+void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
+    if (!input_frame || width_ == 0 || height_ == 0) return;
+
+    // Rotate ring pointers: ring_[0]=F_{t-2}, ring_[1]=F_{t-1}, ring_[2]=F_t
+    if (frame_count_ > 0) {
+        std::swap(ring_[0], ring_[1]);
+        std::swap(ring_[1], ring_[2]);
+        for (int lvl = 0; lvl < 4; ++lvl) {
+            std::swap(luma_pyr_[0][lvl], luma_pyr_[1][lvl]);
+        }
+    }
+
+    if (profiling_enabled_) {
+        context_->Begin(ts_disjoint_.Get());
+    }
+    stamp(0);
+    context_->CopyResource(ring_[2].tex.Get(), input_frame);
+    stamp(1);
+
+    // Build luma pyramid for newest frame (slot 1)
+    {
+        update_cb(width_, height_, luma_pyr_[1][0].w, luma_pyr_[1][0].h, 0u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {ring_[2].srv.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {luma_pyr_[1][0].uav.Get()};
+        context_->CSSetShaderResources(0, 1, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_luma_half_.Get(), luma_pyr_[1][0].w, luma_pyr_[1][0].h);
+        clear_cs_bindings();
+
+        for (int lvl = 1; lvl < 4; ++lvl) {
+            update_cb(
+                luma_pyr_[1][lvl - 1].w, luma_pyr_[1][lvl - 1].h,
+                luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h,
+                static_cast<uint32_t>(lvl), 0.5f);
+            ID3D11ShaderResourceView* s[] = {luma_pyr_[1][lvl - 1].srv.Get()};
+            ID3D11UnorderedAccessView* u[] = {luma_pyr_[1][lvl].uav.Get()};
+            context_->CSSetShaderResources(0, 1, s);
+            context_->CSSetUnorderedAccessViews(0, 1, u, nullptr);
+            dispatch_2d(cs_downsample_2x_.Get(), luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h);
+            clear_cs_bindings();
+        }
+    }
+
+    ++frame_count_;
+    if (frame_count_ < 2) {
+        if (profiling_enabled_) {
+            context_->End(ts_disjoint_.Get());
+        }
+        return;
+    }
+
+    // Scene cut reduction on 1/16 luma
+    {
+        update_cb(
+            luma_pyr_[0][3].w, luma_pyr_[0][3].h,
+            luma_pyr_[1][3].w, luma_pyr_[1][3].h,
+            4u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][3].srv.Get(), luma_pyr_[1][3].srv.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {cut_flag_uav_.Get()};
+        context_->CSSetShaderResources(0, 2, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        context_->CSSetShader(cs_scene_cut_.Get(), nullptr, 0);
+        ID3D11Buffer* cbs[] = {cbuffer_.Get()};
+        context_->CSSetConstantBuffers(0, 1, cbs);
+        context_->Dispatch(1u, 1u, 1u);
+        clear_cs_bindings();
+    }
+    stamp(2);
+
+    // Pass 1A: Hierarchical optical flow (L=3 -> L=2 -> L=1 -> Median)
+    auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow) {
+        update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
+        ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
+        context_->CSSetShaderResources(0, 3, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_flow_level_.Get(), out_flow.w, out_flow.h);
+        clear_cs_bindings();
+    };
+    run_flow_lvl(3, nullptr, flow_l3_);
+    run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_);
+    run_flow_lvl(1, flow_l2_.srv.Get(), flow_l1_);
+    {
+        update_cb(flow_l1_.w, flow_l1_.h, flow_final_.w, flow_final_.h, 1u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {flow_l1_.srv.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {flow_final_.uav.Get()};
+        context_->CSSetShaderResources(0, 1, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_flow_median_.Get(), flow_final_.w, flow_final_.h);
+        clear_cs_bindings();
+    }
+    stamp(3);
+
+    // Pass 2: Disocclusion confidence
+    {
+        update_cb(flow_final_.w, flow_final_.h, occ_conf_.w, occ_conf_.h, 1u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {
+            luma_pyr_[0][1].srv.Get(),
+            luma_pyr_[1][1].srv.Get(),
+            flow_final_.srv.Get()
+        };
+        ID3D11UnorderedAccessView* uavs[] = {occ_conf_.uav.Get()};
+        context_->CSSetShaderResources(0, 3, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_disocclusion_.Get(), occ_conf_.w, occ_conf_.h);
+        clear_cs_bindings();
+    }
+    stamp(4);
+
+    // Pass 3: 3-frame static HUD mask + dilation (uses ring_[0]=F_{t-2}, ring_[1]=F_{t-1}, ring_[2]=F_t)
+    {
+        ID3D11ShaderResourceView* prev2_srv = (frame_count_ >= 3) ? ring_[0].srv.Get() : ring_[1].srv.Get();
+        update_cb(width_, height_, width_, height_, 0u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {prev2_srv, ring_[1].srv.Get(), ring_[2].srv.Get(), flow_final_.srv.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {hud_seed_.uav.Get()};
+        context_->CSSetShaderResources(0, 4, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_hud_mask_.Get(), width_, height_);
+        clear_cs_bindings();
+
+        ID3D11ShaderResourceView* srvs_d[] = {prev2_srv, ring_[1].srv.Get(), ring_[2].srv.Get(), hud_seed_.srv.Get()};
+        ID3D11UnorderedAccessView* uavs_d[] = {hud_mask_.uav.Get()};
+        context_->CSSetShaderResources(0, 4, srvs_d);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs_d, nullptr);
+        dispatch_2d(cs_hud_dilate_.Get(), width_, height_);
+        clear_cs_bindings();
+    }
+    stamp(5);
+
+    if (profiling_enabled_) {
+        context_->End(ts_disjoint_.Get());
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
+        while (context_->GetData(ts_disjoint_.Get(), &disj, sizeof(disj), 0) == S_FALSE) {}
+        if (!disj.Disjoint && disj.Frequency > 0) {
+            last_timings_.copy_ms = elapsed_ms(0, 1, disj.Frequency);
+            last_timings_.pass0_pyramid_cut_ms = elapsed_ms(1, 2, disj.Frequency);
+            last_timings_.pass1_flow_ms = elapsed_ms(2, 3, disj.Frequency);
+            last_timings_.pass2_disocclusion_ms = elapsed_ms(3, 4, disj.Frequency);
+            last_timings_.pass3_hud_mask_ms = elapsed_ms(4, 5, disj.Frequency);
+        }
+    }
+}
+
+void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
+    if (!out_rgba8 || frame_count_ == 0) return;
+
+    if (frame_count_ < 2) {
+        if (input_format_ == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            context_->CopyResource(out_rgba8, ring_[2].tex.Get());
+        }
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
+    throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(output) failed");
+
+    if (profiling_enabled_) {
+        context_->Begin(ts_disjoint_.Get());
+        stamp(5);
+    }
+
+    update_cb(width_, height_, width_, height_, 0u, std::clamp(alpha, 0.0f, 1.0f));
+    ID3D11ShaderResourceView* srvs[] = {
+        ring_[1].srv.Get(),
+        ring_[2].srv.Get(),
+        flow_final_.srv.Get(),
+        occ_conf_.srv.Get(),
+        hud_mask_.srv.Get(),
+        cut_flag_srv_.Get()
+    };
+    ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+    context_->CSSetShaderResources(0, 6, srvs);
+    context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    dispatch_2d(cs_warp_composite_.Get(), width_, height_);
+    clear_cs_bindings();
+
+    if (profiling_enabled_) {
+        stamp(6);
+        context_->End(ts_disjoint_.Get());
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
+        while (context_->GetData(ts_disjoint_.Get(), &disj, sizeof(disj), 0) == S_FALSE) {}
+        if (!disj.Disjoint && disj.Frequency > 0) {
+            last_timings_.pass4_warp_ms = elapsed_ms(5, 6, disj.Frequency);
+        }
+    }
+}
+
+Microsoft::WRL::ComPtr<ID3D11Texture2D> FrameInterpolator::create_input_texture(uint32_t width, uint32_t height, DXGI_FORMAT fmt) const {
+    return create_tex2d(width, height, fmt, D3D11_BIND_SHADER_RESOURCE).tex;
+}
+
+Microsoft::WRL::ComPtr<ID3D11Texture2D> FrameInterpolator::create_output_texture(uint32_t width, uint32_t height) const {
+    return create_tex2d(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS).tex;
+}
+
+void FrameInterpolator::upload_rgba8(
+    ID3D11Texture2D* tex, const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height) const {
+    if (pixels.size() < static_cast<size_t>(width) * height * 4u) {
+        throw std::runtime_error("upload_rgba8 buffer smaller than width*height*4");
+    }
+    context_->UpdateSubresource(tex, 0, nullptr, pixels.data(), width * 4u, 0u);
+}
+
+std::vector<uint8_t> FrameInterpolator::download_rgba8(ID3D11Texture2D* tex, uint32_t width, uint32_t height) const {
+    D3D11_TEXTURE2D_DESC desc{};
+    tex->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    throw_if_failed(device_->CreateTexture2D(&desc, nullptr, &staging), "CreateTexture2D(staging) failed");
+    context_->CopyResource(staging.Get(), tex);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(staging) failed");
+    std::vector<uint8_t> out(static_cast<size_t>(width) * height * 4u);
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * width * 4u, src + static_cast<size_t>(y) * mapped.RowPitch, width * 4u);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return out;
+}
+
+std::vector<float> FrameInterpolator::download_flow_rg32f(uint32_t* out_w, uint32_t* out_h) const {
+    D3D11_TEXTURE2D_DESC desc{};
+    flow_final_.tex->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    throw_if_failed(device_->CreateTexture2D(&desc, nullptr, &staging), "CreateTexture2D(flow staging) failed");
+    context_->CopyResource(staging.Get(), flow_final_.tex.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(flow staging) failed");
+
+    auto half_to_float = [](uint16_t h) -> float {
+        uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+        uint32_t exp = (h & 0x7C00u) >> 10;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 113;
+                while ((mant & 0x0400u) == 0) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | (exp << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    uint32_t w = flow_final_.w;
+    uint32_t h = flow_final_.h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    std::vector<float> out(static_cast<size_t>(w) * h * 2u);
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* row = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * mapped.RowPitch);
+        for (uint32_t x = 0; x < w; ++x) {
+            out[(static_cast<size_t>(y) * w + x) * 2u + 0] = half_to_float(row[x * 2u + 0]);
+            out[(static_cast<size_t>(y) * w + x) * 2u + 1] = half_to_float(row[x * 2u + 1]);
+        }
+    }
+    context_->Unmap(staging.Get(), 0);
+    return out;
+}
+
+std::vector<uint8_t> FrameInterpolator::download_hud_mask_r8() const {
+    D3D11_TEXTURE2D_DESC desc{};
+    hud_mask_.tex->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    throw_if_failed(device_->CreateTexture2D(&desc, nullptr, &staging), "CreateTexture2D(hud staging) failed");
+    context_->CopyResource(staging.Get(), hud_mask_.tex.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(hud staging) failed");
+    std::vector<uint8_t> out(static_cast<size_t>(width_) * height_);
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0; y < height_; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * width_, src + static_cast<size_t>(y) * mapped.RowPitch, width_);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return out;
+}
+
+uint32_t FrameInterpolator::read_cut_flag() const {
+    D3D11_BUFFER_DESC desc{};
+    cut_flag_buf_->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
+    throw_if_failed(device_->CreateBuffer(&desc, nullptr, &staging), "CreateBuffer(cut staging) failed");
+    context_->CopyResource(staging.Get(), cut_flag_buf_.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    throw_if_failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map(cut staging) failed");
+    uint32_t val = *static_cast<const uint32_t*>(mapped.pData);
+    context_->Unmap(staging.Get(), 0);
+    return val;
+}
+
+} // namespace ofg

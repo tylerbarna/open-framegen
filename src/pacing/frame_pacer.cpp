@@ -1,0 +1,115 @@
+#include "pacing/frame_pacer.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ofg {
+
+FramePacer::FramePacer(const TargetRateConfig& cfg) : cfg_(cfg) {}
+
+double FramePacer::effective_target_fps(const TargetRateConfig& cfg, double input_fps) {
+    double raw = cfg.target_fps;
+    if (cfg.multiplier > 0.0) {
+        raw = cfg.multiplier * input_fps;
+    } else if (cfg.auto_display_hz && cfg.display_max_hz > 0.0) {
+        raw = cfg.display_max_hz;
+    }
+
+    if (cfg.vrr_ceiling_clamp && cfg.display_max_hz > 30.0) {
+        raw = std::min(raw, cfg.display_max_hz - 3.0);
+    }
+    return std::max(raw, 1.0);
+}
+
+void FramePacer::reset() {
+    has_prev_arrival_ = false;
+    prev_arrival_us_ = 0;
+    input_frames_seen_ = 0;
+    t_in_us_ = 1000000.0 / 60.0;
+    next_present_us_ = 0.0;
+    clock_initialized_ = false;
+    recent_dt_us_.clear();
+}
+
+std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us) {
+    std::vector<ScheduledOutputFrame> out;
+
+    if (!has_prev_arrival_) {
+        has_prev_arrival_ = true;
+        prev_arrival_us_ = arrival_us;
+        input_frames_seen_ = 1;
+        out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
+        return out;
+    }
+
+    double dt_us = arrival_us > prev_arrival_us_ ? static_cast<double>(arrival_us - prev_arrival_us_) : t_in_us_;
+    prev_arrival_us_ = arrival_us;
+    ++input_frames_seen_;
+
+    // Stall guard: reset temporal pacing across long loading stalls (> 2.5x T_in)
+    if (dt_us > 2.5 * t_in_us_ || dt_us < 0.25 * t_in_us_) {
+        recent_dt_us_.clear();
+        clock_initialized_ = false;
+        out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
+        return out;
+    }
+
+    recent_dt_us_.push_back(dt_us);
+    if (recent_dt_us_.size() > 15) {
+        recent_dt_us_.pop_front();
+    }
+    std::vector<double> sorted(recent_dt_us_.begin(), recent_dt_us_.end());
+    std::sort(sorted.begin(), sorted.end());
+    const size_t lo = sorted.size() / 4;
+    const size_t hi = sorted.size() - lo;
+    double sum = 0.0;
+    for (size_t i = lo; i < hi; ++i) {
+        sum += sorted[i];
+    }
+    t_in_us_ = sum / static_cast<double>(hi - lo);
+
+    const double input_fps = 1000000.0 / std::max(t_in_us_, 100.0);
+    const double target_fps = effective_target_fps(cfg_, input_fps);
+    const double t_out_us = 1000000.0 / target_fps;
+    const double delta_alpha = t_out_us / t_in_us_;
+
+    if (delta_alpha >= 0.999) {
+        clock_initialized_ = false;
+        out.push_back(ScheduledOutputFrame{arrival_us, 1.0f, true});
+        return out;
+    }
+
+    // Exact 2.0x optimization: since phases stay in {0.5, 1.0}, 0.5*T_in holdback keeps all deadlines causal.
+    const bool exact_2x = std::abs(delta_alpha - 0.5) < 1e-4;
+    const double holdback_us = exact_2x ? (0.5 * t_in_us_) : t_in_us_;
+    const double arr_d = static_cast<double>(arrival_us);
+
+    if (!clock_initialized_) {
+        next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        clock_initialized_ = true;
+    } else {
+        // Only pull forward if capture slipped > 0.25 output periods behind
+        if (arr_d - next_present_us_ > 0.25 * t_out_us) {
+            next_present_us_ = arr_d;
+        }
+        // Re-anchor if presentation clock drifted ahead of current input window
+        if (next_present_us_ > arr_d + holdback_us + t_out_us) {
+            next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
+        }
+    }
+
+    const double window_start_us = arr_d - (t_in_us_ - holdback_us);
+    const double window_end_us = arr_d + holdback_us;
+
+    while (next_present_us_ <= window_end_us + 0.05 * t_out_us) {
+        double alpha = std::clamp((next_present_us_ - window_start_us) / t_in_us_, 0.0, 1.0);
+        uint64_t deadline = std::max(arrival_us, static_cast<uint64_t>(std::llround(next_present_us_)));
+        bool passthrough = (alpha >= 0.999) || (alpha <= 0.001);
+        out.push_back(ScheduledOutputFrame{deadline, static_cast<float>(alpha), passthrough});
+        next_present_us_ += t_out_us;
+    }
+
+    return out;
+}
+
+} // namespace ofg

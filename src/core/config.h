@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+
+namespace ofg {
+
+enum class BackendKind {
+    Auto = 0,
+    Hlsl = 1,
+    NvOf = 2
+};
+
+struct TargetRateConfig {
+    double target_fps = 120.0;
+    double multiplier = 0.0;       // If > 0, overrides target_fps as multiplier * input_fps
+    bool auto_display_hz = false;
+    bool vrr_ceiling_clamp = false;
+    double display_max_hz = 0.0;
+};
+
+struct ShaderParamsConfig {
+    float cut_mad_thresh = 0.22f;
+    float occ_thresh = 3.0f;
+    float hud_diff_thresh = 0.015f;
+    float hud_edge_thresh = 0.12f;
+};
+
+struct AppConfig {
+    TargetRateConfig rate;
+    ShaderParamsConfig shader;
+    BackendKind backend = BackendKind::Auto;
+    bool force_warp = false;
+};
+
+} // namespace ofg
