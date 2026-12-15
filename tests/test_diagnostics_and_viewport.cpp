@@ -5,6 +5,8 @@
 #include "gpu/d3d11_context.h"
 #include "gpu/frame_interpolator.h"
 
+#include <roapi.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,12 @@ double mean_abs_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& 
 } // namespace
 
 int main(int argc, char** argv) {
+    RoInitialize(RO_INIT_MULTITHREADED);
+    struct RoGuard {
+        ~RoGuard() { RoUninitialize(); }
+    } ro_guard;
+
+    try {
     bool force_warp = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--warp") {
@@ -46,10 +54,12 @@ int main(int argc, char** argv) {
     }
 
     // 1. System compatibility check (CPU, display, GPU, pipeline timing probe)
+    bool hw_wgc_ready = false;
     {
         ofg::SystemCheckOptions opts{};
         opts.app_cfg.force_warp = force_warp;
-        opts.app_cfg.rate.target_fps = 144.0;
+        opts.app_cfg.rate.auto_display_hz = true;
+        opts.app_cfg.rate.vrr_ceiling_clamp = true;
         opts.run_pipeline_probe = true;
         const auto rep = ofg::run_system_compatibility_check(opts);
         ASSERT_TRUE(!rep.cpu_name.empty(), "cpu_name populated");
@@ -59,6 +69,16 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(rep.pipeline_tested, "pipeline_tested true");
         ASSERT_TRUE(rep.pipeline_verdict != ofg::CheckVerdict::Fail, "pipeline probe did not fail");
         ASSERT_TRUE(rep.frame_budget_ms > 0.0, "frame_budget_ms > 0");
+        if (rep.display_hz > 30.0) {
+            const double expected_budget = 1000.0 / std::max(rep.display_hz - 3.0, 30.0);
+            ASSERT_TRUE(std::abs(rep.frame_budget_ms - expected_budget) < 0.05,
+                        "frame_budget_ms reflects VRR-clamped display Hz");
+        }
+        if (force_warp) {
+            ASSERT_TRUE(rep.pipeline_note.find("WARP") != std::string::npos,
+                        "WARP probe reports software timing note");
+        }
+        hw_wgc_ready = (!force_warp && !rep.gpu_is_warp && rep.wgc_supported);
     }
 
     // 2. TestViewport offscreen rendering across all 2D & 3D scenes + HUD overlays
@@ -186,10 +206,62 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(std::abs(got.occ_thresh - 1.85f) < 1e-3f, "consume_shader_params value");
         ASSERT_TRUE(!ctrl.consume_shader_params(got), "consume_shader_params cleared after read");
         ctrl.bypass_interpolation.store(true);
+        ctrl.no_foreground_gate.store(true);
         ctrl.reset();
         ASSERT_TRUE(!ctrl.bypass_interpolation.load(), "reset clears bypass_interpolation");
+        ASSERT_TRUE(!ctrl.no_foreground_gate.load(), "reset clears no_foreground_gate");
+
+        ofg::UserSettings off_s{};
+        ofg::ShaderParamsConfig off_p{};
+        off_p.hud_diff_thresh = 0.0f;
+        off_p.hud_edge_thresh = 999.0f;
+        ofg::apply_shader_params_to_settings(off_s, off_p);
+        ASSERT_TRUE(off_s.hud_strength == "off", "off hud_strength tagged cleanly");
+    }
+
+    // 6. End-to-end live WGC capture + interpolation overlay on TestViewport (HW + WGC)
+    if (hw_wgc_ready) {
+        ofg::TestViewport vp;
+        ofg::TestViewportConfig vc{};
+        vc.force_warp = false;
+        vc.source_fps = 48.0;
+        vc.scene = ofg::TestSceneKind::Orbital3D;
+        vc.hud = ofg::TestHudKind::ActionRpg;
+        vc.windowed_bounds = {60, 60, 540, 360};
+        ASSERT_TRUE(vp.start(vc), "Live TestViewport::start");
+        Sleep(100);
+
+        ofg::LiveSessionController ctrl;
+        ctrl.no_foreground_gate.store(true);
+        ofg::LiveSessionOptions lopts{};
+        lopts.target_hwnd = vp.hwnd();
+        lopts.capture_mode = ofg::CaptureMode::Wgc;
+        lopts.no_foreground_gate = true;
+        lopts.show_fps_overlay = true;
+        lopts.profile_gpu = true;
+        lopts.install_console_handler = false;
+        lopts.register_panic_hotkey = false;
+        lopts.max_seconds = 1.1;
+        lopts.app_cfg.rate.target_fps = 144.0;
+
+        ofg::ShaderParamsConfig tuned{};
+        tuned.occ_thresh = 2.4f;
+        ctrl.set_shader_params(tuned);
+
+        const auto stats = ofg::run_live_session(lopts, &ctrl);
+        vp.stop();
+
+        ASSERT_TRUE(stats.active_capture == "WGC", "live TestViewport uses WGC capture");
+        ASSERT_TRUE(stats.captured_frames >= 15, "live TestViewport captured >= 15 frames");
+        ASSERT_TRUE(stats.synthesized_frames > 0, "live TestViewport synthesized interpolated frames");
+        ASSERT_TRUE(stats.presented_frames > stats.captured_frames, "live TestViewport increased frame rate");
+        ASSERT_TRUE(stats.exit_reason == "max_seconds_elapsed", "live TestViewport exited cleanly on timer");
     }
 
     std::cout << "test_diagnostics_and_viewport passed (" << (force_warp ? "WARP" : "HW") << ")\n";
     return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "EXCEPTION: " << ex.what() << "\n";
+        return 1;
+    }
 }

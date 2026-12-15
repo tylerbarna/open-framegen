@@ -232,9 +232,10 @@ struct TestWindow::Impl {
             oss << std::fixed << std::setprecision(prec) << v;
             return oss.str();
         };
+        const bool hud_off = (shader_cfg.hud_diff_thresh <= 0.0f && shader_cfg.hud_edge_thresh >= 900.0f);
         if (val_occ) SetWindowTextW(val_occ, fmt(shader_cfg.occ_thresh, 2).c_str());
         if (val_hud_diff) SetWindowTextW(val_hud_diff, fmt(shader_cfg.hud_diff_thresh, 3).c_str());
-        if (val_hud_edge) SetWindowTextW(val_hud_edge, fmt(shader_cfg.hud_edge_thresh, 2).c_str());
+        if (val_hud_edge) SetWindowTextW(val_hud_edge, hud_off ? L"Off" : fmt(shader_cfg.hud_edge_thresh, 2).c_str());
         if (val_cut_mad) SetWindowTextW(val_cut_mad, fmt(shader_cfg.cut_mad_thresh, 2).c_str());
         if (val_cut_hist) SetWindowTextW(val_cut_hist, fmt(shader_cfg.cut_hist_thresh, 2).c_str());
     }
@@ -251,12 +252,18 @@ struct TestWindow::Impl {
         update_slider_labels();
     }
 
-    void read_sliders_to_shader_cfg() {
-        if (sld_occ) shader_cfg.occ_thresh = static_cast<float>(SendMessageW(sld_occ, TBM_GETPOS, 0, 0)) / 10.0f;
-        if (sld_hud_diff) shader_cfg.hud_diff_thresh = static_cast<float>(SendMessageW(sld_hud_diff, TBM_GETPOS, 0, 0)) / 500.0f;
-        if (sld_hud_edge) shader_cfg.hud_edge_thresh = static_cast<float>(SendMessageW(sld_hud_edge, TBM_GETPOS, 0, 0)) / 100.0f;
-        if (sld_cut_mad) shader_cfg.cut_mad_thresh = static_cast<float>(SendMessageW(sld_cut_mad, TBM_GETPOS, 0, 0)) / 100.0f;
-        if (sld_cut_hist) shader_cfg.cut_hist_thresh = static_cast<float>(SendMessageW(sld_cut_hist, TBM_GETPOS, 0, 0)) / 50.0f;
+    void read_slider_to_shader_cfg(HWND src) {
+        if (src == sld_occ) {
+            shader_cfg.occ_thresh = static_cast<float>(SendMessageW(sld_occ, TBM_GETPOS, 0, 0)) / 10.0f;
+        } else if (src == sld_hud_diff) {
+            shader_cfg.hud_diff_thresh = static_cast<float>(SendMessageW(sld_hud_diff, TBM_GETPOS, 0, 0)) / 500.0f;
+        } else if (src == sld_hud_edge) {
+            shader_cfg.hud_edge_thresh = static_cast<float>(SendMessageW(sld_hud_edge, TBM_GETPOS, 0, 0)) / 100.0f;
+        } else if (src == sld_cut_mad) {
+            shader_cfg.cut_mad_thresh = static_cast<float>(SendMessageW(sld_cut_mad, TBM_GETPOS, 0, 0)) / 100.0f;
+        } else if (src == sld_cut_hist) {
+            shader_cfg.cut_hist_thresh = static_cast<float>(SendMessageW(sld_cut_hist, TBM_GETPOS, 0, 0)) / 50.0f;
+        }
         update_slider_labels();
     }
 
@@ -284,7 +291,7 @@ struct TestWindow::Impl {
             SendMessageW(it.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
             int y_pos = it.y;
             if (it.hwnd == btn_start_stop || it.hwnd == btn_close) {
-                y_pos = advanced_mode ? 674 : 426;
+                y_pos = advanced_mode ? 608 : 384;
             }
             MoveWindow(it.hwnd, S(it.x), S(y_pos), S(it.w), S(it.h), TRUE);
         }
@@ -303,19 +310,37 @@ struct TestWindow::Impl {
         for (HWND c : adv_controls) {
             if (c) ShowWindow(c, advanced_mode ? SW_SHOW : SW_HIDE);
         }
-        const int action_y = advanced_mode ? 674 : 426;
-        if (btn_start_stop) MoveWindow(btn_start_stop, S(16), S(action_y), S(256), S(36), TRUE);
-        if (btn_close) MoveWindow(btn_close, S(282), S(action_y), S(122), S(36), TRUE);
+        const int action_y = advanced_mode ? 608 : 384;
+        if (btn_start_stop) MoveWindow(btn_start_stop, S(16), S(action_y), S(256), S(34), TRUE);
+        if (btn_close) MoveWindow(btn_close, S(282), S(action_y), S(122), S(34), TRUE);
 
         const int cw = S(420);
-        const int ch = S(advanced_mode ? 724 : 476);
+        const int ch = S(advanced_mode ? 652 : 428);
         RECT adj{0, 0, cw, ch};
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         AdjustWindowRectExForDpi(&adj, style, FALSE, 0, current_dpi);
-        SetWindowPos(
-            hwnd, nullptr, 0, 0,
-            adj.right - adj.left, adj.bottom - adj.top,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const int win_w = adj.right - adj.left;
+        const int win_h = adj.bottom - adj.top;
+
+        RECT cur_rc{};
+        GetWindowRect(hwnd, &cur_rc);
+        int nx = cur_rc.left;
+        int ny = cur_rc.top;
+        UINT swp_flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(mon, &mi)) {
+            if (ny + win_h > mi.rcWork.bottom) {
+                ny = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - win_h);
+            }
+            if (nx + win_w > mi.rcWork.right) {
+                nx = std::max<int>(mi.rcWork.left, mi.rcWork.right - win_w);
+            }
+            swp_flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        } else {
+            swp_flags |= SWP_NOMOVE;
+        }
+        SetWindowPos(hwnd, nullptr, nx, ny, win_w, win_h, swp_flags);
 
         InvalidateRect(btn_mode_basic, nullptr, FALSE);
         InvalidateRect(btn_mode_adv, nullptr, FALSE);
@@ -347,7 +372,7 @@ struct TestWindow::Impl {
             vc.adapter_filter = base_settings.adapter;
         }
 
-        // Place viewport to the right of the Test & Tune window so sliders stay visible
+        // Place viewport adjacent to Test & Tune without overlapping on small or high-DPI screens
         RECT work{};
         HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
                             : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -359,10 +384,27 @@ struct TestWindow::Impl {
         }
         RECT self_rc{};
         if (hwnd && GetWindowRect(hwnd, &self_rc)) {
-            const int vx = std::min<int>(self_rc.right + 16, std::max<int>(work.left, work.right - 960));
-            const int vy = std::max<int>(work.top + 16, self_rc.top);
-            const int vw = std::min<int>(960, std::max<int>(640, work.right - vx - 16));
-            const int vh = std::min<int>(600, std::max<int>(420, work.bottom - vy - 16));
+            const int gap = S(12);
+            const int pref_w = S(960);
+            const int pref_h = S(600);
+            const int right_avail = work.right - self_rc.right - gap * 2;
+            const int left_avail = self_rc.left - work.left - gap * 2;
+
+            int vx = self_rc.right + gap;
+            int vw = std::min<int>(pref_w, std::max<int>(S(360), right_avail));
+            if (right_avail < S(480) && left_avail >= S(480)) {
+                vw = std::min<int>(pref_w, left_avail);
+                vx = self_rc.left - gap - vw;
+            } else if (right_avail < S(480) && (work.right - work.left) >= (self_rc.right - self_rc.left) + S(480) + gap * 3) {
+                const int self_w = self_rc.right - self_rc.left;
+                const int self_h = self_rc.bottom - self_rc.top;
+                const int new_sx = work.left + gap;
+                SetWindowPos(hwnd, nullptr, new_sx, self_rc.top, self_w, self_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                vx = new_sx + self_w + gap;
+                vw = std::min<int>(pref_w, work.right - vx - gap);
+            }
+            const int vy = std::max<int>(work.top + gap, std::min<int>(self_rc.top, work.bottom - S(360) - gap));
+            const int vh = std::min<int>(pref_h, std::max<int>(S(360), work.bottom - vy - gap));
             vc.windowed_bounds = {vx, vy, vx + vw, vy + vh};
         }
 
@@ -416,7 +458,7 @@ struct TestWindow::Impl {
         opts.capture_mode = ofg::CaptureMode::Wgc;
         opts.allow_tearing = get_toggle(kIdTestTearingChk);
         opts.show_fps_overlay = get_toggle(kIdTestFpsHudChk);
-        opts.no_foreground_gate = true;
+        opts.no_foreground_gate = !get_toggle(kIdTestFullscreenChk);
         opts.profile_gpu = true;
         opts.install_console_handler = false;
         opts.register_panic_hotkey = false;
@@ -444,6 +486,7 @@ struct TestWindow::Impl {
         test_error.clear();
         controller.reset();
         controller.bypass_interpolation.store(get_toggle(kIdTestBypassChk));
+        controller.no_foreground_gate.store(!get_toggle(kIdTestFullscreenChk));
         controller.set_shader_params(shader_cfg);
         test_running.store(true);
 
@@ -598,9 +641,13 @@ struct TestWindow::Impl {
             std::wostringstream oss;
             oss << std::fixed << std::setprecision(1)
                 << L"Src " << src_fps << L" FPS -> Out " << out_fps << L" FPS ("
-                << std::setprecision(2) << dt_ms << L" ms) \u00B7 "
-                << (bypass ? L"BYPASS" : utf8_to_wide(controller.active_backend()))
-                << L" \u00B7 GPU " << gpu_ms << L" ms \u00B7 Drop " << drops;
+                << std::setprecision(2) << dt_ms << L" ms)\n"
+                << (bypass ? L"BYPASS \u00B7 Passthrough" : (utf8_to_wide(controller.active_backend()) + L" \u00B7 GPU " + [&]() {
+                       std::wostringstream g;
+                       g << std::fixed << std::setprecision(2) << gpu_ms << L" ms";
+                       return g.str();
+                   }()))
+                << L" \u00B7 Drop " << drops;
             SetWindowTextW(lbl_live, oss.str().c_str());
         } else {
             SetWindowTextW(lbl_live, L"Ready \u00B7 Start the test viewport to check motion and pacing.");
@@ -747,6 +794,13 @@ void draw_test_button(const TestWindow::Impl* impl, const DRAWITEMSTRUCT* dis) {
     }
 
     fill_rounded_rect(g, 0.5f, 0.5f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f, radius, fill, border, 1.0f);
+    if ((dis->itemState & ODS_FOCUS) != 0) {
+        COLORREF focus_col = (is_primary || is_active_tab) ? RGB(220, 238, 255) : impl->theme.btn_pri_bg;
+        Gdiplus::GraphicsPath fpath;
+        add_rounded_rect(fpath, 2.5f, 2.5f, static_cast<float>(w) - 5.5f, static_cast<float>(h) - 5.5f, std::max(2.0f, radius - 1.5f));
+        Gdiplus::Pen fpen(gp_color(focus_col, 180), 1.0f);
+        g.DrawPath(&fpen, &fpath);
+    }
 
     std::wstring label = get_control_text(dis->hwndItem);
     SetBkMode(mem, TRANSPARENT);
@@ -810,6 +864,10 @@ void draw_test_toggle(const TestWindow::Impl* impl, const DRAWITEMSTRUCT* dis) {
     DrawTextW(mem, label.c_str(), static_cast<int>(label.size()), &txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(mem, old_font);
 
+    if ((dis->itemState & ODS_FOCUS) != 0) {
+        DrawFocusRect(mem, &local_rc);
+    }
+
     BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
@@ -835,24 +893,24 @@ void paint_test_surface(const TestWindow::Impl* impl, HDC hdc, const RECT& clien
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, impl->theme.text_primary);
     HGDIOBJ old_f = SelectObject(mem, impl->title_font);
-    RECT title_rc{I(18), I(12), I(236), I(40)};
+    RECT title_rc{I(18), I(10), I(236), I(38)};
     DrawTextW(mem, L"Test & Tune", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 1: System Check
-    fill_rounded_rect(g, F(16), F(52), F(388), F(144), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
+    fill_rounded_rect(g, F(16), F(46), F(388), F(134), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
     SelectObject(mem, impl->bold_font);
-    RECT c1_hdr{I(28), I(60), I(320), I(80)};
+    RECT c1_hdr{I(28), I(52), I(270), I(74)};
     DrawTextW(mem, L"System Check", -1, &c1_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 2: Interpolation Test
-    fill_rounded_rect(g, F(16), F(208), F(388), F(208), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
-    RECT c2_hdr{I(28), I(216), I(320), I(236)};
+    fill_rounded_rect(g, F(16), F(188), F(388), F(188), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
+    RECT c2_hdr{I(28), I(194), I(320), I(216)};
     DrawTextW(mem, L"Interpolation Test", -1, &c2_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 3: Ghosting & HUD Tuning (Advanced)
     if (impl->advanced_mode) {
-        fill_rounded_rect(g, F(16), F(428), F(388), F(234), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
-        RECT c3_hdr{I(28), I(436), I(340), I(456)};
+        fill_rounded_rect(g, F(16), F(384), F(388), F(216), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
+        RECT c3_hdr{I(28), I(390), I(340), I(412)};
         DrawTextW(mem, L"Ghosting & HUD Tuning", -1, &c3_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
@@ -916,48 +974,48 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         };
 
         // Top mode toggle
-        impl->btn_mode_basic = mk_btn(L"Basic", 250, 14, 72, 26, kIdModeBasic, 1);
-        impl->btn_mode_adv = mk_btn(L"Advanced", 328, 14, 76, 26, kIdModeAdv, 0);
+        impl->btn_mode_basic = mk_btn(L"Basic", 250, 11, 72, 26, kIdModeBasic, 1);
+        impl->btn_mode_adv = mk_btn(L"Advanced", 328, 11, 76, 26, kIdModeAdv, 0);
 
         // Card 1: System Check
-        impl->lbl_chk_display = mk(L"STATIC", L"Display: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 86, 364, 20, kIdChkDisplay, 3);
-        impl->lbl_chk_gpu = mk(L"STATIC", L"GPU: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 108, 364, 20, kIdChkGpu, 3);
-        impl->lbl_chk_cpu = mk(L"STATIC", L"CPU: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 130, 364, 20, kIdChkCpu, 3);
-        impl->lbl_chk_result = mk(L"STATIC", L"Click Run Check to measure GPU cycle time.", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 156, 254, 28, kIdChkResult, 3);
-        impl->btn_run_check = mk_btn(L"Run Check", 290, 156, 102, 28, kIdRunCheck);
+        impl->btn_run_check = mk_btn(L"Run Check", 290, 52, 102, 24, kIdRunCheck);
+        impl->lbl_chk_display = mk(L"STATIC", L"Display: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 80, 364, 18, kIdChkDisplay, 3);
+        impl->lbl_chk_gpu = mk(L"STATIC", L"GPU: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 98, 364, 18, kIdChkGpu, 3);
+        impl->lbl_chk_cpu = mk(L"STATIC", L"CPU: checking...", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 116, 364, 18, kIdChkCpu, 3);
+        impl->lbl_chk_result = mk(L"STATIC", L"Click Run Check to measure GPU cycle time.", SS_LEFT | SS_NOPREFIX, 28, 136, 364, 36, kIdChkResult, 3);
 
         // Card 2: Interpolation Test
-        mk(L"STATIC", L"Source FPS:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 244, 78, 24, 0);
-        impl->cmb_src_fps = mk_cmb(110, 244, 114, 180, kIdSrcFpsCombo);
+        mk(L"STATIC", L"Source FPS:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 222, 78, 24, 0);
+        impl->cmb_src_fps = mk_cmb(110, 222, 114, 180, kIdSrcFpsCombo);
         for (const wchar_t* s : {L"30 FPS", L"40 FPS", L"48 FPS", L"60 FPS", L"72 FPS", L"Cycle (30-60)"}) {
             SendMessageW(impl->cmb_src_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
         }
         SendMessageW(impl->cmb_src_fps, CB_SETCURSEL, 3, 0);
 
-        mk(L"STATIC", L"Target:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 232, 244, 48, 24, 0);
-        impl->cmb_tgt_fps = mk_cmb(282, 244, 110, 180, kIdTgtFpsCombo);
+        mk(L"STATIC", L"Target:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 232, 222, 48, 24, 0);
+        impl->cmb_tgt_fps = mk_cmb(282, 222, 110, 180, kIdTgtFpsCombo);
         for (const wchar_t* t : {L"Auto", L"120", L"144", L"165", L"240", L"2x", L"3x", L"4x"}) {
             SendMessageW(impl->cmb_tgt_fps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
         }
 
-        mk(L"STATIC", L"Scene:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 276, 78, 24, 0);
-        impl->cmb_scene = mk_cmb(110, 276, 282, 160, kIdSceneCombo);
+        mk(L"STATIC", L"Scene:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 252, 78, 24, 0);
+        impl->cmb_scene = mk_cmb(110, 252, 282, 160, kIdSceneCombo);
         for (const wchar_t* sc : {L"Motion Grid (2D)", L"Parallax Scroller (2D)", L"Orbital Ring (3D)", L"Corridor Pan (3D)"}) {
             SendMessageW(impl->cmb_scene, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
         }
         SendMessageW(impl->cmb_scene, CB_SETCURSEL, 2, 0);
 
-        impl->chk_vrr = mk_btn(L"VRR Clamp", 28, 308, 116, 22, kIdTestVrrChk);
-        impl->chk_tearing = mk_btn(L"Allow Tearing", 152, 308, 126, 22, kIdTestTearingChk);
-        impl->chk_fps_hud = mk_btn(L"FPS HUD", 286, 308, 106, 22, kIdTestFpsHudChk);
-        impl->chk_fullscreen = mk_btn(L"Borderless Fullscreen", 28, 336, 178, 22, kIdTestFullscreenChk);
-        impl->chk_bypass = mk_btn(L"Bypass Frame Gen (F9)", 214, 336, 178, 22, kIdTestBypassChk);
+        impl->chk_vrr = mk_btn(L"VRR Clamp", 28, 282, 116, 22, kIdTestVrrChk);
+        impl->chk_tearing = mk_btn(L"Allow Tearing", 152, 282, 126, 22, kIdTestTearingChk);
+        impl->chk_fps_hud = mk_btn(L"FPS HUD", 286, 282, 106, 22, kIdTestFpsHudChk);
+        impl->chk_fullscreen = mk_btn(L"Borderless Fullscreen", 28, 308, 178, 22, kIdTestFullscreenChk);
+        impl->chk_bypass = mk_btn(L"Bypass Frame Gen (F9)", 214, 308, 178, 22, kIdTestBypassChk);
 
-        impl->lbl_live = mk(L"STATIC", L"Ready \u00B7 Start the test viewport to check motion and pacing.", SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX, 28, 368, 364, 36, kIdTestLiveLbl, 3);
+        impl->lbl_live = mk(L"STATIC", L"Ready \u00B7 Start the test viewport to check motion and pacing.", SS_LEFT | SS_NOPREFIX, 28, 334, 364, 36, kIdTestLiveLbl, 3);
 
         // Card 3: Ghosting & HUD Tuning (Advanced)
-        mk(L"STATIC", L"HUD Overlay:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 462, 86, 24, 0, 0, true);
-        impl->cmb_hud = mk_cmb(118, 462, 274, 180, kIdHudCombo, true);
+        mk(L"STATIC", L"HUD Overlay:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 416, 86, 24, 0, 0, true);
+        impl->cmb_hud = mk_cmb(118, 416, 274, 180, kIdHudCombo, true);
         for (const wchar_t* h : {
                  L"None",
                  L"Shooter \u2014 Static HUD",
@@ -969,38 +1027,38 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SendMessageW(impl->cmb_hud, CB_SETCURSEL, 1, 0);
 
-        impl->chk_cuts = mk_btn(L"Simulate Scene Cuts", 28, 494, 184, 22, kIdCutsChk, 0, true);
-        impl->cmb_quality = mk_cmb(220, 492, 172, 140, kIdTestQualityCombo, true);
+        impl->chk_cuts = mk_btn(L"Simulate Scene Cuts", 28, 446, 184, 22, kIdCutsChk, 0, true);
+        impl->cmb_quality = mk_cmb(220, 444, 172, 140, kIdTestQualityCombo, true);
         for (const wchar_t* q : {L"Quality: Auto", L"Quality: High", L"Quality: Balanced", L"Quality: Performance"}) {
             SendMessageW(impl->cmb_quality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(q));
         }
 
-        mk(L"STATIC", L"Disocclusion", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 522, 92, 20, 0, 3, true);
-        impl->sld_occ = mk_sld(122, 522, 212, 20, kIdSldOcc, 5, 80);
-        impl->val_occ = mk(L"STATIC", L"3.00", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 522, 52, 20, kIdValOcc, 3, true);
+        mk(L"STATIC", L"Disocclusion", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 470, 92, 18, 0, 3, true);
+        impl->sld_occ = mk_sld(122, 470, 212, 18, kIdSldOcc, 5, 80);
+        impl->val_occ = mk(L"STATIC", L"3.00", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 470, 52, 18, kIdValOcc, 3, true);
 
-        mk(L"STATIC", L"HUD Diff", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 544, 92, 20, 0, 3, true);
-        impl->sld_hud_diff = mk_sld(122, 544, 212, 20, kIdSldHudDiff, 0, 30);
-        impl->val_hud_diff = mk(L"STATIC", L"0.015", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 544, 52, 20, kIdValHudDiff, 3, true);
+        mk(L"STATIC", L"HUD Diff", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 489, 92, 18, 0, 3, true);
+        impl->sld_hud_diff = mk_sld(122, 489, 212, 18, kIdSldHudDiff, 0, 30);
+        impl->val_hud_diff = mk(L"STATIC", L"0.015", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 489, 52, 18, kIdValHudDiff, 3, true);
 
-        mk(L"STATIC", L"HUD Edge", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 566, 92, 20, 0, 3, true);
-        impl->sld_hud_edge = mk_sld(122, 566, 212, 20, kIdSldHudEdge, 2, 30);
-        impl->val_hud_edge = mk(L"STATIC", L"0.12", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 566, 52, 20, kIdValHudEdge, 3, true);
+        mk(L"STATIC", L"HUD Edge", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 508, 92, 18, 0, 3, true);
+        impl->sld_hud_edge = mk_sld(122, 508, 212, 18, kIdSldHudEdge, 2, 30);
+        impl->val_hud_edge = mk(L"STATIC", L"0.12", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 508, 52, 18, kIdValHudEdge, 3, true);
 
-        mk(L"STATIC", L"Cut MAD", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 588, 92, 20, 0, 3, true);
-        impl->sld_cut_mad = mk_sld(122, 588, 212, 20, kIdSldCutMad, 8, 50);
-        impl->val_cut_mad = mk(L"STATIC", L"0.22", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 588, 52, 20, kIdValCutMad, 3, true);
+        mk(L"STATIC", L"Cut MAD", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 527, 92, 18, 0, 3, true);
+        impl->sld_cut_mad = mk_sld(122, 527, 212, 18, kIdSldCutMad, 8, 50);
+        impl->val_cut_mad = mk(L"STATIC", L"0.22", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 527, 52, 18, kIdValCutMad, 3, true);
 
-        mk(L"STATIC", L"Cut Hist", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 610, 92, 20, 0, 3, true);
-        impl->sld_cut_hist = mk_sld(122, 610, 212, 20, kIdSldCutHist, 10, 45);
-        impl->val_cut_hist = mk(L"STATIC", L"0.55", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 610, 52, 20, kIdValCutHist, 3, true);
+        mk(L"STATIC", L"Cut Hist", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 546, 92, 18, 0, 3, true);
+        impl->sld_cut_hist = mk_sld(122, 546, 212, 18, kIdSldCutHist, 10, 45);
+        impl->val_cut_hist = mk(L"STATIC", L"0.55", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 546, 52, 18, kIdValCutHist, 3, true);
 
-        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 634, 124, 24, kIdTuneReset, 0, true);
-        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 634, 232, 24, kIdTuneApply, 0, true);
+        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 568, 124, 24, kIdTuneReset, 0, true);
+        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 568, 232, 24, kIdTuneApply, 0, true);
 
         // Action row
-        impl->btn_start_stop = mk_btn(L"Start Test Viewport", 16, 426, 256, 36, kIdTestStartStop, 1);
-        impl->btn_close = mk_btn(L"Close", 282, 426, 122, 36, kIdTestClose);
+        impl->btn_start_stop = mk_btn(L"Start Test Viewport", 16, 384, 256, 34, kIdTestStartStop, 1);
+        impl->btn_close = mk_btn(L"Close", 282, 384, 122, 34, kIdTestClose);
 
         impl->apply_theme();
         impl->set_sliders_from_shader_cfg();
@@ -1056,6 +1114,14 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             id == kIdValOcc || id == kIdValHudDiff || id == kIdValHudEdge ||
             id == kIdValCutMad || id == kIdValCutHist) {
             SetTextColor(hdc, impl->theme.text_muted);
+        } else if (id == kIdChkResult && impl->has_check_report) {
+            if (impl->last_check.overall == ofg::CheckVerdict::Fail) {
+                SetTextColor(hdc, impl->theme.status_error);
+            } else if (impl->last_check.overall == ofg::CheckVerdict::Warn) {
+                SetTextColor(hdc, impl->theme.status_armed);
+            } else {
+                SetTextColor(hdc, impl->theme.status_active);
+            }
         } else if (id == kIdTestLiveLbl && !impl->test_error.empty()) {
             SetTextColor(hdc, impl->theme.status_error);
         } else {
@@ -1079,7 +1145,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND src = reinterpret_cast<HWND>(lp);
         if (src == impl->sld_occ || src == impl->sld_hud_diff || src == impl->sld_hud_edge ||
             src == impl->sld_cut_mad || src == impl->sld_cut_hist) {
-            impl->read_sliders_to_shader_cfg();
+            impl->read_slider_to_shader_cfg(src);
             impl->notice_msg.clear();
             if (impl->test_running.load()) {
                 impl->controller.set_shader_params(impl->shader_cfg);
@@ -1140,7 +1206,15 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             impl->notice_msg.clear();
             if (id == kIdTestBypassChk) {
                 impl->controller.bypass_interpolation.store(next_v);
-            } else if (id == kIdTestFullscreenChk || id == kIdCutsChk) {
+            } else if (id == kIdTestFullscreenChk) {
+                impl->controller.no_foreground_gate.store(!next_v);
+                if (impl->viewport.is_running()) {
+                    impl->viewport.update_config(impl->build_viewport_config());
+                    if (next_v && impl->viewport.hwnd() && IsWindow(impl->viewport.hwnd())) {
+                        SetForegroundWindow(impl->viewport.hwnd());
+                    }
+                }
+            } else if (id == kIdCutsChk) {
                 if (impl->viewport.is_running()) {
                     impl->viewport.update_config(impl->build_viewport_config());
                 }
@@ -1197,7 +1271,9 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case kWmFullscreenSync:
         if (impl) {
-            impl->set_toggle(kIdTestFullscreenChk, impl->chk_fullscreen, wp != 0);
+            const bool is_fs = (wp != 0);
+            impl->set_toggle(kIdTestFullscreenChk, impl->chk_fullscreen, is_fs);
+            impl->controller.no_foreground_gate.store(!is_fs);
         }
         return 0;
 
@@ -1257,6 +1333,10 @@ bool TestWindow::open(
     ApplyCallback on_apply,
     bool self_test_mode) {
     if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+        impl_->on_apply = std::move(on_apply);
+        if (!impl_->test_running.load()) {
+            sync_settings(initial_settings);
+        }
         ShowWindow(impl_->hwnd, SW_RESTORE);
         SetForegroundWindow(impl_->hwnd);
         return true;
@@ -1265,6 +1345,7 @@ bool TestWindow::open(
     impl_->items.clear();
     impl_->adv_controls.clear();
     impl_->toggle_states.clear();
+    impl_->hovered_ctrl_id = 0;
     impl_->owner = owner_hwnd;
     impl_->hinst = hinst;
     impl_->app_icon = app_icon;
@@ -1290,10 +1371,12 @@ bool TestWindow::open(
 
     const UINT dpi = owner_hwnd ? GetDpiForWindow(owner_hwnd) : GetDpiForSystem();
     const int cw = scaled_for_dpi(dpi, 420);
-    const int ch = scaled_for_dpi(dpi, 476);
+    const int ch = scaled_for_dpi(dpi, 428);
     RECT adj{0, 0, cw, ch};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRectExForDpi(&adj, style, FALSE, 0, dpi);
+    const int win_w = adj.right - adj.left;
+    const int win_h = adj.bottom - adj.top;
 
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
@@ -1303,8 +1386,9 @@ bool TestWindow::open(
             HMONITOR mon = MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{sizeof(mi)};
             if (GetMonitorInfoW(mon, &mi)) {
-                x = std::max<int>(mi.rcWork.left + 16, orc.left - 220);
-                y = std::max<int>(mi.rcWork.top + 16, orc.top);
+                const int gap = scaled_for_dpi(dpi, 12);
+                x = std::clamp<int>(orc.left - scaled_for_dpi(dpi, 180), mi.rcWork.left + gap, std::max<int>(mi.rcWork.left + gap, mi.rcWork.right - win_w - gap));
+                y = std::clamp<int>(orc.top, mi.rcWork.top + gap, std::max<int>(mi.rcWork.top + gap, mi.rcWork.bottom - win_h - gap));
             }
         }
     }

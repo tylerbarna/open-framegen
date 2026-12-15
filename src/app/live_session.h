@@ -64,6 +64,7 @@ public:
         recent_gpu_ms.store(0.0);
         overlay_paused.store(false);
         bypass_interpolation.store(false);
+        no_foreground_gate.store(false);
         shader_params_dirty_.store(false);
         shader_params_ = ShaderParamsConfig{};
         active_backend_.clear();
@@ -146,6 +147,7 @@ public:
     std::atomic<double> recent_gpu_ms{0.0};
     std::atomic<bool> overlay_paused{false};
     std::atomic<bool> bypass_interpolation{false};
+    std::atomic<bool> no_foreground_gate{false};
 
 private:
     friend LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller);

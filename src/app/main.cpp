@@ -71,7 +71,7 @@ void print_help() {
         << "open-framegen v" << OFG_VERSION_STRING << " (Zero-Injection D3D11 Frame Generation)\n"
         << "Usage:\n"
         << "  open-framegen --probe [--adapter <idx|name>] [--warp]\n"
-        << "  open-framegen --check [--adapter <idx|name>] [--quality <preset>] [--backend <mode>] [--warp]\n"
+        << "  open-framegen --check [--adapter <idx|name>] [--target-fps <hz|auto>] [--quality <preset>] [--backend <mode>] [--warp]\n"
         << "  open-framegen --list-windows\n"
         << "  open-framegen --window-title \"Game\" --target-fps 144 [--backend auto|nvof|hlsl] [--quality auto|quality|balanced|performance]\n"
         << "  open-framegen --hwnd 0x12345 --target-fps auto [--vrr-clamp --allow-tearing]\n\n"
@@ -126,6 +126,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string window_title_substr;
     std::string profile_name;
     HWND explicit_hwnd = nullptr;
+    bool explicit_rate = false;
 
     try {
         // First pass: check if --profile was provided so explicit CLI flags override profile values
@@ -154,6 +155,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             window_title_substr = matched->window_filter;
             ofg::parse_target_fps_mode(matched->target_fps_mode, cfg.rate);
+            explicit_rate = true;
             cfg.rate.vrr_ceiling_clamp = matched->vrr_clamp;
             allow_tearing = matched->allow_tearing;
             show_fps_overlay = matched->show_fps_overlay;
@@ -217,6 +219,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!ofg::parse_target_fps_mode(v, cfg.rate)) {
                     throw std::runtime_error("Invalid --target-fps value: " + v);
                 }
+                explicit_rate = true;
             } else if (arg == "--multiplier" && i + 1 < argc) {
                 size_t pos = 0;
                 const std::string& v = args_u8[++i];
@@ -226,6 +229,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 cfg.rate.auto_display_hz = false;
                 cfg.rate.multiplier = mult;
+                explicit_rate = true;
             } else if (arg == "--backend" && i + 1 < argc) {
                 const std::string& b = args_u8[++i];
                 if (b == "hlsl") cfg.backend = ofg::BackendKind::Hlsl;
@@ -318,6 +322,9 @@ int wmain(int argc, wchar_t** argv) {
         if (run_check) {
             ofg::SystemCheckOptions check_opts{};
             check_opts.app_cfg = cfg;
+            if (!explicit_rate) {
+                check_opts.app_cfg.rate.auto_display_hz = true;
+            }
             check_opts.run_pipeline_probe = true;
             const auto rep = ofg::run_system_compatibility_check(check_opts);
             std::cout << std::fixed << std::setprecision(2);

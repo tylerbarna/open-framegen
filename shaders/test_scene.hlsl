@@ -163,8 +163,8 @@ float4 PS2DScene(QuadVSOut i) : SV_Target
                 float tick = step(fmod(px.x, 24.0f), 1.5f);
                 col = lerp(col, float3(0.45f, 0.52f, 0.65f), tick);
             }
-            float span = max(res.x - 80.0f, 120.0f);
-            float bx = 40.0f + fmod(time_sec * 600.0f, span);
+            float span = res.x + 80.0f;
+            float bx = -40.0f + fmod(time_sec * 600.0f, span);
             if (px.x >= bx - 22.0f && px.x <= bx + 22.0f && px.y >= y2a + 14.0f && px.y <= y2b - 14.0f)
             {
                 float inner_x = abs(px.x - bx);
@@ -546,8 +546,12 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
     {
         // MOBA — Dense Ability Bar + corner minimap + top team strip
         float cx = floor(res.x * 0.5f);
-        float2 bar_min = float2(cx - 196.0f, res.y - 84.0f);
-        float2 bar_max = float2(cx + 196.0f, res.y - 16.0f);
+        float mm_size = (res.x < 760.0f) ? 124.0f : 156.0f;
+        float2 mm_min = float2(res.x - 18.0f - mm_size, res.y - 18.0f - mm_size);
+        float2 mm_max = float2(res.x - 18.0f, res.y - 18.0f);
+        float bar_cx = min(cx, max(204.0f, mm_min.x - 16.0f - 196.0f));
+        float2 bar_min = float2(bar_cx - 196.0f, res.y - 84.0f);
+        float2 bar_max = float2(bar_cx + 196.0f, res.y - 16.0f);
         if (RectMask(px, bar_min, bar_max) > 0.5f)
         {
             out_col = float4(0.06f, 0.08f, 0.12f, 0.90f);
@@ -584,8 +588,6 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
         }
 
         // Bottom-right dense minimap with diagonal lane & moving dots
-        float2 mm_min = float2(res.x - 174.0f, res.y - 174.0f);
-        float2 mm_max = float2(res.x - 18.0f, res.y - 18.0f);
         if (RectMask(px, mm_min, mm_max) > 0.5f)
         {
             out_col = float4(0.06f, 0.09f, 0.10f, 0.90f);

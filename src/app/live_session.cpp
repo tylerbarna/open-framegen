@@ -151,8 +151,14 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     OverlayWindow overlay;
     overlay.create(d3d.device(), d3d.factory(), cur_bounds, opts.allow_tearing);
 
+    const bool initial_no_fg = controller
+        ? (opts.no_foreground_gate || controller->no_foreground_gate.load())
+        : opts.no_foreground_gate;
+    if (controller) {
+        controller->no_foreground_gate.store(initial_no_fg);
+    }
     const bool initial_active =
-        opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd && !IsIconic(opts.target_hwnd));
+        initial_no_fg || (GetForegroundWindow() == opts.target_hwnd && !IsIconic(opts.target_hwnd));
     overlay.set_visible(initial_active);
 
     FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend, cfg.quality);
@@ -410,6 +416,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
 
                     interp.render_phase(job.alpha, out_tex.Get());
+                    if (opts.profile_gpu && controller && bypass_active) {
+                        controller->recent_gpu_ms.store(0.0);
+                    }
                     if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         const auto& timings = interp.last_timings();
                         warp_times_ms.push_back(timings.pass4_warp_ms);
@@ -552,7 +561,8 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         }
         RECT next_bounds{};
         const bool bounds_ok = get_window_capture_bounds(opts.target_hwnd, next_bounds);
-        const bool fg_ok = opts.no_foreground_gate || (GetForegroundWindow() == opts.target_hwnd);
+        const bool no_fg = controller ? controller->no_foreground_gate.load() : opts.no_foreground_gate;
+        const bool fg_ok = no_fg || (GetForegroundWindow() == opts.target_hwnd);
         const bool should_active = bounds_ok && fg_ok && !stop_requested.load();
 
         if (should_active != capture_active.load()) {
@@ -586,7 +596,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     const DWORD same_proc_flag = (target_pid == GetCurrentProcessId()) ? 0u : WINEVENT_SKIPOWNPROCESS;
     HWINEVENTHOOK hook_fg = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, live_win_event_proc,
-        0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        0, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);
     HWINEVENTHOOK hook_min = SetWinEventHook(
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, live_win_event_proc,
         target_pid, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);

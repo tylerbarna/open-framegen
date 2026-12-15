@@ -57,6 +57,53 @@ std::string trim_cpu_str(std::string s) {
     return collapsed;
 }
 
+bool query_display_config_info(const wchar_t* gdi_device_name, std::string& out_friendly_name, double& out_exact_hz) {
+    if (!gdi_device_name || gdi_device_name[0] == L'\0') return false;
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
+        path_count == 0) {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    paths.resize(path_count);
+
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src_name.header.size = sizeof(src_name);
+        src_name.header.adapterId = path.sourceInfo.adapterId;
+        src_name.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
+            continue;
+        }
+        if (_wcsicmp(src_name.viewGdiDeviceName, gdi_device_name) != 0) {
+            continue;
+        }
+
+        if (path.targetInfo.refreshRate.Denominator > 0 && path.targetInfo.refreshRate.Numerator > 0) {
+            out_exact_hz = static_cast<double>(path.targetInfo.refreshRate.Numerator) /
+                           static_cast<double>(path.targetInfo.refreshRate.Denominator);
+        }
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tgt_name{};
+        tgt_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tgt_name.header.size = sizeof(tgt_name);
+        tgt_name.header.adapterId = path.targetInfo.adapterId;
+        tgt_name.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tgt_name.header) == ERROR_SUCCESS &&
+            tgt_name.flags.friendlyNameFromEdid &&
+            tgt_name.monitorFriendlyDeviceName[0] != L'\0') {
+            out_friendly_name = trim_cpu_str(wide_to_utf8_sc(tgt_name.monitorFriendlyDeviceName));
+        }
+        return true;
+    }
+    return false;
+}
+
 std::string query_cpu_brand() {
     int info[4]{};
     __cpuid(info, static_cast<int>(0x80000000u));
@@ -232,6 +279,16 @@ SystemCheckReport run_system_compatibility_check(const SystemCheckOptions& opts)
                 r.display_hz = static_cast<double>(dm.dmDisplayFrequency);
             }
         }
+        std::string edid_name;
+        double exact_hz = 0.0;
+        if (query_display_config_info(mi.szDevice, edid_name, exact_hz)) {
+            if (!edid_name.empty()) {
+                r.display_name = edid_name;
+            }
+            if (exact_hz > 10.0 && exact_hz < 1000.0) {
+                r.display_hz = exact_hz;
+            }
+        }
     }
     if (r.display_name.empty()) {
         r.display_name = "Primary Display";
@@ -258,7 +315,7 @@ SystemCheckReport run_system_compatibility_check(const SystemCheckOptions& opts)
 
         if (r.display_hz < 90.0) {
             r.display_verdict = CheckVerdict::Warn;
-            r.display_note = "60 Hz refresh works for 30->60 FPS; 120+ Hz recommended for 60 FPS input";
+            r.display_note = "Sub-90 Hz refresh works for 30->60 FPS; 120+ Hz recommended for 60 FPS input";
         } else if (!r.allow_tearing_supported) {
             r.display_verdict = CheckVerdict::Warn;
             r.display_note = "ALLOW_TEARING unsupported; using DWM composition";
@@ -320,10 +377,13 @@ SystemCheckReport run_system_compatibility_check(const SystemCheckOptions& opts)
             r.analysis_ms = median_val(an_ms);
             r.warp_ms = median_val(wp_ms);
             r.cycle_ms = median_val(cyc_ms);
-            double target_hz = FramePacer::effective_target_fps(opts.app_cfg.rate, 60.0);
-            if (target_hz <= 0.0) target_hz = r.display_hz > 0.0 ? r.display_hz : 120.0;
-            if (opts.app_cfg.rate.auto_display_hz && r.display_hz > 0.0) {
-                target_hz = r.display_hz;
+            TargetRateConfig rate_cfg = opts.app_cfg.rate;
+            if (rate_cfg.display_max_hz <= 0.0 && r.display_hz > 0.0) {
+                rate_cfg.display_max_hz = r.display_hz;
+            }
+            double target_hz = FramePacer::effective_target_fps(rate_cfg, 60.0);
+            if (target_hz <= 0.0) {
+                target_hz = r.display_hz > 0.0 ? r.display_hz : 120.0;
             }
             r.frame_budget_ms = 1000.0 / std::max(target_hz, 30.0);
 
@@ -338,10 +398,13 @@ SystemCheckReport run_system_compatibility_check(const SystemCheckOptions& opts)
             if (!any_nonzero) {
                 r.pipeline_verdict = CheckVerdict::Fail;
                 r.pipeline_note = "Interpolator produced blank output";
-            } else if (!r.gpu_is_warp && r.cycle_ms > r.frame_budget_ms) {
+            } else if (r.gpu_is_warp) {
+                r.pipeline_verdict = CheckVerdict::Pass;
+                r.pipeline_note = "WARP functional probe passed (software timing not real-time)";
+            } else if (r.cycle_ms > r.frame_budget_ms) {
                 r.pipeline_verdict = CheckVerdict::Warn;
                 r.pipeline_note = "GPU time exceeds target frame budget; try Balanced or Performance";
-            } else if (!r.gpu_is_warp && r.cycle_ms > 0.75 * r.frame_budget_ms) {
+            } else if (r.cycle_ms > 0.75 * r.frame_budget_ms) {
                 r.pipeline_verdict = CheckVerdict::Warn;
                 r.pipeline_note = "Tight GPU headroom at current preset";
             } else {
