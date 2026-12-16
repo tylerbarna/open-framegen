@@ -1,0 +1,98 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D FPrev2Tex;
+layout(binding = 1) uniform sampler2D FPrev1Tex;
+layout(binding = 2) uniform sampler2D FCurrTex;
+layout(binding = 3) uniform sampler2D FlowQtrTex;
+layout(binding = 4, r8) uniform writeonly image2D OutHudMask;
+
+float Rec709Luma(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+float MaxChannelDiff(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
+bool IsTemporallyStatic(ivec2 p) {
+    ivec2 cp = ClampCoord(p, params.full_size);
+    vec3 c0 = texelFetch(FPrev2Tex, cp, 0).rgb;
+    vec3 c1 = texelFetch(FPrev1Tex, cp, 0).rgb;
+    vec3 c2 = texelFetch(FCurrTex, cp, 0).rgb;
+    return (MaxChannelDiff(c2, c1) < params.hud_diff_thresh) && (MaxChannelDiff(c1, c0) < params.hud_diff_thresh);
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
+        return;
+
+    ivec2 px = ivec2(dtid);
+    if (!IsTemporallyStatic(px)) {
+        imageStore(OutHudMask, px, vec4(0.0));
+        return;
+    }
+
+    float yc  = Rec709Luma(texelFetch(FCurrTex, px, 0).rgb);
+    float y00 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2(-1, -1), params.full_size), 0).rgb);
+    float y10 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 0, -1), params.full_size), 0).rgb);
+    float y20 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 1, -1), params.full_size), 0).rgb);
+    float y01 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2(-1,  0), params.full_size), 0).rgb);
+    float y21 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 1,  0), params.full_size), 0).rgb);
+    float y02 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2(-1,  1), params.full_size), 0).rgb);
+    float y12 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 0,  1), params.full_size), 0).rgb);
+    float y22 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 1,  1), params.full_size), 0).rgb);
+
+    float gx = (-y00 + y20) + 2.0 * (-y01 + y21) + (-y02 + y22);
+    float gy = (-y00 - 2.0 * y10 - y20) + (y02 + 2.0 * y12 + y22);
+    float sobel = 0.25 * sqrt(gx * gx + gy * gy);
+    float ridge = max(
+        max(max(abs(yc - y10), abs(yc - y12)), max(abs(yc - y01), abs(yc - y21))),
+        max(max(abs(yc - y00), abs(yc - y20)), max(abs(yc - y02), abs(yc - y22)))
+    );
+    float edge = max(sobel, ridge);
+
+    if (edge < params.hud_edge_thresh) {
+        imageStore(OutHudMask, px, vec4(0.0));
+        return;
+    }
+
+    vec2 inv_full = 1.0 / vec2(params.full_size);
+    vec2 uv = (vec2(px) + 0.5) * inv_full;
+    const vec2 ring[8] = vec2[8](
+        vec2( 16.0,   0.0), vec2(-16.0,   0.0),
+        vec2(  0.0,  16.0), vec2(  0.0, -16.0),
+        vec2( 12.0,  12.0), vec2(-12.0,  12.0),
+        vec2( 12.0, -12.0), vec2(-12.0, -12.0)
+    );
+
+    float max_bg_motion = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        vec2 v = textureLod(FlowQtrTex, uv + ring[i] * inv_full, 0.0).xy;
+        max_bg_motion = max(max_bg_motion, length(v));
+    }
+
+    imageStore(OutHudMask, px, vec4((max_bg_motion > 0.75) ? 1.0 : 0.0));
+}

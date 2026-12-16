@@ -4,6 +4,32 @@ All notable changes to `open-framegen` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-15
+
+### Fixed
+- **macOS (`src/platform/macos/macos_platform.mm`):**
+  - Replaced blocking `dispatch_sync` overlay creation and uninterruptible startup waits with interruptible `WakeSignal`-backed async waits so closing the GUI window during shader compilation or ScreenCaptureKit startup never deadlocks with `windowWillClose:`.
+- **Linux (`src/platform/linux/linux_platform.cpp`):**
+  - Fixed `XSetErrorHandler` ABI signature and saved/restored the previous process-global X11 error handler via a thread-safe RAII guard instead of overwriting GTK3/GDK's handler.
+  - Probed `XCompositeNameWindowPixmap` directly when `XCompositeRedirectWindow` returns `BadAccess` (compositing WM already owns redirection), refreshed the backing pixmap on resize, and called `XCompositeUnredirectWindow` on cleanup only when this session performed the redirect.
+- **POSIX Updater (`src/app/updater.cpp`):**
+  - Replaced deterministic `/tmp` staging paths with private `mkdtemp` directories (`open-framegen-update-XXXXXX` / `open-framegen-fetch-XXXXXX`) cleaned up on all error and completion paths.
+
+## [0.2.1] - 2026-12-15
+
+### Fixed
+- **macOS (`src/platform/macos/`):**
+  - Fixed a main-thread deadlock when closing the `OpenFrameGen` window while a Metal session is active (`dispatch_async` overlay teardown and `WakeSignal` stop notification).
+  - Fixed `open-framegen` CLI live sessions missing an overlay window by running an `NSApplicationActivationPolicyAccessory` main loop, aligned `overlay_win` Y-coordinates to the primary screen (`[NSScreen screens][0]`), pinned `CAMetalLayer.contentsScale = 1.0`, and added window move/resize tracking plus foreground gating.
+  - Wired GPU adapter selection, full profile settings, async system checks, and interactive update prompts into the macOS Cocoa GUI.
+- **Linux (`src/platform/linux/`):**
+  - Added optional `libXcomposite.so.1` offscreen window pixmap capture to prevent overlay self-capture feedback loops, plus overlay move/resize tracking, `_NET_ACTIVE_WINDOW` foreground gating, and `WakeSignal` stop waking.
+  - Fixed the GTK3 GUI window list refresh (`gtk_combo_box_text_remove_all`), added async system checks, and surfaced worker exit/error states via `g_idle_add`.
+- **POSIX Updater & Clock (`src/app/updater.cpp`, `src/core/clock_posix.cpp`):**
+  - Prevented `-macos-universal-SHA256.txt` from overwriting architecture-specific macOS SHA-256 manifests, eliminated zombie helper processes via detached double-fork, unlinked running binaries before `tar -xzf` to avoid `ETXTBSY`, cleaned up failed partial downloads, and supported GUI relaunch on POSIX.
+  - Prevented `QpcClock::sleep_until_us_interruptible` from oversleeping by a full `1 ms` `poll()` quantum when `< 1.5 ms` remains before the spin margin.
+  - Standardized Windows `-SHA256.txt` output to LF line endings in `scripts/package_release.ps1`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
@@ -22,7 +48,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Community Profiles** (`profiles/community/*.json`), `--list-profiles` / `--export-profile` CLI commands, schema validation (`scripts/validate_profiles.ps1`), and dedicated PR template.
   - Built-in **Update Checker & SHA-256-Verified Updater** (`Updates` button in GUI, `--check-update` / `--update` in CLI) using WinHTTP and Windows CNG (`bcrypt.dll`).
   - Versioned release packaging scripts (`scripts/package_release.sh`, `scripts/package_release.ps1`), CPack ZIP support, self-contained `Install.ps1` / `Uninstall.ps1`, Inno Setup installer script (`packaging/OpenFrameGen.iss`), programmatic release notes generator (`scripts/generate_release_notes.ps1`), and automated tag/release GitHub Actions workflows.
-  - Public documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates) with explicit RTX 2080 hardware testing notice.
+  - Public documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates) with explicit hardware and platform testing notices.
+- **Linux & macOS Cross-Platform Support:**
+  - **Linux (`src/platform/linux/`, `shaders/vulkan/`):** Native Vulkan 1.2+ compute pipeline (11 GLSL 450 compute shaders compiled to SPIR-V), X11/XWayland window enumeration/capture/click-through overlay, `clock_nanosleep(CLOCK_MONOTONIC)` high-resolution pacing, dynamic GTK3 GUI (`OpenFrameGen`), `open-framegen` CLI, `ofg-bench`, Mesa Lavapipe `--software` support, and `scripts/package_linux.sh` (`-linux-x86_64.tar.gz`).
+  - **macOS (`src/platform/macos/`, `shaders/metal/`):** Native Apple Silicon Metal compute pipeline (`open_framegen.metal`), zero-copy `ScreenCaptureKit` (`IOSurface`) capture, `CAMetalLayer` click-through overlay (`NSWindowSharingNone`), Cocoa `NSApplication` GUI (`OpenFrameGen`), `open-framegen` CLI, `ofg-bench`, and `scripts/package_macos.sh` (`-macos-arm64.tar.gz`).
+  - **Multi-Platform POSIX Support:** Cross-platform user settings/XDG & Application Support paths (`src/app/user_settings.cpp`), POSIX SHA-256-verified `.tar.gz` updater (`src/app/updater.cpp`), and parallel Windows/Linux/macOS CI + Release artifact packaging workflows.
 
 ### Changed
 - Cleared hardcoded default game filter (`UserSettings::window_filter`) and defaulted Target Rate to `Auto (Display Hz)` for clean first-run public experience.

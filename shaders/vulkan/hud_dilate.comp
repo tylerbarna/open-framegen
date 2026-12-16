@@ -1,0 +1,74 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D FPrev2Tex;
+layout(binding = 1) uniform sampler2D FPrev1Tex;
+layout(binding = 2) uniform sampler2D FCurrTex;
+layout(binding = 3) uniform sampler2D HudSeedTex;
+layout(binding = 4, r8) uniform writeonly image2D OutHudMask;
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+float MaxChannelDiff(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
+bool IsTemporallyStatic(ivec2 p) {
+    ivec2 cp = ClampCoord(p, params.full_size);
+    vec3 c0 = texelFetch(FPrev2Tex, cp, 0).rgb;
+    vec3 c1 = texelFetch(FPrev1Tex, cp, 0).rgb;
+    vec3 c2 = texelFetch(FCurrTex, cp, 0).rgb;
+    return (MaxChannelDiff(c2, c1) < params.hud_diff_thresh) && (MaxChannelDiff(c1, c0) < params.hud_diff_thresh);
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
+        return;
+
+    ivec2 px = ivec2(dtid);
+    if (!IsTemporallyStatic(px)) {
+        imageStore(OutHudMask, px, vec4(0.0));
+        return;
+    }
+
+    if (texelFetch(HudSeedTex, px, 0).r > 0.5) {
+        imageStore(OutHudMask, px, vec4(1.0));
+        return;
+    }
+
+    int radius = (params.quality_mode >= 2u) ? 2 : 3;
+    float best = 0.0;
+    for (int oy = -radius; oy <= radius; ++oy) {
+        for (int ox = -radius; ox <= radius; ++ox) {
+            ivec2 p = ClampCoord(px + ivec2(ox, oy), params.full_size);
+            float s = texelFetch(HudSeedTex, p, 0).r;
+            if (s > 0.5) {
+                float dist = sqrt(float(ox * ox + oy * oy));
+                float w = (dist <= 2.25) ? 1.0 : clamp(1.0 - (dist - 2.25) / 1.75, 0.0, 1.0);
+                best = max(best, w);
+            }
+        }
+    }
+
+    imageStore(OutHudMask, px, vec4(best));
+}

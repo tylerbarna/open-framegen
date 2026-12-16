@@ -82,7 +82,7 @@ if (Test-Path $SetupExe) {
     $SetupHash = (Get-FileHash -Path $SetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $Lines += "$SetupHash  $(Split-Path -Leaf $SetupExe)"
 }
-Set-Content -Path $ShaPath -Value $Lines -Encoding ASCII
+[System.IO.File]::WriteAllText($ShaPath, (($Lines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
 
 Remove-Item $StageDir -Recurse -Force
 Write-Host "Release artifacts written to $OutDir"

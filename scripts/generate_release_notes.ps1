@@ -125,9 +125,10 @@ try {
         $lines += ""
     }
 
-    $lines += "### Hardware Testing Status"
-    $lines += "- Real-hardware validation has only been performed on an **NVIDIA GeForce RTX 2080** (plus Microsoft WARP software rendering in CI)."
-    $lines += "- AMD Radeon / APU (ROG Ally, Steam Deck Windows), Intel Arc / Iris Xe, and other NVIDIA GPUs use the universal HLSL compute pipeline but remain community-untested; compatibility reports and Community Profile PRs are welcome."
+    $lines += "### Platform & Hardware Testing Status"
+    $lines += "- **Windows:** Validated on real hardware with an **NVIDIA GeForce RTX 2080** (D3D11 + NVOF/HLSL) and Microsoft WARP software rendering in CI. Other Windows GPUs (AMD Radeon/APU, Intel Arc/Iris Xe) use the universal HLSL compute pipeline and remain community-untested."
+    $lines += "- **macOS:** Validated on Apple Silicon (**Apple M1 Pro**, macOS) with Metal Compute, ScreenCaptureKit, and Cocoa GUI."
+    $lines += "- **Linux:** Validated with **Vulkan 1.2 Compute** via **Mesa Lavapipe** software Vulkan and **X11/XWayland** window capture/overlay; physical Linux hardware GPUs (NVIDIA proprietary, AMD RADV, Intel ANV) remain untested."
     $lines += ""
 
     if ($Contributors.Count -gt 0) {

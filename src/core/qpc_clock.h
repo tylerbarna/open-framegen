@@ -14,6 +14,27 @@ struct SleepResult {
     uint32_t wake_index = 0;
 };
 
+class WakeSignal {
+public:
+    WakeSignal();
+    ~WakeSignal();
+
+    WakeSignal(const WakeSignal&) = delete;
+    WakeSignal& operator=(const WakeSignal&) = delete;
+
+    void signal();
+    void reset();
+    bool is_signaled() const;
+    const void* native_handle() const;
+
+private:
+#ifdef _WIN32
+    void* handle_ = nullptr; // HANDLE
+#else
+    int pipe_fds_[2] = {-1, -1};
+#endif
+};
+
 class QpcClock {
 public:
     QpcClock();
@@ -31,7 +52,7 @@ public:
 
 private:
     int64_t freq_hz_ = 1;
-    void* timer_handle_ = nullptr; // HANDLE
+    void* timer_handle_ = nullptr; // HANDLE on Windows
 };
 
 } // namespace ofg

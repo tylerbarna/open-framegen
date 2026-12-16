@@ -1,8 +1,22 @@
 #include "app/updater.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#else
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +26,8 @@
 #include <sstream>
 #include <string_view>
 #include <vector>
+
+extern char** environ;
 
 namespace ofg {
 
@@ -32,6 +48,7 @@ std::string trim_ascii(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+#ifdef _WIN32
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
     int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
@@ -47,6 +64,7 @@ std::string wide_to_utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
     return out;
 }
+#endif
 
 size_t find_key_pos(const std::string& obj, const std::string& key) {
     const std::string needle = "\"" + key + "\"";
@@ -210,6 +228,7 @@ bool has_dot_dot_segment(const std::string& path_only) {
     return false;
 }
 
+#ifdef _WIN32
 bool http_get_to_string_or_file(
     const std::string& url,
     const std::string& accept_header,
@@ -633,6 +652,7 @@ std::vector<wchar_t> build_child_env_block(const std::vector<std::pair<std::wstr
     block.push_back(L'\0');
     return block;
 }
+#endif
 
 } // namespace
 
@@ -810,11 +830,16 @@ bool paths_match_normalized(const std::filesystem::path& a, const std::filesyste
         std::filesystem::equivalent(a, b, ec3) && !ec3) {
         return true;
     }
+#ifdef _WIN32
     const std::wstring na = normalize_dir_for_compare(a);
     const std::wstring nb = normalize_dir_for_compare(b);
     return !na.empty() && na == nb;
+#else
+    return a.lexically_normal() == b.lexically_normal();
+#endif
 }
 
+#ifdef _WIN32
 bool is_inno_install_dir_match(const std::wstring& reg_install_location, const std::filesystem::path& exe_dir) {
     size_t a = 0;
     while (a < reg_install_location.size() &&
@@ -935,6 +960,16 @@ std::wstring build_powershell_file_command_line(
            L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
            quote_win32_arg(script_path.wstring());
 }
+#endif
+
+namespace {
+
+bool ends_with_ascii(const std::string& s, const char* suf) {
+    const size_t slen = std::strlen(suf);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
+}
+
+} // namespace
 
 bool parse_github_release_json(
     const std::string& json,
@@ -969,23 +1004,87 @@ bool parse_github_release_json(
     out_result.release_notes = extract_json_string(json, "body");
     out_result.update_available = (compare_semver(cur, lat) < 0);
 
+    std::string fallback_sha256_url;
+    std::string mac_primary_sha_url;
+    std::string mac_universal_sha_url;
+    bool mac_using_universal = false;
+    (void)mac_primary_sha_url;
+    (void)mac_universal_sha_url;
+    (void)mac_using_universal;
     for (const auto& asset : extract_json_object_array(json, "assets")) {
         const std::string raw_name = extract_json_string(asset, "name");
-        const std::string name = wide_to_utf8(std::filesystem::path(utf8_to_wide(raw_name)).filename().wstring());
-        const std::string dl = extract_json_string(asset, "browser_download_url");
-        if (name.empty() || name != raw_name || !is_trusted_github_asset_url(dl)) {
+        if (raw_name.empty() ||
+            raw_name == "." ||
+            raw_name == ".." ||
+            raw_name.find('/') != std::string::npos ||
+            raw_name.find('\\') != std::string::npos) {
             continue;
         }
-        const std::string low = to_lower_ascii(name);
-        if (low.size() >= 9 && low.compare(low.size() - 9, 9, "setup.exe") == 0) {
-            out_result.installer_name = name;
-            out_result.installer_url = dl;
-        } else if (low.size() >= 10 && low.compare(low.size() - 10, 10, "-win64.zip") == 0) {
-            out_result.zip_name = name;
-            out_result.zip_url = dl;
-        } else if (low.size() >= 10 && low.compare(low.size() - 10, 10, "sha256.txt") == 0) {
-            out_result.sha256_url = dl;
+        const std::string dl = extract_json_string(asset, "browser_download_url");
+        if (!is_trusted_github_asset_url(dl)) {
+            continue;
         }
+        const std::string low = to_lower_ascii(raw_name);
+#ifdef _WIN32
+        if (ends_with_ascii(low, "setup.exe")) {
+            out_result.installer_name = raw_name;
+            out_result.installer_url = dl;
+        } else if (ends_with_ascii(low, "-win64.zip")) {
+            out_result.zip_name = raw_name;
+            out_result.zip_url = dl;
+        } else if (ends_with_ascii(low, "-win64-sha256.txt")) {
+            out_result.sha256_url = dl;
+        } else if (ends_with_ascii(low, "sha256.txt") || low == "sha256sums.txt") {
+            fallback_sha256_url = dl;
+        }
+#elif defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+        constexpr const char* kPrimaryPkg = "-macos-arm64.tar.gz";
+        constexpr const char* kPrimarySha = "-macos-arm64-sha256.txt";
+#else
+        constexpr const char* kPrimaryPkg = "-macos-x86_64.tar.gz";
+        constexpr const char* kPrimarySha = "-macos-x86_64-sha256.txt";
+#endif
+        if (ends_with_ascii(low, kPrimaryPkg)) {
+            out_result.zip_name = raw_name;
+            out_result.zip_url = dl;
+            mac_using_universal = false;
+        } else if (out_result.zip_url.empty() && ends_with_ascii(low, "-macos-universal.tar.gz")) {
+            out_result.zip_name = raw_name;
+            out_result.zip_url = dl;
+            mac_using_universal = true;
+        } else if (ends_with_ascii(low, kPrimarySha)) {
+            mac_primary_sha_url = dl;
+        } else if (ends_with_ascii(low, "-macos-universal-sha256.txt")) {
+            mac_universal_sha_url = dl;
+        } else if (ends_with_ascii(low, "sha256.txt") || low == "sha256sums.txt") {
+            fallback_sha256_url = dl;
+        }
+#else
+#if defined(__aarch64__) || defined(__arm64__)
+        constexpr const char* kPrimaryPkg = "-linux-aarch64.tar.gz";
+        constexpr const char* kPrimarySha = "-linux-aarch64-sha256.txt";
+#else
+        constexpr const char* kPrimaryPkg = "-linux-x86_64.tar.gz";
+        constexpr const char* kPrimarySha = "-linux-x86_64-sha256.txt";
+#endif
+        if (ends_with_ascii(low, kPrimaryPkg)) {
+            out_result.zip_name = raw_name;
+            out_result.zip_url = dl;
+        } else if (ends_with_ascii(low, kPrimarySha)) {
+            out_result.sha256_url = dl;
+        } else if (ends_with_ascii(low, "sha256.txt") || low == "sha256sums.txt") {
+            fallback_sha256_url = dl;
+        }
+#endif
+    }
+#ifdef __APPLE__
+    out_result.sha256_url = mac_using_universal
+        ? (!mac_universal_sha_url.empty() ? mac_universal_sha_url : mac_primary_sha_url)
+        : (!mac_primary_sha_url.empty() ? mac_primary_sha_url : mac_universal_sha_url);
+#endif
+    if (out_result.sha256_url.empty()) {
+        out_result.sha256_url = fallback_sha256_url;
     }
 
     out_result.success = true;
@@ -1030,6 +1129,7 @@ bool compute_file_sha256_hex(const std::filesystem::path& file_path, std::string
         return false;
     }
 
+#ifdef _WIN32
     BCRYPT_ALG_HANDLE h_alg = nullptr;
     BCRYPT_HASH_HANDLE h_hash = nullptr;
     NTSTATUS st = BCryptOpenAlgorithmProvider(&h_alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
@@ -1087,8 +1187,96 @@ bool compute_file_sha256_hex(const std::filesystem::path& file_path, std::string
         out_hex += hx;
     }
     return true;
+#else
+    static constexpr uint32_t kRoundK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    std::array<uint32_t, 8> state = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto transform = [&](const uint8_t blk[64]) {
+        uint32_t w[64]{};
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4 + 0]) << 24) |
+                   (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(blk[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+            const uint32_t s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + S1 + ch + kRoundK[i] + w[i];
+            const uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    };
+
+    uint8_t block[64]{};
+    size_t block_len = 0;
+    uint64_t total_bits = 0;
+    std::vector<uint8_t> io_buf(65536);
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(io_buf.data()), static_cast<std::streamsize>(io_buf.size()));
+        const std::streamsize got = ifs.gcount();
+        for (std::streamsize i = 0; i < got; ++i) {
+            block[block_len++] = io_buf[static_cast<size_t>(i)];
+            total_bits += 8ULL;
+            if (block_len == 64) {
+                transform(block);
+                block_len = 0;
+            }
+        }
+    }
+    if (ifs.bad()) {
+        out_error = "Failed while reading file for SHA-256 verification";
+        return false;
+    }
+
+    block[block_len++] = 0x80u;
+    if (block_len > 56) {
+        while (block_len < 64) block[block_len++] = 0u;
+        transform(block);
+        block_len = 0;
+    }
+    while (block_len < 56) block[block_len++] = 0u;
+    for (int i = 7; i >= 0; --i) {
+        block[56 + (7 - i)] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFFu);
+    }
+    transform(block);
+
+    out_hex.clear();
+    out_hex.reserve(64);
+    for (uint32_t word : state) {
+        char hx[9]{};
+        std::snprintf(hx, sizeof(hx), "%08x", word);
+        out_hex += hx;
+    }
+    return true;
+#endif
 }
 
+#ifdef _WIN32
 UpdateCheckResult check_for_updates(const std::string& current_version) {
     UpdateCheckResult res{};
     res.current_version = current_version;
@@ -1258,5 +1446,404 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
     out.message = "Verified SHA-256 and started update to v" + info.latest_version + ".";
     return out;
 }
+#else
+
+namespace {
+
+std::filesystem::path posix_exe_dir() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size > 0) {
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+            std::error_code ec;
+            auto can = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+            return (!ec && !can.empty()) ? can.parent_path() : std::filesystem::path(buf.c_str()).parent_path();
+        }
+    }
+#else
+    std::error_code ec;
+    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !p.empty()) {
+        return p.parent_path();
+    }
+#endif
+    return std::filesystem::current_path();
+}
+
+std::filesystem::path create_unique_posix_temp_dir(const char* prefix) {
+    std::string tmpl = std::string("/tmp/") + prefix + "XXXXXX";
+    char* created = mkdtemp(tmpl.data());
+    if (!created) {
+        return {};
+    }
+    return std::filesystem::path(created);
+}
+
+struct ScopedPosixDirCleanup {
+    std::filesystem::path dir;
+    bool active = true;
+    ~ScopedPosixDirCleanup() {
+        if (active && !dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+};
+
+bool posix_curl_fetch(
+    const std::string& url,
+    const std::string& accept_header,
+    const std::string& user_agent,
+    std::string* out_body,
+    const std::filesystem::path* out_file,
+    std::string& out_error,
+    long* out_status) {
+    const std::filesystem::path fetch_dir = create_unique_posix_temp_dir("open-framegen-fetch-");
+    if (fetch_dir.empty()) {
+        out_error = "Unable to create temporary directory for network request";
+        return false;
+    }
+    ScopedPosixDirCleanup fetch_cleanup{fetch_dir, true};
+
+    std::string current_url = trim_ascii(url);
+    for (int hop = 0; hop <= kMaxHttpRedirects; ++hop) {
+        if (!is_trusted_github_asset_url(current_url)) {
+            out_error = (hop == 0)
+                ? ("Refusing untrusted update URL: " + current_url)
+                : ("Redirected to untrusted update host: " + current_url);
+            return false;
+        }
+
+        // Invoke curl without a shell and with redirects disabled so every hop is URL-validated.
+        const std::filesystem::path hdr_tmp =
+            fetch_dir / ("hdr_" + std::to_string(hop) + ".txt");
+        const std::filesystem::path body_tmp =
+            out_file ? *out_file
+                     : (fetch_dir / ("body_" + std::to_string(hop) + ".tmp"));
+
+        // Build curl argv before fork() so the child only calls async-signal-safe functions.
+        std::vector<std::string> args = {
+            "curl",
+            "-sS",
+            "--proto", "=https",
+            "--max-redirs", "0",
+            "--connect-timeout", "8",
+            "--max-time", "30",
+            "-A", user_agent,
+            "-D", hdr_tmp.string(),
+            "-o", body_tmp.string(),
+            "-w", "%{http_code}",
+        };
+        if (!accept_header.empty()) {
+            args.push_back("-H");
+            args.push_back("Accept: " + accept_header);
+        }
+        args.push_back(current_url);
+
+        std::vector<char*> c_args;
+        c_args.reserve(args.size() + 1);
+        for (auto& a : args) {
+            c_args.push_back(a.data());
+        }
+        c_args.push_back(nullptr);
+
+        int status_pipe[2] = {-1, -1};
+        if (pipe(status_pipe) != 0) {
+            out_error = "Failed to create pipe for curl";
+            return false;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(status_pipe[0]);
+            close(status_pipe[1]);
+            out_error = "Failed to fork curl";
+            return false;
+        }
+        if (pid == 0) {
+            close(status_pipe[0]);
+            dup2(status_pipe[1], STDOUT_FILENO);
+            close(status_pipe[1]);
+
+            execvp("curl", c_args.data());
+            _exit(127);
+        }
+
+        close(status_pipe[1]);
+        std::string status_str;
+        char rbuf[128]{};
+        ssize_t n = 0;
+        while ((n = read(status_pipe[0], rbuf, sizeof(rbuf))) > 0) {
+            status_str.append(rbuf, static_cast<size_t>(n));
+        }
+        close(status_pipe[0]);
+
+        int wait_st = 0;
+        waitpid(pid, &wait_st, 0);
+
+        std::string headers_raw;
+        {
+            std::ifstream hfs(hdr_tmp);
+            std::ostringstream oss;
+            oss << hfs.rdbuf();
+            headers_raw = oss.str();
+        }
+        std::error_code ec;
+        std::filesystem::remove(hdr_tmp, ec);
+
+        if (!WIFEXITED(wait_st) || WEXITSTATUS(wait_st) != 0) {
+            std::filesystem::remove(body_tmp, ec);
+            out_error = "Network request failed (curl exit " + std::to_string(WEXITSTATUS(wait_st)) + ")";
+            return false;
+        }
+
+        long code = 0;
+        try {
+            code = std::stol(trim_ascii(status_str));
+        } catch (...) {
+            code = 0;
+        }
+        if (out_status) {
+            *out_status = code;
+        }
+
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            std::filesystem::remove(body_tmp, ec);
+            std::string location;
+            std::istringstream iss(headers_raw);
+            std::string line;
+            while (std::getline(iss, line)) {
+                const std::string low = to_lower_ascii(line);
+                if (low.compare(0, 9, "location:") == 0) {
+                    location = trim_ascii(line.substr(9));
+                }
+            }
+            const std::string next_url = resolve_redirect_url(current_url, location);
+            if (!is_trusted_github_asset_url(next_url)) {
+                out_error = "Redirected to untrusted update host";
+                return false;
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if (code < 200 || code >= 300) {
+            std::filesystem::remove(body_tmp, ec);
+            out_error = "GitHub returned HTTP " + std::to_string(code);
+            return false;
+        }
+
+        if (out_body) {
+            std::ifstream bfs(body_tmp, std::ios::binary);
+            std::ostringstream oss;
+            oss << bfs.rdbuf();
+            std::filesystem::remove(body_tmp, ec);
+            const std::string body = oss.str();
+            if (body.size() > kMaxInMemoryResponseBytes) {
+                out_error = "Response exceeded 16 MB in-memory size limit";
+                return false;
+            }
+            *out_body = body;
+        }
+        return true;
+    }
+
+    out_error = "Too many HTTP redirects";
+    return false;
+}
+
+} // namespace
+
+UpdateCheckResult check_for_updates(const std::string& current_version) {
+    UpdateCheckResult res{};
+    res.current_version = current_version;
+
+    std::string body;
+    std::string err;
+    long status = 0;
+    const std::string ua = "OpenFrameGen/" + current_version;
+    if (!posix_curl_fetch(
+            "https://api.github.com/repos/tylerbarna/open-framegen/releases/latest",
+            "application/vnd.github+json",
+            ua,
+            &body,
+            nullptr,
+            err,
+            &status)) {
+        res.error = (status == 404) ? "No published GitHub releases found yet." : err;
+        return res;
+    }
+
+    parse_github_release_json(body, current_version, res);
+    return res;
+}
+
+UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool relaunch_gui) {
+    UpdateApplyResult out{};
+    if (!info.success || !info.update_available) {
+        out.error = "No newer release is available.";
+        return out;
+    }
+    if (info.zip_url.empty() || info.zip_name.empty()) {
+        out.error = "Release does not contain a downloadable package for this platform.";
+        return out;
+    }
+    if (info.sha256_url.empty()) {
+        out.error = "Release is missing a SHA-256 manifest; refusing unverified download.";
+        return out;
+    }
+
+    const std::string safe_name = std::filesystem::path(info.zip_name).filename().string();
+    if (safe_name.empty() || safe_name == "." || safe_name == "..") {
+        out.error = "Invalid release asset filename.";
+        return out;
+    }
+
+    const std::filesystem::path stage_dir = create_unique_posix_temp_dir("open-framegen-update-");
+    if (stage_dir.empty()) {
+        out.error = "Unable to create update staging directory.";
+        return out;
+    }
+    ScopedPosixDirCleanup stage_cleanup{stage_dir, true};
+    std::error_code ec;
+
+    const std::string ua = "OpenFrameGen/" + info.current_version;
+    std::string manifest_txt;
+    std::string err;
+    long st = 0;
+    if (!posix_curl_fetch(info.sha256_url, "text/plain", ua, &manifest_txt, nullptr, err, &st)) {
+        out.error = "Failed to download SHA-256 manifest: " + err;
+        return out;
+    }
+    const std::string expected_sha = parse_sha256_manifest(manifest_txt, safe_name);
+    if (expected_sha.empty()) {
+        out.error = "SHA-256 manifest does not contain an entry for " + safe_name;
+        return out;
+    }
+
+    const std::filesystem::path asset_path = stage_dir / safe_name;
+    if (!posix_curl_fetch(info.zip_url, "application/octet-stream", ua, nullptr, &asset_path, err, &st)) {
+        out.error = "Failed to download " + info.zip_name + ": " + err;
+        return out;
+    }
+
+    std::string actual_sha;
+    if (!compute_file_sha256_hex(asset_path, actual_sha, err)) {
+        std::filesystem::remove(asset_path, ec);
+        out.error = err;
+        return out;
+    }
+    if (actual_sha != expected_sha) {
+        std::filesystem::remove(asset_path, ec);
+        out.error = "SHA-256 verification failed for " + info.zip_name;
+        return out;
+    }
+
+    const std::filesystem::path install_dir = posix_exe_dir();
+    if (access(install_dir.c_str(), W_OK) != 0) {
+        stage_cleanup.active = false;
+        out.launched = true;
+        out.message = "Verified SHA-256 for " + asset_path.string() +
+                      ". Install directory (" + install_dir.string() +
+                      ") is read-only; extract manually with tar -xzf.";
+        return out;
+    }
+
+    const std::filesystem::path script_path = stage_dir / "apply_update.sh";
+    {
+        std::ofstream sh(script_path, std::ios::trunc);
+        if (!sh.is_open()) {
+            out.error = "Failed to write update helper script.";
+            return out;
+        }
+        sh << "#!/bin/sh\n"
+           << "set -eu\n"
+           << "STAGE_DIR=\"${OFG_UPDATE_STAGE_DIR}\"\n"
+           << "cleanup() {\n"
+           << "  rm -rf \"$STAGE_DIR\"\n"
+           << "}\n"
+           << "trap cleanup EXIT\n"
+           << "CALLER_PID=\"${OFG_UPDATE_CALLER_PID:-0}\"\n"
+           << "ASSET=\"${OFG_UPDATE_ASSET_PATH}\"\n"
+           << "DST=\"${OFG_UPDATE_INSTALL_DIR}\"\n"
+           << "RELAUNCH=\"${OFG_UPDATE_RELAUNCH_GUI:-0}\"\n"
+           << "while [ \"$CALLER_PID\" -gt 0 ] 2>/dev/null && kill -0 \"$CALLER_PID\" 2>/dev/null; do sleep 0.2; done\n"
+           << "sleep 0.2\n"
+           << "rm -f \"$DST/OpenFrameGen\" \"$DST/open-framegen\" \"$DST/ofg-bench\"\n"
+           << "tar -xzf \"$ASSET\" -C \"$DST\"\n"
+           << "rm -f \"$ASSET\"\n"
+           << "if [ \"$RELAUNCH\" = \"1\" ] && [ -x \"$DST/OpenFrameGen\" ]; then\n"
+           << "  nohup \"$DST/OpenFrameGen\" >/dev/null 2>&1 &\n"
+           << "fi\n";
+        if (!sh.good()) {
+            out.error = "Failed to write update helper script.";
+            return out;
+        }
+    }
+    chmod(script_path.c_str(), 0700);
+
+    const pid_t caller_pid = getpid();
+    const std::string script_str = script_path.string();
+    std::vector<std::string> env_storage;
+    if (environ) {
+        for (char** ep = environ; *ep != nullptr; ++ep) {
+            std::string entry(*ep);
+            if (entry.compare(0, 11, "OFG_UPDATE_") != 0) {
+                env_storage.push_back(std::move(entry));
+            }
+        }
+    }
+    env_storage.push_back("OFG_UPDATE_CALLER_PID=" + std::to_string(caller_pid));
+    env_storage.push_back("OFG_UPDATE_ASSET_PATH=" + asset_path.string());
+    env_storage.push_back("OFG_UPDATE_INSTALL_DIR=" + install_dir.string());
+    env_storage.push_back("OFG_UPDATE_STAGE_DIR=" + stage_dir.string());
+    env_storage.push_back(std::string("OFG_UPDATE_RELAUNCH_GUI=") + (relaunch_gui ? "1" : "0"));
+
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& kv : env_storage) {
+        envp.push_back(kv.data());
+    }
+    envp.push_back(nullptr);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        out.error = "Failed to fork update helper.";
+        return out;
+    }
+    if (pid == 0) {
+        setsid();
+        pid_t grandchild = fork();
+        if (grandchild < 0) {
+            _exit(1);
+        }
+        if (grandchild > 0) {
+            _exit(0);
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        const char* argv_sh[] = {"/bin/sh", script_str.c_str(), nullptr};
+        execve("/bin/sh", const_cast<char* const*>(argv_sh), envp.data());
+        _exit(127);
+    }
+    int wst = 0;
+    if (waitpid(pid, &wst, 0) < 0 || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        out.error = "Failed to detach update helper.";
+        return out;
+    }
+
+    stage_cleanup.active = false;
+    out.launched = true;
+    out.message = "Verified SHA-256 and started update to v" + info.latest_version + ".";
+    return out;
+}
+#endif
 
 } // namespace ofg

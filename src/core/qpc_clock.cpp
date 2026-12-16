@@ -11,6 +11,37 @@ namespace ofg {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
+WakeSignal::WakeSignal() {
+    handle_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+WakeSignal::~WakeSignal() {
+    if (handle_) {
+        CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+}
+
+void WakeSignal::signal() {
+    if (handle_) {
+        SetEvent(static_cast<HANDLE>(handle_));
+    }
+}
+
+void WakeSignal::reset() {
+    if (handle_) {
+        ResetEvent(static_cast<HANDLE>(handle_));
+    }
+}
+
+bool WakeSignal::is_signaled() const {
+    return handle_ && WaitForSingleObject(static_cast<HANDLE>(handle_), 0) == WAIT_OBJECT_0;
+}
+
+const void* WakeSignal::native_handle() const {
+    return handle_;
+}
+
 QpcClock::QpcClock() {
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);

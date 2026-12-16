@@ -1,5 +1,4 @@
-#include "gpu/d3d11_context.h"
-#include "gpu/frame_interpolator.h"
+#include "gpu_test_harness.h"
 
 #include <algorithm>
 #include <cmath>
@@ -65,29 +64,28 @@ int main(int argc, char** argv) {
     constexpr float kVx = 6.0f;
     constexpr float kVy = 4.0f;
 
-    ofg::D3D11Context ctx(force_warp);
-    ofg::FrameInterpolator interp(ctx.device(), ctx.context());
-    interp.initialize(W, H);
+    ofg_test::GpuTestSession gpu(force_warp);
+    gpu.initialize(W, H);
 
-    auto t0 = interp.create_input_texture(W, H);
-    auto t1 = interp.create_input_texture(W, H);
-    auto t2 = interp.create_input_texture(W, H);
-    auto out_tex = interp.create_output_texture(W, H);
+    auto t0 = gpu.create_input(W, H);
+    auto t1 = gpu.create_input(W, H);
+    auto t2 = gpu.create_input(W, H);
+    auto out_tex = gpu.create_output(W, H);
 
     auto f0 = make_textured_scene(W, H, 0.0f, 0.0f);
     auto f1 = make_textured_scene(W, H, kVx, kVy);
     auto f2 = make_textured_scene(W, H, 2.0f * kVx, 2.0f * kVy);
 
-    interp.upload_rgba8(t0.Get(), f0, W, H);
-    interp.upload_rgba8(t1.Get(), f1, W, H);
-    interp.upload_rgba8(t2.Get(), f2, W, H);
+    gpu.upload_rgba8(t0, f0, W, H);
+    gpu.upload_rgba8(t1, f1, W, H);
+    gpu.upload_rgba8(t2, f2, W, H);
 
-    interp.push_frame(t0.Get());
-    interp.push_frame(t1.Get());
-    interp.push_frame(t2.Get());
+    gpu.push_frame(t0);
+    gpu.push_frame(t1);
+    gpu.push_frame(t2);
 
     uint32_t fw = 0, fh = 0;
-    auto flow = interp.download_flow_rg32f(&fw, &fh);
+    auto flow = gpu.download_flow_rg32f(&fw, &fh);
     double sum_epe = 0.0;
     uint64_t flow_samples = 0;
     for (uint32_t y = 8; y < fh - 8; ++y) {
@@ -104,8 +102,8 @@ int main(int argc, char** argv) {
     // Check both 120 Hz midpoint (0.5) and 144 Hz fractional phase (5/12)
     const float phases[2] = {0.5f, 5.0f / 12.0f};
     for (float alpha : phases) {
-        interp.render_phase(alpha, out_tex.Get());
-        auto out_px = interp.download_rgba8(out_tex.Get(), W, H);
+        gpu.render_phase(alpha, out_tex);
+        auto out_px = gpu.download_rgba8(out_tex, W, H);
         auto gt = make_textured_scene(W, H, (1.0f + alpha) * kVx, (1.0f + alpha) * kVy);
         double psnr = compute_interior_psnr(out_px, gt, W, H, 32);
         std::cout << "alpha=" << alpha << " mean_EPE=" << mean_epe << " px, PSNR=" << psnr << " dB\n";
@@ -120,18 +118,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Verify Balanced and Performance HLSL presets also maintain solid flow accuracy
+    // Verify Balanced and Performance shader presets also maintain solid flow accuracy
     for (ofg::QualityPreset qp : {ofg::QualityPreset::Balanced, ofg::QualityPreset::Performance}) {
-        ofg::FrameInterpolator qinterp(ctx.device(), ctx.context(), {}, {}, ofg::BackendKind::Hlsl, qp);
-        qinterp.initialize(W, H);
-        qinterp.upload_rgba8(t0.Get(), f0, W, H);
-        qinterp.upload_rgba8(t1.Get(), f1, W, H);
-        qinterp.upload_rgba8(t2.Get(), f2, W, H);
-        qinterp.push_frame(t0.Get());
-        qinterp.push_frame(t1.Get());
-        qinterp.push_frame(t2.Get());
-        qinterp.render_phase(0.5f, out_tex.Get());
-        auto qout = qinterp.download_rgba8(out_tex.Get(), W, H);
+        ofg_test::GpuTestSession qgpu(force_warp, ofg::BackendKind::Auto, qp);
+        qgpu.initialize(W, H);
+        auto qt0 = qgpu.create_input(W, H);
+        auto qt1 = qgpu.create_input(W, H);
+        auto qt2 = qgpu.create_input(W, H);
+        auto qout_tex = qgpu.create_output(W, H);
+        qgpu.upload_rgba8(qt0, f0, W, H);
+        qgpu.upload_rgba8(qt1, f1, W, H);
+        qgpu.upload_rgba8(qt2, f2, W, H);
+        qgpu.push_frame(qt0);
+        qgpu.push_frame(qt1);
+        qgpu.push_frame(qt2);
+        qgpu.render_phase(0.5f, qout_tex);
+        auto qout = qgpu.download_rgba8(qout_tex, W, H);
         auto qgt = make_textured_scene(W, H, 1.5f * kVx, 1.5f * kVy);
         double qpsnr = compute_interior_psnr(qout, qgt, W, H, 32);
         std::cout << "preset=" << (qp == ofg::QualityPreset::Balanced ? "Balanced" : "Performance")
@@ -142,6 +144,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "test_flow_accuracy passed (" << (ctx.adapter_info().is_warp ? "WARP" : "GPU") << ")\n";
+    std::cout << "test_flow_accuracy passed (" << gpu.backend_tag() << ")\n";
     return 0;
 }

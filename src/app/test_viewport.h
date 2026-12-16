@@ -4,8 +4,10 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -76,7 +78,14 @@ public:
         bool force_warp = true);
 
 private:
-    void thread_main(TestViewportConfig initial_cfg, HANDLE ready_event, bool* init_ok);
+    struct ReadyState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool ready = false;
+        bool ok = false;
+    };
+
+    void thread_main(TestViewportConfig initial_cfg, std::shared_ptr<ReadyState> ready_state);
 
     mutable std::mutex cfg_mu_;
     TestViewportConfig cfg_{};

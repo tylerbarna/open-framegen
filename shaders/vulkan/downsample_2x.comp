@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D SrcLumaTex;
+layout(binding = 1, r16f) uniform writeonly image2D OutLumaTex;
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    ivec2 base = ivec2(dtid) * 2;
+    float y00 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 0), params.src_level_size), 0).r;
+    float y10 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 0), params.src_level_size), 0).r;
+    float y01 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 1), params.src_level_size), 0).r;
+    float y11 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 1), params.src_level_size), 0).r;
+
+    imageStore(OutLumaTex, ivec2(dtid), vec4(0.25 * (y00 + y10 + y01 + y11), 0.0, 0.0, 1.0));
+}

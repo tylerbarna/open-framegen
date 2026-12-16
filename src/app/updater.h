@@ -50,11 +50,13 @@ bool is_trusted_release_page_url(const std::string& url);
 std::string sanitize_release_page_url(const std::string& url);
 std::string resolve_redirect_url(const std::string& base_url, const std::string& location);
 bool paths_match_normalized(const std::filesystem::path& a, const std::filesystem::path& b);
+#ifdef _WIN32
 bool is_inno_install_dir_match(const std::wstring& reg_install_location, const std::filesystem::path& exe_dir);
 std::string build_update_helper_script(bool using_installer, bool relaunch_gui);
 std::wstring build_powershell_file_command_line(
     const std::filesystem::path& ps_exe,
     const std::filesystem::path& script_path);
+#endif
 
 UpdateCheckResult check_for_updates(const std::string& current_version);
 UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool relaunch_gui);

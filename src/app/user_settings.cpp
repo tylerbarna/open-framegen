@@ -1,6 +1,14 @@
 #include "app/user_settings.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#else
+#include <cstdlib>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -265,32 +273,76 @@ std::vector<std::string> extract_json_object_array(const std::string& json, cons
 }
 
 std::filesystem::path exe_directory() {
+#ifdef _WIN32
     wchar_t buf[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
         return std::filesystem::current_path();
     }
     return std::filesystem::path(std::wstring(buf, len)).parent_path();
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size > 0) {
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+            std::error_code ec;
+            auto canonical = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+            if (!ec && !canonical.empty()) {
+                return canonical.parent_path();
+            }
+            return std::filesystem::path(buf.c_str()).parent_path();
+        }
+    }
+    return std::filesystem::current_path();
+#else
+    std::error_code ec;
+    auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        return exe.parent_path();
+    }
+    return std::filesystem::current_path();
+#endif
 }
 
 } // namespace
 
 std::filesystem::path default_settings_path() {
+#ifdef _WIN32
     wchar_t buf[MAX_PATH]{};
     DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {
         return std::filesystem::path(std::wstring(buf, n)) / L"OpenFrameGen" / L"settings.json";
     }
     return std::filesystem::path("settings.json");
+#elif defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        return std::filesystem::path(home) / "Library" / "Application Support" / "OpenFrameGen" / "settings.json";
+    }
+    return std::filesystem::path("settings.json");
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] != '\0') {
+        return std::filesystem::path(xdg) / "open-framegen" / "settings.json";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        return std::filesystem::path(home) / ".config" / "open-framegen" / "settings.json";
+    }
+    return std::filesystem::path("settings.json");
+#endif
 }
 
 std::filesystem::path default_community_profiles_dir() {
     const std::filesystem::path exe_dir = exe_directory();
     const std::filesystem::path candidates[] = {
-        exe_dir / L"profiles" / L"community",
-        exe_dir / L"profiles",
-        std::filesystem::current_path() / L"profiles" / L"community",
-        std::filesystem::current_path() / L"profiles",
+        exe_dir / "profiles" / "community",
+        exe_dir / "profiles",
+        exe_dir.parent_path() / "Resources" / "profiles" / "community",
+        exe_dir.parent_path() / "share" / "open-framegen" / "profiles" / "community",
+        std::filesystem::current_path() / "profiles" / "community",
+        std::filesystem::current_path() / "profiles",
     };
     std::error_code ec;
     for (const auto& cand : candidates) {
@@ -298,7 +350,7 @@ std::filesystem::path default_community_profiles_dir() {
             return cand;
         }
     }
-    return exe_dir / L"profiles";
+    return exe_dir / "profiles";
 }
 
 bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof) {
@@ -851,6 +903,7 @@ bool is_anticheat_game_allowed(const UserSettings& s, const std::wstring& exe_na
     if (exe_name.empty()) {
         return false;
     }
+#ifdef _WIN32
     const int needed = WideCharToMultiByte(
         CP_UTF8, 0, exe_name.c_str(), static_cast<int>(exe_name.size()), nullptr, 0, nullptr, nullptr);
     if (needed <= 0) {
@@ -860,6 +913,29 @@ bool is_anticheat_game_allowed(const UserSettings& s, const std::wstring& exe_na
     WideCharToMultiByte(
         CP_UTF8, 0, exe_name.c_str(), static_cast<int>(exe_name.size()), u8.data(), needed, nullptr, nullptr);
     return is_anticheat_game_allowed(s, u8);
+#else
+    std::string u8;
+    u8.reserve(exe_name.size());
+    for (wchar_t wc : exe_name) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80u) {
+            u8.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            u8.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            u8.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            u8.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            u8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            u8.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            u8.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            u8.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            u8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return is_anticheat_game_allowed(s, u8);
+#endif
 }
 
 bool add_allowed_anticheat_game(UserSettings& s, const std::string& exe_name) {

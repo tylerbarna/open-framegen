@@ -1,12 +1,16 @@
-#include "app/live_session.h"
 #include "app/updater.h"
 #include "app/user_settings.h"
+#include "core/qpc_clock.h"
+#include "gpu_test_harness.h"
+
+#ifdef _WIN32
+#include "app/live_session.h"
 #include "app/window_finder.h"
 #include "capture/dxgi_dup_capture.h"
-#include "core/qpc_clock.h"
-#include "gpu/d3d11_context.h"
-#include "gpu/frame_interpolator.h"
+#include <windows.h>
+#endif
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -14,7 +18,6 @@
 #include <iostream>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
 #define ASSERT_TRUE(cond, msg)                                                      \
     do {                                                                            \
@@ -54,9 +57,7 @@ int main() {
 
     // 2. UserSettings JSON round-trip with escaped characters, exe_name, & profiles
     {
-        wchar_t tmp[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmp);
-        std::filesystem::path p = std::filesystem::path(tmp) / L"ofg_test_settings_roundtrip.json";
+        std::filesystem::path p = std::filesystem::temp_directory_path() / "ofg_test_settings_roundtrip.json";
         std::error_code ec;
         std::filesystem::remove(p, ec);
 
@@ -149,7 +150,7 @@ int main() {
 
         // Invalid target_fps_mode on disk falls back safely to auto, and legacy blanket / wildcard anti-cheat keys are ignored
         {
-            std::filesystem::path bad_p = std::filesystem::path(tmp) / L"ofg_test_bad_fps.json";
+            std::filesystem::path bad_p = std::filesystem::temp_directory_path() / "ofg_test_bad_fps.json";
             {
                 std::ofstream ofs(bad_p, std::ios::trunc);
                 ofs << R"({"target_fps_mode":"not_a_rate","window_filter":"MyGame","allow_anticheat_attach":true,"allowed_anticheat_games":["*","C:\\evil.exe","YuanShen.exe"]})";
@@ -206,6 +207,7 @@ int main() {
                     "community profile never grants anti-cheat opt-in");
     }
 
+#ifdef _WIN32
     // 3. LiveSessionController::reset resets public counters
     {
         ofg::LiveSessionController ctrl;
@@ -225,12 +227,13 @@ int main() {
         ASSERT_TRUE(ctrl.recent_present_dt_ms.load() == 0.0, "reset recent_present_dt_ms");
         ASSERT_TRUE(!ctrl.overlay_paused.load(), "reset overlay_paused");
     }
+#endif
 
     // 4. QpcClock monotonicity, >55 ms wait (10-19 FPS support), and interruptible early wake
     {
         ofg::QpcClock clk;
         uint64_t t0 = clk.now_us();
-        Sleep(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         uint64_t t1 = clk.now_us();
         ASSERT_TRUE(t1 >= t0, "QpcClock monotonic");
 
@@ -240,37 +243,57 @@ int main() {
         const uint64_t after_long = clk.now_us();
         ASSERT_TRUE(after_long >= before_long + 62000ULL, "QpcClock >55 ms wait not truncated");
 
-        // Ensure sleep_until_us_interruptible breaks early on signaled handle
-        HANDLE wake_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        ASSERT_TRUE(wake_ev != nullptr, "CreateEventW");
-        std::thread setter([wake_ev]() {
-            Sleep(15);
-            SetEvent(wake_ev);
+        // Ensure sleep_until_us_interruptible breaks early on signaled WakeSignal
+        ofg::WakeSignal wake_sig;
+        std::thread setter([&wake_sig]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            wake_sig.signal();
         });
-        const void* wakes[1] = {wake_ev};
+        const void* wakes[1] = {wake_sig.native_handle()};
         const uint64_t before_int = clk.now_us();
         auto res = clk.sleep_until_us_interruptible(before_int + 150000ULL, wakes, 1);
         const uint64_t after_int = clk.now_us();
         setter.join();
-        CloseHandle(wake_ev);
         ASSERT_TRUE(res.reason == ofg::SleepWakeReason::WakeHandleSignaled && res.wake_index == 0,
                     "sleep_until_us_interruptible wake reason");
         ASSERT_TRUE(after_int < before_int + 100000ULL, "sleep_until_us_interruptible exited early");
+
+        // Short (<1.5ms) interruptible wait must not oversleep by a full 1ms+ poll quantum
+        ofg::WakeSignal idle_sig;
+        const void* idle_wakes[1] = {idle_sig.native_handle()};
+        const uint64_t before_short = clk.now_us();
+        auto short_res = clk.sleep_until_us_interruptible(before_short + 800ULL, idle_wakes, 1);
+        const uint64_t after_short = clk.now_us();
+        ASSERT_TRUE(short_res.reason == ofg::SleepWakeReason::DeadlineReached, "short interruptible wait deadline");
+        ASSERT_TRUE(after_short >= before_short + 750ULL && after_short < before_short + 5000ULL,
+                    "short interruptible wait bounded without 1ms poll overshoot");
+
+        // Pre-signaled WakeSignal (e.g., stop requested before wait loop begins) exits immediately
+        ofg::WakeSignal pre_sig;
+        ofg::WakeSignal other_sig;
+        pre_sig.signal();
+        const void* pre_wakes[2] = {other_sig.native_handle(), pre_sig.native_handle()};
+        const uint64_t before_pre = clk.now_us();
+        auto pre_res = clk.sleep_until_us_interruptible(before_pre + 500000ULL, pre_wakes, 2);
+        const uint64_t after_pre = clk.now_us();
+        ASSERT_TRUE(pre_res.reason == ofg::SleepWakeReason::WakeHandleSignaled && pre_res.wake_index == 1,
+                    "pre-signaled wake handle returned immediately");
+        ASSERT_TRUE(after_pre < before_pre + 50000ULL, "pre-signaled wait did not stall");
     }
 
     // 5. FrameInterpolator::reset_temporal_state resets frame_count without reallocating
     {
-        ofg::D3D11Context ctx(true);
-        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, ofg::BackendKind::Hlsl);
-        interp.initialize(64, 64);
-        auto in_tex = interp.create_input_texture(64, 64);
-        interp.push_frame(in_tex.Get());
-        interp.push_frame(in_tex.Get());
-        ASSERT_TRUE(interp.frame_count() == 2, "frame_count before reset");
-        interp.reset_temporal_state();
-        ASSERT_TRUE(interp.frame_count() == 0, "frame_count after reset_temporal_state");
+        ofg_test::GpuTestSession gpu(true);
+        gpu.initialize(64, 64);
+        auto in_tex = gpu.create_input(64, 64);
+        gpu.push_frame(in_tex);
+        gpu.push_frame(in_tex);
+        ASSERT_TRUE(gpu.interp.frame_count() == 2, "frame_count before reset");
+        gpu.interp.reset_temporal_state();
+        ASSERT_TRUE(gpu.interp.frame_count() == 0, "frame_count after reset_temporal_state");
     }
 
+#ifdef _WIN32
     // 6. DxgiDupCapture PSBlit conversion from R16G16B16A16_FLOAT (scRGB HDR) & R10G10B10A2_UNORM -> B8G8R8A8_UNORM
     {
         ofg::D3D11Context ctx(true);
@@ -559,15 +582,18 @@ int main() {
                         "unallowed anti-cheat game stays blocked below non-anticheat windows");
         }
     }
+#endif
 
-    // 9. Updater SemVer, release JSON parsing, trusted URL validation, and CNG SHA-256 verification
+    // 9. Updater SemVer, release JSON parsing, trusted URL validation, and SHA-256 verification
     {
         const auto v020 = ofg::parse_semver("v0.2.0");
         const auto v021 = ofg::parse_semver("0.2.1");
+        const auto v022 = ofg::parse_semver("0.2.2");
         const auto v0100 = ofg::parse_semver("0.10.0");
-        ASSERT_TRUE(v020.valid && v021.valid && v0100.valid, "valid semver");
+        ASSERT_TRUE(v020.valid && v021.valid && v022.valid && v0100.valid, "valid semver");
         ASSERT_TRUE(ofg::compare_semver(v020, v021) < 0, "0.2.0 < 0.2.1");
-        ASSERT_TRUE(ofg::compare_semver(v021, v0100) < 0, "0.2.1 < 0.10.0");
+        ASSERT_TRUE(ofg::compare_semver(v021, v022) < 0, "0.2.1 < 0.2.2");
+        ASSERT_TRUE(ofg::compare_semver(v022, v0100) < 0, "0.2.2 < 0.10.0");
         ASSERT_TRUE(ofg::compare_semver(v020, ofg::parse_semver("0.2.0")) == 0, "0.2.0 == 0.2.0");
         ASSERT_TRUE(!ofg::parse_semver("invalid").valid, "invalid semver rejected");
 
@@ -643,6 +669,22 @@ int main() {
                     "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-win64-SHA256.txt"
                 },
                 {
+                    "name": "open-framegen-v0.3.0-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-linux-x86_64.tar.gz"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-linux-x86_64-SHA256.txt",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-linux-x86_64-SHA256.txt"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-arm64.tar.gz"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-macos-arm64-SHA256.txt",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-arm64-SHA256.txt"
+                },
+                {
                     "name": "evil.exe",
                     "browser_download_url": "https://evil.example.org/evil.exe"
                 }
@@ -653,9 +695,43 @@ int main() {
         ASSERT_TRUE(ofg::parse_github_release_json(mock_release, "0.2.0", upd), "parse mock release");
         ASSERT_TRUE(upd.success && upd.update_available, "update available 0.2.0 -> 0.3.0");
         ASSERT_TRUE(upd.latest_version == "0.3.0", "latest_version 0.3.0");
+#ifdef _WIN32
         ASSERT_TRUE(upd.installer_name == "OpenFrameGen-v0.3.0-win64-Setup.exe", "installer asset parsed");
         ASSERT_TRUE(upd.zip_name == "open-framegen-v0.3.0-win64.zip", "zip asset parsed");
+#else
+        ASSERT_TRUE(!upd.zip_name.empty() && !upd.zip_url.empty(), "platform tarball asset parsed");
+#endif
         ASSERT_TRUE(!upd.sha256_url.empty(), "sha256 asset parsed");
+
+#ifdef __APPLE__
+        const std::string mac_both_release = R"({
+            "tag_name": "v0.3.0",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "open-framegen-v0.3.0-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-arm64.tar.gz"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-macos-arm64-SHA256.txt",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-arm64-SHA256.txt"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-macos-universal.tar.gz",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-universal.tar.gz"
+                },
+                {
+                    "name": "open-framegen-v0.3.0-macos-universal-SHA256.txt",
+                    "browser_download_url": "https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/open-framegen-v0.3.0-macos-universal-SHA256.txt"
+                }
+            ]
+        })";
+        ofg::UpdateCheckResult mac_upd{};
+        ASSERT_TRUE(ofg::parse_github_release_json(mac_both_release, "0.2.0", mac_upd), "parse macOS multi-asset release");
+        ASSERT_TRUE(mac_upd.zip_name == "open-framegen-v0.3.0-macos-arm64.tar.gz", "primary arm64 tarball selected");
+        ASSERT_TRUE(mac_upd.sha256_url.find("macos-arm64-SHA256.txt") != std::string::npos,
+                    "primary arm64 sha256 manifest not overwritten by universal");
+#endif
 
         ofg::UpdateCheckResult same{};
         ASSERT_TRUE(ofg::parse_github_release_json(mock_release, "0.3.0", same) && !same.update_available, "0.3.0 up-to-date");
@@ -702,9 +778,7 @@ int main() {
                 "0000000000000000000000000000000000000000000000000000000000000000",
             "parse_sha256_manifest binary mode + path");
 
-        wchar_t tmp[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmp);
-        std::filesystem::path sha_file = std::filesystem::path(tmp) / L"ofg_sha256_test.bin";
+        std::filesystem::path sha_file = std::filesystem::temp_directory_path() / "ofg_sha256_test.bin";
         {
             std::ofstream ofs(sha_file, std::ios::binary | std::ios::trunc);
             ofs.write("abc", 3);
@@ -718,6 +792,7 @@ int main() {
             computed_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "SHA-256 of 'abc' matches NIST vector");
 
+#ifdef _WIN32
         // Inno Setup directory matching & portable/installer helper script generation
         ASSERT_TRUE(
             ofg::is_inno_install_dir_match(
@@ -757,7 +832,7 @@ int main() {
             const std::filesystem::path ps_exe =
                 std::filesystem::path(std::wstring(sys_dir, sys_len)) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
             const std::filesystem::path ps_root =
-                std::filesystem::path(tmp) / L"ofg_ps51_\u2018curly\u2019_'apos'_[1]";
+                std::filesystem::temp_directory_path() / L"ofg_ps51_\u2018curly\u2019_'apos'_[1]";
             const std::filesystem::path ps_src = ps_root / L"src_[a]";
             const std::filesystem::path ps_dst = ps_root / L"dst_[b]";
             std::filesystem::remove_all(ps_root, ec);
@@ -819,6 +894,47 @@ int main() {
             std::filesystem::remove_all(ps_root, ec);
             ASSERT_TRUE(ps_exit == 0 && copied_ok, "PowerShell 5.1 handled curly apostrophes and [ ] brackets cleanly");
         }
+#endif
+#ifndef _WIN32
+        // POSIX updater uses unique mkdtemp directories under /tmp and cleans them up on errors.
+        {
+            auto count_tmp_prefix = [](const char* pfx) {
+                size_t cnt = 0;
+                std::error_code tec;
+                for (const auto& entry : std::filesystem::directory_iterator("/tmp", tec)) {
+                    const std::string nm = entry.path().filename().string();
+                    if (nm.rfind(pfx, 0) == 0) {
+                        ++cnt;
+                    }
+                }
+                return cnt;
+            };
+            const size_t before_upd = count_tmp_prefix("open-framegen-update-");
+            const size_t before_fetch = count_tmp_prefix("open-framegen-fetch-");
+
+            ofg::UpdateCheckResult bad_sha{};
+            bad_sha.success = true;
+            bad_sha.update_available = true;
+            bad_sha.current_version = "0.2.1";
+            bad_sha.latest_version = "0.2.2";
+            bad_sha.zip_name = "open-framegen-v0.2.2-linux-x86_64.tar.gz";
+            bad_sha.zip_url = "https://github.com/tylerbarna/open-framegen/releases/download/v0.2.2/open-framegen-v0.2.2-linux-x86_64.tar.gz";
+            bad_sha.sha256_url = "https://evil.example.com/SHA256.txt";
+            const auto r1 = ofg::download_and_apply_update(bad_sha, false);
+            ASSERT_TRUE(!r1.launched && !r1.error.empty(), "untrusted sha256_url fails");
+
+            ofg::UpdateCheckResult bad_name = bad_sha;
+            bad_name.sha256_url = "https://github.com/tylerbarna/open-framegen/releases/download/v0.2.2/open-framegen-v0.2.2-linux-x86_64-SHA256.txt";
+            bad_name.zip_name = "..";
+            const auto r2 = ofg::download_and_apply_update(bad_name, false);
+            ASSERT_TRUE(!r2.launched && r2.error == "Invalid release asset filename.", "dotdot zip_name fails fast");
+
+            ASSERT_TRUE(count_tmp_prefix("open-framegen-update-") == before_upd,
+                        "POSIX updater cleaned up /tmp/open-framegen-update-* on error");
+            ASSERT_TRUE(count_tmp_prefix("open-framegen-fetch-") == before_fetch,
+                        "POSIX updater cleaned up /tmp/open-framegen-fetch-* on error");
+        }
+#endif
     }
 
     std::cout << "test_settings_and_core passed\n";

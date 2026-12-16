@@ -1,0 +1,101 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D PrevLumaTex;
+layout(binding = 1) uniform sampler2D CurrLumaTex;
+layout(binding = 2) uniform sampler2D CoarseFlowTex;
+layout(binding = 3, rg16f) uniform writeonly image2D OutFlowTex;
+
+float EvalPatchCostSparse5x5(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+    float cost = 0.0;
+    for (int oy = -2; oy <= 2; ++oy) {
+        for (int ox = -2; ox <= 2; ++ox) {
+            if (((ox + oy) & 1) != 0)
+                continue;
+            vec2 p = pos_lvl + vec2(float(ox), float(oy));
+            vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
+            vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
+            float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
+            float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
+            cost += abs(l0 - l1);
+        }
+    }
+    return cost + 0.00025 * length(v_lvl);
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    float level_scale = float(1u << (params.pyramid_level + 1u));
+    vec2 inv_size = 1.0 / vec2(params.dst_level_size);
+    vec2 pos_lvl = vec2(dtid) + 0.5;
+
+    vec2 pred_lvl = vec2(0.0, 0.0);
+    if (params.pyramid_level < 3u) {
+        pred_lvl = textureLod(CoarseFlowTex, pos_lvl * inv_size, 0.0).xy / level_scale;
+    }
+
+    vec2 best_v = vec2(0.0, 0.0);
+    float best_cost = EvalPatchCostSparse5x5(pos_lvl, best_v, inv_size);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 cand = pred_lvl + vec2(float(dx), float(dy));
+            float c = EvalPatchCostSparse5x5(pos_lvl, cand, inv_size);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = cand;
+            }
+        }
+    }
+
+    vec2 half_center = best_v;
+    for (int hy = -1; hy <= 1; ++hy) {
+        for (int hx = -1; hx <= 1; ++hx) {
+            if (hx == 0 && hy == 0)
+                continue;
+            vec2 cand = half_center + 0.5 * vec2(float(hx), float(hy));
+            float c = EvalPatchCostSparse5x5(pos_lvl, cand, inv_size);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = cand;
+            }
+        }
+    }
+
+    if (params.pyramid_level == 1u) {
+        const float h = 0.25;
+        float cx_m = EvalPatchCostSparse5x5(pos_lvl, best_v - vec2(h, 0.0), inv_size);
+        float cx_p = EvalPatchCostSparse5x5(pos_lvl, best_v + vec2(h, 0.0), inv_size);
+        float dx_den = 2.0 * (cx_m - 2.0 * best_cost + cx_p);
+        float dx_sub = (dx_den > 1e-5) ? clamp((cx_m - cx_p) / dx_den, -1.0, 1.0) * h : 0.0;
+
+        float cy_m = EvalPatchCostSparse5x5(pos_lvl, best_v - vec2(0.0, h), inv_size);
+        float cy_p = EvalPatchCostSparse5x5(pos_lvl, best_v + vec2(0.0, h), inv_size);
+        float dy_den = 2.0 * (cy_m - 2.0 * best_cost + cy_p);
+        float dy_sub = (dy_den > 1e-5) ? clamp((cy_m - cy_p) / dy_den, -1.0, 1.0) * h : 0.0;
+
+        best_v += vec2(dx_sub, dy_sub);
+    }
+
+    vec2 out_flow = best_v * level_scale;
+    imageStore(OutFlowTex, ivec2(dtid), vec4(out_flow.x, out_flow.y, 0.0, 1.0));
+}

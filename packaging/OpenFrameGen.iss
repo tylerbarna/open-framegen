@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\stage"

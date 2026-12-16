@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $SrcGuiExe -PathType Leaf)) {
 }
 $Version = (Get-Item -LiteralPath $SrcGuiExe).VersionInfo.ProductVersion
 if (-not $Version) {
-    $Version = "0.2.0"
+    $Version = "0.2.2"
 }
 
 Write-Host "Installing OpenFrameGen v$Version to $InstallDir..."

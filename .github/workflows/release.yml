@@ -21,7 +21,8 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
+  build-windows:
+    name: Build Windows (x64)
     runs-on: windows-latest
     env:
       RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
@@ -42,7 +43,7 @@ jobs:
           arch: x64
 
       - name: Configure CMake (Release, Static CRT)
-        run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFG_STATIC_CRT=ON -S . -B build
+        run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFG_STATIC_CRT=ON -DOFG_EMBED_BUILD_SHADER_PATH=OFF -S . -B build
 
       - name: Build Release targets
         run: cmake --build build -- -j 4
@@ -50,20 +51,132 @@ jobs:
       - name: Run CTest suite (WARP & core)
         env:
           OFG_FORCE_WARP: "1"
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --timeout 90
 
       - name: Package portable ZIP, Inno Setup installer, and SHA256 checksums
         shell: pwsh
         run: ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
 
-      - name: Generate release patch notes
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*-SHA256.txt
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Install build and Mesa Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libvulkan-dev glslang-tools \
+            mesa-vulkan-drivers vulkan-tools libx11-6 libxext6 libxrandr2 libxcomposite1
+
+      - name: Configure CMake (Release, Ninja)
+        run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFG_EMBED_BUILD_SHADER_PATH=OFF -S . -B build
+
+      - name: Build Release targets
+        run: cmake --build build -j 4
+
+      - name: Run CTest suite (Mesa Lavapipe & core)
+        env:
+          OFG_FORCE_WARP: "1"
+        run: ctest --test-dir build --output-on-failure --timeout 90
+
+      - name: Package Linux tarball and SHA256 checksums
+        run: |
+          chmod +x scripts/package_linux.sh
+          ./scripts/package_linux.sh --build-dir "$PWD/build" --out-dir "$PWD/dist"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: |
+            dist/*.tar.gz
+            dist/*-SHA256.txt
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Configure CMake (Release)
+        run: cmake -DCMAKE_BUILD_TYPE=Release -DOFG_EMBED_BUILD_SHADER_PATH=OFF -S . -B build
+
+      - name: Build Release targets
+        run: cmake --build build -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run CTest suite
+        run: |
+          if build/open-framegen --probe >/dev/null 2>&1; then
+            ctest --test-dir build --output-on-failure --timeout 90
+          else
+            ctest --test-dir build --output-on-failure --timeout 90 -R '^(test_pacer_math|test_settings_and_core|test_gui_smoke)$'
+          fi
+
+      - name: Package macOS tarball and SHA256 checksums
+        run: |
+          chmod +x scripts/package_macos.sh
+          ./scripts/package_macos.sh --build-dir "$PWD/build" --out-dir "$PWD/dist"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: |
+            dist/*.tar.gz
+            dist/*-SHA256.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Download platform release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify downloaded artifacts
+        run: |
+          ls -lh dist/
+          (cd dist && for f in *-SHA256.txt; do sha256sum -c "$f"; done)
+
+      - name: Generate combined release patch notes
         shell: pwsh
         run: |
           ./scripts/generate_release_notes.ps1 `
             -TagName "$env:RELEASE_TAG" `
             -TargetRef "$env:RELEASE_TAG" `
-            -DistDir "$PWD\dist" `
-            -OutFile "$PWD\dist\release_notes.md"
+            -DistDir "$PWD/dist" `
+            -OutFile "$PWD/dist/release_notes.md"
+          Get-Content "$PWD/dist/release_notes.md"
 
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -75,4 +188,5 @@ jobs:
           files: |
             dist/*.zip
             dist/*.exe
+            dist/*.tar.gz
             dist/*-SHA256.txt

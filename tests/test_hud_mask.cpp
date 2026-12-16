@@ -1,5 +1,4 @@
-#include "gpu/d3d11_context.h"
-#include "gpu/frame_interpolator.h"
+#include "gpu_test_harness.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,29 +48,28 @@ int main(int argc, char** argv) {
     constexpr uint32_t W = 320;
     constexpr uint32_t H = 240;
 
-    ofg::D3D11Context ctx(force_warp);
-    ofg::FrameInterpolator interp(ctx.device(), ctx.context());
-    interp.initialize(W, H);
+    ofg_test::GpuTestSession gpu(force_warp);
+    gpu.initialize(W, H);
 
-    auto t0 = interp.create_input_texture(W, H);
-    auto t1 = interp.create_input_texture(W, H);
-    auto t2 = interp.create_input_texture(W, H);
-    auto out_tex = interp.create_output_texture(W, H);
+    auto t0 = gpu.create_input(W, H);
+    auto t1 = gpu.create_input(W, H);
+    auto t2 = gpu.create_input(W, H);
+    auto out_tex = gpu.create_output(W, H);
 
     auto f0 = make_pan_with_hud(W, H, 0.0f, 0.0f);
     auto f1 = make_pan_with_hud(W, H, 12.0f, 4.0f);
     auto f2 = make_pan_with_hud(W, H, 24.0f, 8.0f);
 
-    interp.upload_rgba8(t0.Get(), f0, W, H);
-    interp.upload_rgba8(t1.Get(), f1, W, H);
-    interp.upload_rgba8(t2.Get(), f2, W, H);
+    gpu.upload_rgba8(t0, f0, W, H);
+    gpu.upload_rgba8(t1, f1, W, H);
+    gpu.upload_rgba8(t2, f2, W, H);
 
-    interp.push_frame(t0.Get());
-    interp.push_frame(t1.Get());
-    interp.push_frame(t2.Get());
-    interp.render_phase(0.5f, out_tex.Get());
+    gpu.push_frame(t0);
+    gpu.push_frame(t1);
+    gpu.push_frame(t2);
+    gpu.render_phase(0.5f, out_tex);
 
-    auto out_px = interp.download_rgba8(out_tex.Get(), W, H);
+    auto out_px = gpu.download_rgba8(out_tex, W, H);
 
     double sse = 0.0;
     uint64_t count = 0;
@@ -93,7 +91,7 @@ int main(int argc, char** argv) {
     double mse = sse / static_cast<double>(count);
     double psnr = (mse <= 1e-9) ? 99.0 : 10.0 * std::log10((255.0 * 255.0) / mse);
     std::cout << "HUD ROI PSNR=" << psnr << " dB, max_err=" << max_err << " ("
-              << (ctx.adapter_info().is_warp ? "WARP" : "GPU") << ")\n";
+              << gpu.backend_tag() << ")\n";
 
     if (psnr < 45.0 || max_err > 2) {
         std::cerr << "FAIL: Static HUD smeared across fast panning background\n";

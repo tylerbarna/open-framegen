@@ -1,0 +1,44 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D SrcColorTex;
+layout(binding = 1, r16f) uniform writeonly image2D OutLumaTex;
+
+float Rec709Luma(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    ivec2 base = ivec2(dtid) * 2;
+    vec3 c00 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(0, 0), params.src_level_size), 0).rgb;
+    vec3 c10 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(1, 0), params.src_level_size), 0).rgb;
+    vec3 c01 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(0, 1), params.src_level_size), 0).rgb;
+    vec3 c11 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(1, 1), params.src_level_size), 0).rgb;
+
+    float y = 0.25 * (Rec709Luma(c00) + Rec709Luma(c10) + Rec709Luma(c01) + Rec709Luma(c11));
+    imageStore(OutLumaTex, ivec2(dtid), vec4(y, 0.0, 0.0, 1.0));
+}

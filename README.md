@@ -1,10 +1,13 @@
 # open-framegen
 
-An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-time frame-generation utility (`60 -> 120 / 144 / 165 / 240 Hz`, arbitrary continuous-phase interpolation, `2x / 3x / 4x` multipliers) for borderless and windowed applications.
+An open-source (**MIT**), zero-injection real-time frame-generation utility (`60 -> 120 / 144 / 165 / 240 Hz`, arbitrary continuous-phase interpolation, `2x / 3x / 4x` multipliers) for **Windows 10 / 11 (Direct3D 11)**, **macOS (Apple Silicon Metal + ScreenCaptureKit)**, and **Linux (Vulkan 1.2 Compute + X11/XWayland)** borderless and windowed applications.
 
-`open-framegen` runs completely outside the target game process: it captures compositor frames via `Windows.Graphics.Capture` (`WGC`) or `IDXGIOutputDuplication`, computes optical flow, forward-backward disocclusion masks, and static-HUD preservation strictly in GPU VRAM, and presents paced frames through a click-through `DirectComposition` / `ALLOW_TEARING` overlay window.
+`open-framegen` runs completely outside the target game process: it captures compositor frames via `Windows.Graphics.Capture` / `IDXGIOutputDuplication` on Windows, `ScreenCaptureKit` (`IOSurface`) on macOS, or `X11`/`XWayland` on Linux, computes optical flow, forward-backward disocclusion masks, and static-HUD preservation strictly on GPU compute, and presents paced frames through a transparent click-through overlay.
 
-> **Testing Status:** Real-hardware validation to date has only been performed on an **NVIDIA GeForce RTX 2080** (plus Microsoft `WARP` software rendering in CI). The universal HLSL `cs_5_0` pipeline, multi-GPU adapter selection, and UMA/APU presets are designed for broader NVIDIA, AMD, and Intel hardware, and **test reports, bug fixes, and community game profiles are welcome**.
+> **Testing Status:**
+> - **Windows:** Validated on physical **NVIDIA GeForce RTX 2080** hardware (plus Microsoft `WARP` software rendering in CI). Other NVIDIA, AMD Radeon/APU, and Intel GPUs use the universal HLSL `cs_5_0` compute path and remain community-untested.
+> - **macOS:** Validated on **Apple M1 Pro** (macOS ARM64) with Metal Compute, ScreenCaptureKit, and Cocoa GUI.
+> - **Linux:** Validated using **Vulkan 1.2 Compute** via **Mesa Lavapipe** software Vulkan (`WSLg` XWayland capture/overlay + CI); physical Linux GPUs (`RADV`, `ANV`, NVIDIA proprietary) remain untested. Test reports, bug fixes, and community profiles are welcome.
 
 ---
 
@@ -23,25 +26,33 @@ An open-source (**MIT**), zero-injection **Windows 10 / 11 Direct3D 11** real-ti
 
 ---
 
-## Installation (Windows 10 / 11 x64)
+## Installation
 
-### Requirements
+### Windows 10 / 11 (x64)
 - **OS:** Windows 10 (version 1903+) or Windows 11, 64-bit
 - **GPU:** Any Direct3D 11.0+ GPU (AMD, NVIDIA, or Intel)
 - **Runtime:** Zero external dependencies (release binaries statically link the MSVC runtime)
 
-### Option A: Windows Installer (`OpenFrameGen-v0.2.0-win64-Setup.exe`)
-1. Download `OpenFrameGen-v0.2.0-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
+**Option A — Windows Installer (`OpenFrameGen-v0.2.2-win64-Setup.exe`):**
+1. Download `OpenFrameGen-v0.2.2-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
 2. Run the installer (installs per-user to `%LOCALAPPDATA%\Programs\OpenFrameGen` without requiring administrator privileges).
 3. Launch **OpenFrameGen** from the Start Menu.
 
-### Option B: Portable ZIP Archive (`open-framegen-v0.2.0-win64.zip`)
-1. Download and extract `open-framegen-v0.2.0-win64.zip` to any folder.
-2. Run `OpenFrameGen.exe` directly for portable use, **or** right-click `Install.ps1` -> **Run with PowerShell** (or run in PowerShell) to install to `%LOCALAPPDATA%\Programs\OpenFrameGen`, add a Start Menu shortcut, and add `open-framegen.exe` to your user `PATH`:
+**Option B — Portable ZIP Archive (`open-framegen-v0.2.2-win64.zip`):**
+1. Download and extract `open-framegen-v0.2.2-win64.zip` to any folder.
+2. Run `OpenFrameGen.exe` directly for portable use, **or** run `Install.ps1` in PowerShell to install to `%LOCALAPPDATA%\Programs\OpenFrameGen`, add a Start Menu shortcut, and add `open-framegen.exe` to your user `PATH`:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install.ps1
    ```
    To uninstall later, run `Uninstall.ps1` in the install folder (or remove via **Windows Settings -> Installed apps**).
+
+### macOS (`open-framegen-v0.2.2-macos-arm64.tar.gz`)
+- **Requirements:** Apple Silicon macOS with Metal + ScreenCaptureKit (grant **Screen & System Audio Recording** in System Settings when capturing windows) and `curl`/`tar` for updates.
+- Extract the archive and run `./OpenFrameGen` (Cocoa GUI) or `./open-framegen --check` (CLI). Settings live in `~/Library/Application Support/OpenFrameGen/settings.json`.
+
+### Linux (`open-framegen-v0.2.2-linux-x86_64.tar.gz`)
+- **Requirements:** Vulkan 1.2+ driver (`vulkan-icd-loader`), X11 or XWayland session (`libX11`, `libXext`, `libXrandr`, optional `libXcomposite` for offscreen window capture), and GTK3 (`libgtk-3-0`) for the desktop GUI (`open-framegen` CLI runs headless or without GTK3).
+- Extract the archive and run `./OpenFrameGen` (GTK3 GUI) or `./open-framegen --check` (CLI). Settings live in `$XDG_CONFIG_HOME/open-framegen/settings.json` (`~/.config/open-framegen/settings.json`).
 
 ---
 
@@ -134,12 +145,8 @@ Optimized per-game profiles live in [`profiles/community/`](profiles/community/)
 
 ## Building from Source
 
-### Prerequisites
-- Windows 10/11 (x64)
-- Visual Studio 2019 or 2022 (`Desktop development with C++` + Windows 10 SDK `10.0.19041.0` or newer)
-- CMake 3.20+ and Ninja
-
-### Native Windows (Developer PowerShell for VS)
+### Windows (Developer PowerShell for VS)
+- Prerequisites: Visual Studio 2019/2022 (`Desktop development with C++` + Windows 10 SDK `10.0.19041.0`+), CMake 3.20+, Ninja.
 ```powershell
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build
 cmake --build build -- -j 4
@@ -150,12 +157,30 @@ ctest --test-dir build --output-on-failure
 ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
 ```
 
-### WSL2 (Cross-Invoking MSVC)
+### WSL2 (Cross-Invoking Windows MSVC)
 ```bash
 bash scripts/build_and_test.sh       # Builds Release targets + runs GPU & WARP CTests
-bash scripts/package_release.sh      # Stages versioned ZIP + SHA256 checksums in dist/
+bash scripts/package_release.sh      # Stages versioned Windows ZIP + SHA256 checksums in dist/
 bash scripts/install_windows_app.sh  # Installs locally to %LOCALAPPDATA%\Programs\OpenFrameGen
 bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay smoke test
+```
+
+### Linux (Native Vulkan Compute + X11/XWayland)
+- Prerequisites: `cmake`, `ninja-build`, C++20 compiler (`g++`/`clang++`), `libvulkan-dev`, `glslang-tools` (`glslangValidator`), and a Vulkan ICD (`mesa-vulkan-drivers` for Lavapipe/RADV/ANV or proprietary NVIDIA Vulkan).
+```bash
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build-linux
+cmake --build build-linux -j "$(nproc)"
+ctest --test-dir build-linux --output-on-failure
+bash scripts/package_linux.sh --build-dir build-linux --out-dir dist
+```
+
+### macOS (Apple Silicon / Metal + ScreenCaptureKit)
+- Prerequisites: Xcode Command Line Tools (`AppleClang` + macOS SDK with `Metal` and `ScreenCaptureKit`), `cmake` 3.20+.
+```bash
+cmake -DCMAKE_BUILD_TYPE=Release -S . -B build-macos
+cmake --build build-macos -j "$(sysctl -n hw.ncpu)"
+ctest --test-dir build-macos --output-on-failure
+bash scripts/package_macos.sh --build-dir build-macos --out-dir dist
 ```
 
 ---
@@ -164,7 +189,7 @@ bash scripts/test_live_session.sh    # Runs self-terminating live WGC + overlay 
 
 - [**Architecture & Pipeline Design**](docs/ARCHITECTURE.md): VRAM ring buffer, HLSL/NVOFA contracts, disocclusion, static-HUD masking, and continuous-phase pacer math.
 - [**Community Profiles Guide**](profiles/README.md): JSON schema and Pull Request submission guide.
-- [**Linux Porting Roadmap**](docs/LINUX_ROADMAP.md): Planned PipeWire + Vulkan compute + Wayland/Gamescope architecture (`open-framegen` currently targets Windows 10/11 D3D11).
+- [**Linux Architecture & Wayland Roadmap**](docs/LINUX_ROADMAP.md): Current Vulkan 1.2 + X11/XWayland implementation and planned pure-Wayland Portal/PipeWire/`wlr-layer-shell` path.
 - [**Changelog**](CHANGELOG.md): Versioned release notes.
 - [**Contributing**](CONTRIBUTING.md) & [**Security Policy**](SECURITY.md).
 

@@ -1,5 +1,4 @@
-#include "gpu/d3d11_context.h"
-#include "gpu/frame_interpolator.h"
+#include "gpu_test_harness.h"
 
 #include <algorithm>
 #include <cmath>
@@ -94,29 +93,28 @@ int main(int argc, char** argv) {
     constexpr float kFgY = 80.0f;
     constexpr float kVx = 12.0f;
 
-    ofg::D3D11Context ctx(force_warp);
-    ofg::FrameInterpolator interp(ctx.device(), ctx.context());
-    interp.initialize(W, H);
+    ofg_test::GpuTestSession gpu(force_warp);
+    gpu.initialize(W, H);
 
-    auto t0 = interp.create_input_texture(W, H);
-    auto t1 = interp.create_input_texture(W, H);
-    auto t2 = interp.create_input_texture(W, H);
-    auto out_tex = interp.create_output_texture(W, H);
+    auto t0 = gpu.create_input(W, H);
+    auto t1 = gpu.create_input(W, H);
+    auto t2 = gpu.create_input(W, H);
+    auto out_tex = gpu.create_output(W, H);
 
     auto f0 = make_cel_foreground_over_textured_bg(W, H, kFgStartX, kFgY);
     auto f1 = make_cel_foreground_over_textured_bg(W, H, kFgStartX + kVx, kFgY);
     auto f2 = make_cel_foreground_over_textured_bg(W, H, kFgStartX + 2.0f * kVx, kFgY);
     auto gt_mid = make_cel_foreground_over_textured_bg(W, H, kFgStartX + 1.5f * kVx, kFgY);
 
-    interp.upload_rgba8(t0.Get(), f0, W, H);
-    interp.upload_rgba8(t1.Get(), f1, W, H);
-    interp.upload_rgba8(t2.Get(), f2, W, H);
+    gpu.upload_rgba8(t0, f0, W, H);
+    gpu.upload_rgba8(t1, f1, W, H);
+    gpu.upload_rgba8(t2, f2, W, H);
 
-    interp.push_frame(t0.Get());
-    interp.push_frame(t1.Get());
-    interp.push_frame(t2.Get());
-    interp.render_phase(0.5f, out_tex.Get());
-    auto out_px = interp.download_rgba8(out_tex.Get(), W, H);
+    gpu.push_frame(t0);
+    gpu.push_frame(t1);
+    gpu.push_frame(t2);
+    gpu.render_phase(0.5f, out_tex);
+    auto out_px = gpu.download_rgba8(out_tex, W, H);
 
     // Naive 50/50 blend between f1 and f2
     std::vector<uint8_t> naive_px(f1.size(), 255);
@@ -154,13 +152,13 @@ int main(int argc, char** argv) {
     }
 
     // Verify optional VRAM-resident FPS overlay renders visibly without touching alpha=0.5 test above
-    interp.render_fps_overlay(out_tex.Get(), "OFG 60->144 FPS | HLSL | 6.9ms");
-    auto hud_px = interp.download_rgba8(out_tex.Get(), W, H);
+    gpu.render_fps_overlay(out_tex, "OFG 60->144 FPS | HLSL | 6.9ms");
+    auto hud_px = gpu.download_rgba8(out_tex, W, H);
     if (hud_px == out_px) {
         std::cerr << "FAIL: render_fps_overlay produced no pixel changes\n";
         return 1;
     }
 
-    std::cout << "test_disocclusion passed (" << (ctx.adapter_info().is_warp ? "WARP" : "GPU") << ")\n";
+    std::cout << "test_disocclusion passed (" << gpu.backend_tag() << ")\n";
     return 0;
 }

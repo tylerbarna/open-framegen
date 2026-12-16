@@ -1,19 +1,19 @@
-# Linux Porting Roadmap (Future Work)
+# Linux Implementation & Wayland Roadmap
 
-`open-framegen` currently targets **Windows 10/11 Direct3D 11** (`CMakeLists.txt` enforces `WIN32`). A native Linux version is planned as a future milestone rather than an active release target, particularly for SteamOS / Bazzite / Wayland handhelds (ROG Ally, Steam Deck) and desktop Linux gaming.
+`open-framegen` builds natively on Linux (`src/platform/linux/`) with a **Vulkan 1.2+ Compute** motion/disocclusion/HUD/warp pipeline (`shaders/vulkan/*.comp` compiled to SPIR-V via `glslangValidator`), **X11 / XWayland** capture (`XGetImage`), click-through shaped overlay presentation (`XShapeCombineRectangles` + `XPutImage`), `clock_nanosleep(CLOCK_MONOTONIC)` frame pacing, a dynamically loaded **GTK3** GUI (`OpenFrameGen`), and a headless-capable CLI (`open-framegen`).
 
-## Subsystem Mapping: Windows D3D11 -> Linux
+## Subsystem Status
 
-| Subsystem | Windows (Current) | Linux (Planned) | Notes |
-| :--- | :--- | :--- | :--- |
-| **Frame Capture** | `Windows.Graphics.Capture` / `IDXGIOutputDuplication` | `xdg-desktop-portal` ScreenCast + `PipeWire` (`SPA_DATA_DmaBuf`) | Zero-copy DMA-BUF import into Vulkan (`VK_EXT_external_memory_dma_buf`) |
-| **Compute Shaders** | D3D11 `cs_5_0` HLSL (`fxc.exe` / `d3dcompiler_47`) | Vulkan 1.2+ Compute + SPIR-V compiled from existing `.hlsl` via `dxc -spirv` | Existing HLSL math (`pyramid_cut`, `flow_pyramid`, `disocclusion`, `hud_mask`, `warp_composite`) is structured to port cleanly to SPIR-V |
-| **Hardware Flow (Optional)** | `nvofapi64.dll` (`NvOFD3D11`) | `libnvidia-opticalflow.so.1` (`NvOFVulkan`) | Same MIT header pattern (`nvOpticalFlowVulkan.h`) with automatic Vulkan compute fallback for AMD `RADV` / Intel `ANV` |
-| **Overlay Presentation** | `DirectComposition` + `IDXGISwapChain2` | Wayland `wlr-layer-shell` / transparent click-through input region (`wl_region`), or `gamescope` / X11 `SHAPE` fallback | Click-through (`wl_surface::set_input_region` empty) + VRR (`wp_presentation` / Vulkan `VK_KHR_present_wait`) |
-| **High-Res Pacer** | `CreateWaitableTimerExW` + `QueryPerformanceCounter` | `clock_gettime(CLOCK_MONOTONIC)` + `timerfd` / `clock_nanosleep` | Sub-millisecond wakeup pacing |
-| **GUI** | Native Win32 + GDI+ | GTK4 / `libadwaita` or lightweight Vulkan/SDL3 UI | Optional tray via `StatusNotifierItem` (`libayatana-appindicator`) |
+| Subsystem | Implemented (Current) | Planned (Pure Wayland / Zero-Copy) |
+| :--- | :--- | :--- |
+| **Frame Capture** | X11 / XWayland (`XGetImage` + recursive `_NET_CLIENT_LIST` / `XQueryTree` window enumeration) | `xdg-desktop-portal` ScreenCast + `PipeWire` (`SPA_DATA_DmaBuf`) -> `VK_EXT_external_memory_dma_buf` |
+| **Compute Shaders** | Vulkan 1.2+ GLSL 450 compute shaders compiled to SPIR-V (`Quality`, `Balanced`, `Performance`) | Optional `VK_KHR_swapchain` direct presentation + `VK_KHR_present_wait` VRR pacing |
+| **Hardware Flow (Optional)** | Universal Vulkan compute (with Mesa Lavapipe fallback via `--software` / `OFG_FORCE_WARP=1`) | Optional `libnvidia-opticalflow.so.1` (`NvOFVulkan`) for RTX GPUs |
+| **Overlay Presentation** | Transparent click-through X11 overlay (`XShapeCombineRectangles` empty input region) | Native Wayland `wlr-layer-shell` / `wp_presentation` + `gamescope` integration |
+| **High-Res Pacer** | `clock_gettime(CLOCK_MONOTONIC)` + `clock_nanosleep(TIMER_ABSTIME)` (`src/core/clock_posix.cpp`) | Same |
+| **GUI & Updates** | Dynamic `dlopen("libgtk-3.so.0")` GUI + POSIX SHA-256-verified `.tar.gz` updater (`curl` + `tar`) | Optional `StatusNotifierItem` tray integration |
 
-## Current Status
+## Testing Status
 
-- Not yet implemented; Windows `v0.2.0` focuses on multi-GPU generalization (AMD RDNA3 / ROG Ally, Intel, broader NVIDIA) and public Windows packaging.
-- Contributions or design proposals for a `src/platform/linux/` + Vulkan compute backend are welcome once the core `IInterpolator` / `ICaptureBackend` abstractions are split cleanly from D3D11 headers.
+- Automated Vulkan compute unit tests, live WSLg XWayland window capture/overlay session runs, and Mesa Lavapipe CI checks pass (`ctest` 7/7).
+- Physical Linux GPUs (`AMD RADV`, `Intel ANV`, `NVIDIA proprietary`) and SteamOS / Gamescope compositors remain untested on bare metal and are targeted for community testing and follow-up zero-copy DMA-BUF/PipeWire work.

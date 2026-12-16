@@ -8,7 +8,9 @@ namespace ofg {
 enum class BackendKind {
     Auto = 0,
     Hlsl = 1,
-    NvOf = 2
+    NvOf = 2,
+    Vulkan = 3,
+    Metal = 4
 };
 
 enum class QualityPreset {

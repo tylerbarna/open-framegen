@@ -1,4 +1,4 @@
-name: Windows CI
+name: Multi-Platform CI
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
       - name: Run CTest suite (WARP & core)
         env:
           OFG_FORCE_WARP: "1"
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --timeout 90
 
       - name: Verify CLI commands and GUI startup smoke test
         shell: pwsh
@@ -63,3 +63,71 @@ jobs:
           ./scripts/package_release.ps1 -BuildDir "$PWD\build" -OutDir "$PWD\dist"
           ./scripts/generate_release_notes.ps1 -TagName "v0.2.0" -DistDir "$PWD\dist" -OutFile "$PWD\dist\preview_notes.md"
           Get-Content "$PWD\dist\preview_notes.md"
+
+  linux-build-and-test:
+    name: Linux (Vulkan / X11)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build and Mesa Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libvulkan-dev glslang-tools \
+            mesa-vulkan-drivers vulkan-tools libx11-6 libxext6 libxrandr2 libxcomposite1
+
+      - name: Configure CMake (Release, Ninja)
+        run: cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFG_EMBED_BUILD_SHADER_PATH=OFF -S . -B build
+
+      - name: Build all targets and compile SPIR-V shaders
+        run: cmake --build build -j 4
+
+      - name: Run CTest suite (Mesa Lavapipe & core)
+        env:
+          OFG_FORCE_WARP: "1"
+        run: ctest --test-dir build --output-on-failure --timeout 90
+
+      - name: Verify CLI commands and package Linux tarball
+        env:
+          OFG_FORCE_WARP: "1"
+        run: |
+          build/open-framegen --version
+          build/open-framegen --probe --software
+          build/open-framegen --list-profiles
+          build/open-framegen --check --software
+          chmod +x scripts/package_linux.sh
+          ./scripts/package_linux.sh --build-dir "$PWD/build" --out-dir "$PWD/dist"
+          (cd dist && sha256sum -c *-SHA256.txt)
+
+  macos-build-and-test:
+    name: macOS (Metal / ScreenCaptureKit)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure CMake (Release)
+        run: cmake -DCMAKE_BUILD_TYPE=Release -DOFG_EMBED_BUILD_SHADER_PATH=OFF -S . -B build
+
+      - name: Build all targets
+        run: cmake --build build -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run CTest suite
+        run: |
+          if build/open-framegen --probe >/dev/null 2>&1; then
+            echo "Metal GPU detected; running full CTest suite"
+            ctest --test-dir build --output-on-failure --timeout 90
+          else
+            echo "No virtualized Metal GPU exposed on this runner; running core and GUI tests"
+            ctest --test-dir build --output-on-failure --timeout 90 -R '^(test_pacer_math|test_settings_and_core|test_gui_smoke)$'
+          fi
+
+      - name: Verify CLI commands and package macOS tarball
+        run: |
+          build/open-framegen --version
+          build/open-framegen --list-profiles
+          chmod +x scripts/package_macos.sh
+          ./scripts/package_macos.sh --build-dir "$PWD/build" --out-dir "$PWD/dist"
+          (cd dist && shasum -a 256 -c *-SHA256.txt)

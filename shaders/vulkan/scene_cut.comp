@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D PrevCoarseTex;
+layout(binding = 1) uniform sampler2D CurrCoarseTex;
+layout(std430, binding = 2) buffer CutFlagBuffer {
+    uint CutFlagOut[];
+};
+
+shared float s_abs_sum[256];
+shared uint  s_hist_prev[64];
+shared uint  s_hist_curr[64];
+
+void main() {
+    uint gtid = gl_LocalInvocationID.x;
+    uint w = max(params.src_level_size.x, 1u);
+    uint h = max(params.src_level_size.y, 1u);
+    uint total = w * h;
+
+    if (gtid < 64u) {
+        s_hist_prev[gtid] = 0u;
+        s_hist_curr[gtid] = 0u;
+    }
+    barrier();
+
+    float local_sum = 0.0;
+    for (uint idx = gtid; idx < total; idx += 256u) {
+        ivec2 p = ivec2(int(idx % w), int(idx / w));
+        float a = texelFetch(PrevCoarseTex, p, 0).r;
+        float b = texelFetch(CurrCoarseTex, p, 0).r;
+        local_sum += abs(a - b);
+
+        uint bin_a = min(uint(clamp(a, 0.0, 1.0) * 63.99), 63u);
+        uint bin_b = min(uint(clamp(b, 0.0, 1.0) * 63.99), 63u);
+        atomicAdd(s_hist_prev[bin_a], 1u);
+        atomicAdd(s_hist_curr[bin_b], 1u);
+    }
+
+    s_abs_sum[gtid] = local_sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gtid < stride) {
+            s_abs_sum[gtid] += s_abs_sum[gtid + stride];
+        }
+        barrier();
+    }
+
+    if (gtid == 0u) {
+        float mad = s_abs_sum[0] / float(total);
+
+        uint hist_abs = 0u;
+        for (uint b = 0u; b < 64u; ++b) {
+            uint pa = s_hist_prev[b];
+            uint pb = s_hist_curr[b];
+            hist_abs += (pa > pb) ? (pa - pb) : (pb - pa);
+        }
+        float hist_l1 = float(hist_abs) / float(2u * total);
+
+        bool mad_cut = (mad > params.cut_mad_thresh);
+        bool hist_cut = (hist_l1 > params.cut_hist_thresh) && (mad > 0.12);
+        CutFlagOut[0] = (mad_cut || hist_cut) ? 1u : 0u;
+    }
+}

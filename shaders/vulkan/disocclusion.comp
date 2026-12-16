@@ -1,0 +1,93 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D PrevLumaQtr;
+layout(binding = 1) uniform sampler2D CurrLumaQtr;
+layout(binding = 2) uniform sampler2D FlowQtr;
+layout(binding = 3, rg8) uniform writeonly image2D OutConfTex;
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    ivec2 px = ivec2(dtid);
+    vec2 v_c = texelFetch(FlowQtr, px, 0).xy;
+
+    float max_jump = 0.0;
+    float best_div = 0.0;
+    float best_abs_div = 0.0;
+
+    for (int r = 1; r <= 4; ++r) {
+        vec2 v_l = texelFetch(FlowQtr, ClampCoord(px + ivec2(-r, 0), params.dst_level_size), 0).xy;
+        vec2 v_r = texelFetch(FlowQtr, ClampCoord(px + ivec2( r, 0), params.dst_level_size), 0).xy;
+        vec2 v_u = texelFetch(FlowQtr, ClampCoord(px + ivec2(0, -r), params.dst_level_size), 0).xy;
+        vec2 v_d = texelFetch(FlowQtr, ClampCoord(px + ivec2(0,  r), params.dst_level_size), 0).xy;
+
+        float jump = max(
+            max(length(v_l - v_c), length(v_r - v_c)),
+            max(length(v_u - v_c), length(v_d - v_c))
+        );
+        max_jump = max(max_jump, jump);
+
+        float div = (v_r.x - v_l.x) + (v_d.y - v_u.y);
+        float abs_div = abs(div);
+        if (abs_div > best_abs_div) {
+            best_abs_div = abs_div;
+            best_div = div;
+        }
+    }
+
+    vec2 inv_q = 1.0 / vec2(params.dst_level_size);
+    vec2 pos = vec2(px) + 0.5;
+    float scale_f = (params.flow_to_luma_scale > 0.0) ? params.flow_to_luma_scale : 0.25;
+    vec2 v_q = v_c * scale_f;
+
+    float p_warp = textureLod(PrevLumaQtr, (pos - 0.5 * v_q) * inv_q, 0.0).r;
+    float c_warp = textureLod(CurrLumaQtr, (pos + 0.5 * v_q) * inv_q, 0.0).r;
+    float p_stay = textureLod(PrevLumaQtr, pos * inv_q, 0.0).r;
+    float c_stay = textureLod(CurrLumaQtr, pos * inv_q, 0.0).r;
+
+    float warp_err = abs(p_warp - c_warp);
+    float occ_signal = max(max_jump / max(params.occ_thresh, 0.25) - 1.0, 0.0);
+
+    float c_prev = 1.0;
+    float c_curr = 1.0;
+    if (occ_signal > 0.0 && warp_err > 0.04) {
+        float w = clamp(occ_signal, 0.0, 1.0);
+        if (best_div > 1.0) {
+            c_prev = mix(1.0, 0.05, w);
+        } else if (best_div < -1.0) {
+            c_curr = mix(1.0, 0.05, w);
+        } else {
+            float err_prev_bias = abs(p_warp - c_stay);
+            float err_curr_bias = abs(c_warp - p_stay);
+            if (err_prev_bias < err_curr_bias)
+                c_curr = mix(1.0, 0.15, w);
+            else
+                c_prev = mix(1.0, 0.15, w);
+        }
+    }
+
+    imageStore(OutConfTex, px, vec4(c_prev, c_curr, 0.0, 1.0));
+}

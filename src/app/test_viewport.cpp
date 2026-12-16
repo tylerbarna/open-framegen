@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -607,12 +608,14 @@ bool TestViewport::start(const TestViewportConfig& cfg) {
     rendered_frames_.store(0);
     stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    HANDLE ready_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto ready_state = std::make_shared<ReadyState>();
+    worker_ = std::thread(&TestViewport::thread_main, this, cfg, ready_state);
     bool init_ok = false;
-    worker_ = std::thread(&TestViewport::thread_main, this, cfg, ready_ev, &init_ok);
-    if (ready_ev) {
-        WaitForSingleObject(ready_ev, 5000);
-        CloseHandle(ready_ev);
+    {
+        std::unique_lock<std::mutex> lk(ready_state->mu);
+        if (ready_state->cv.wait_for(lk, std::chrono::seconds(15), [&] { return ready_state->ready; })) {
+            init_ok = ready_state->ok;
+        }
     }
     if (!init_ok) {
         stop();
@@ -652,10 +655,17 @@ TestViewportConfig TestViewport::config() const {
     return cfg_;
 }
 
-void TestViewport::thread_main(TestViewportConfig cur_cfg, HANDLE ready_event, bool* init_ok) {
+void TestViewport::thread_main(TestViewportConfig cur_cfg, std::shared_ptr<ReadyState> ready_state) {
     ViewportWndState wstate{};
     HWND hwnd = nullptr;
     bool initialized = false;
+    auto signal_ready = [&](bool ok) {
+        if (!ready_state) return;
+        std::lock_guard<std::mutex> lk(ready_state->mu);
+        ready_state->ok = ok;
+        ready_state->ready = true;
+        ready_state->cv.notify_all();
+    };
 
     try {
         WNDCLASSEXW wc{};
@@ -756,8 +766,7 @@ void TestViewport::thread_main(TestViewportConfig cur_cfg, HANDLE ready_event, b
         hwnd_.store(hwnd);
         running_.store(true);
         initialized = true;
-        if (init_ok) *init_ok = true;
-        if (ready_event) SetEvent(ready_event);
+        signal_ready(true);
 
         auto apply_fullscreen = [&](bool want_fs) {
             if (want_fs == is_fullscreen) return;
@@ -880,7 +889,11 @@ void TestViewport::thread_main(TestViewportConfig cur_cfg, HANDLE ready_event, b
                 static_cast<uint32_t>(frame_idx),
                 cut_flash);
 
-            sc->Present(0, 0);
+            const HRESULT phr = sc->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                Sleep(1);
+                continue;
+            }
             ++frame_idx;
             rendered_frames_.store(frame_idx);
             ++fps_window_frames;
@@ -905,6 +918,10 @@ void TestViewport::thread_main(TestViewportConfig cur_cfg, HANDLE ready_event, b
         }
 
         const bool closed_by_user = wstate.close_requested && !stop_requested_.load();
+        rtv.Reset();
+        dsv.Reset();
+        depth_tex.Reset();
+        sc.Reset();
         if (hwnd && IsWindow(hwnd)) {
             DestroyWindow(hwnd);
             hwnd = nullptr;
@@ -921,8 +938,7 @@ void TestViewport::thread_main(TestViewportConfig cur_cfg, HANDLE ready_event, b
         hwnd_.store(nullptr);
         running_.store(false);
         if (!initialized) {
-            if (init_ok) *init_ok = false;
-            if (ready_event) SetEvent(ready_event);
+            signal_ready(false);
         }
     }
 }
