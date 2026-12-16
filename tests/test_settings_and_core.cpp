@@ -63,7 +63,7 @@ int main() {
 
         ofg::UserSettings s{};
         ASSERT_TRUE(s.target_fps_mode == "auto" && s.window_filter.empty() && s.allowed_anticheat_games.empty(),
-                    "clean first-run defaults (no anti-cheat games allowed)");
+                    "default settings allow no anti-cheat games");
         s.window_filter = "Game \"Alpha\" \\ Test";
         s.target_fps_mode = "2.5x";
         s.backend = "hlsl";
@@ -199,7 +199,7 @@ int main() {
         // Community profile JSON cannot grant anti-cheat opt-in for new users
         ofg::WindowProfile ac_comm{};
         const std::string crafted_comm = R"({"name":"Protected","window_filter":"Genshin Impact","exe_name":"GenshinImpact.exe","allow_anticheat":true,"allowed_anticheat_games":["genshinimpact.exe"]})";
-        ASSERT_TRUE(ofg::parse_profile_json(crafted_comm, ac_comm), "crafted community profile parses");
+        ASSERT_TRUE(ofg::parse_profile_json(crafted_comm, ac_comm), "community profile with disallowed keys parses");
         ofg::UserSettings clean_user{};
         ofg::apply_profile_to_settings(clean_user, ac_comm);
         ASSERT_TRUE(clean_user.allowed_anticheat_games.empty() &&
@@ -472,7 +472,7 @@ int main() {
             ASSERT_TRUE(ac_yuanshen.detected && ac_yuanshen.anticheat_name == "HoYoProtect Anti-Cheat",
                         "YuanShen.exe detected as HoYoProtect Anti-Cheat");
 
-            // Titleless anti-cheat window still resolves & detects cleanly
+            // Titleless anti-cheat window still resolves and triggers detection
             const ofg::WindowEntry untitled_genshin{nullptr, 27, L"GenshinImpact.exe", L"", {0, 0, 1920, 1080}, false};
             ASSERT_TRUE(ofg::detect_anticheat_game(untitled_genshin, {}).detected,
                         "titleless GenshinImpact.exe detected");

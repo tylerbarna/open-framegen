@@ -71,7 +71,7 @@ float4 PS3DScene(Scene3DVSOut i) : SV_Target
 
     if (i.mat_id < 0.5f)
     {
-        // Floor / Corridor panels: crisp geometric checker + grid lines
+        // Floor / Corridor panels: geometric checker + grid lines
         float2 g = i.uv * float2(14.0f, 14.0f);
         float2 cell = floor(g);
         float2 f = frac(g);
@@ -95,7 +95,7 @@ float4 PS3DScene(Scene3DVSOut i) : SV_Target
     }
     else
     {
-        // Orbiting pillars / foreground targets: crisp cyan/slate bands
+        // Orbiting pillars / foreground targets: cyan/slate bands
         float band = step(0.5f, frac(i.uv.y * 5.0f));
         float edge = step(0.88f, max(frac(i.uv.x * 4.0f), 1.0f - frac(i.uv.x * 4.0f)));
         float3 fg_a = (cut_flash != 0u) ? float3(0.92f, 0.40f, 0.25f) : float3(0.16f, 0.76f, 0.86f);
@@ -314,7 +314,7 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
 
     if (hud_mode == 1u)
     {
-        // Shooter — Static HUD: 1px center crosshair, top compass strip, bottom-left minimap, bottom-right ammo
+        // Shooter - Static HUD: 1px center crosshair, top compass strip, bottom-left minimap, bottom-right ammo
         float2 c = floor(res * 0.5f);
         float2 dc = abs(px - c);
         bool on_cross_h = (dc.y < 1.0f && dc.x >= 4.0f && dc.x <= 13.0f);
@@ -378,7 +378,7 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
     }
     else if (hud_mode == 2u)
     {
-        // Action RPG — Mixed HUD: static frames + dynamic HP/Stamina/cooldown fills
+        // Action RPG - Mixed HUD: static frames + dynamic HP/Stamina/cooldown fills
         float cx = floor(res.x * 0.5f);
         float2 boss_min = float2(cx - 220.0f, 28.0f);
         float2 boss_max = float2(cx + 220.0f, 44.0f);
@@ -445,7 +445,7 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
     }
     else if (hud_mode == 3u)
     {
-        // Open-World — Dynamic HUD: translucent panels + rotating minimap + animated subtitle
+        // Open-World - Dynamic HUD: translucent panels + rotating minimap + animated subtitle
         float2 mc = float2(96.0f, res.y - 96.0f);
         float md = length(px - mc);
         if (md <= 72.0f)
@@ -495,7 +495,7 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
     }
     else if (hud_mode == 4u)
     {
-        // Platformer — 1px Pixel HUD: hard un-antialiased pixel hearts & score
+        // Platformer - 1px Pixel HUD: hard un-antialiased pixel hearts & score
         float2 ppx = floor(px * 0.5f) * 2.0f;
         [unroll]
         for (int h = 0; h < 5; ++h)
@@ -544,7 +544,7 @@ float4 PSHudOverlay(QuadVSOut i) : SV_Target
     }
     else if (hud_mode == 5u)
     {
-        // MOBA — Dense Ability Bar + corner minimap + top team strip
+        // MOBA - Dense Ability Bar + corner minimap + top team strip
         float cx = floor(res.x * 0.5f);
         float mm_size = (res.x < 760.0f) ? 124.0f : 156.0f;
         float2 mm_min = float2(res.x - 18.0f - mm_size, res.y - 18.0f - mm_size);

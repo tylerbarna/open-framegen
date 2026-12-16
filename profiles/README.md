@@ -2,7 +2,7 @@
 
 Bundled profiles in `profiles/community/*.json` are shipped with OpenFrameGen releases so common games and D3D11 targets attach automatically with tuned settings (target rate, quality preset, VRR flags, and HUD/ghosting thresholds).
 
-> **Testing Note:** Real-hardware validation has only been performed on an **NVIDIA GeForce RTX 2080** (plus Microsoft WARP in CI). Contributions with tested profiles for other NVIDIA, AMD Radeon / APU (ROG Ally, Legion Go, Steam Deck Windows), and Intel Arc / Iris Xe hardware are welcome.
+> Tested profiles for additional GPUs (desktop AMD Radeon, Intel Arc, RTX/GTX cards, handheld APUs, Apple Silicon, and Linux Vulkan setups) are welcome.
 
 ---
 

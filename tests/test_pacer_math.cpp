@@ -85,7 +85,7 @@ int main() {
         return 1;
     }
 
-    // Verify stall guard resets cleanly after a 500 ms loading hitch
+    // Verify stall guard resets after a 500 ms loading hitch
     ofg::TargetRateConfig cfg144{};
     cfg144.target_fps = 144.0;
     ofg::FramePacer pacer(cfg144);

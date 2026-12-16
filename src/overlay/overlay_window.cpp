@@ -216,7 +216,7 @@ HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext
         }
     }
 
-    // CreateSwapChainForComposition is DWM-composited (never tears); sync_interval=0 lets QpcClock pace cleanly.
+    // CreateSwapChainForComposition is DWM-composited (never tears); sync_interval=0 lets QpcClock handle pacing.
     const UINT sync_interval = 0u;
     const UINT flags = tearing_enabled_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     return swapchain_->Present(sync_interval, flags);

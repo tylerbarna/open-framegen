@@ -14,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace ofg {
@@ -96,6 +97,15 @@ uint64_t query_qpc_us(uint64_t freq_hz) {
     LARGE_INTEGER cnt{};
     QueryPerformanceCounter(&cnt);
     return qpc_to_us(cnt.QuadPart, freq_hz);
+}
+
+std::string wide_to_utf8_desc(const wchar_t* w) {
+    if (!w || !*w) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), needed - 1, nullptr, nullptr);
+    return out;
 }
 
 struct BlitPipeline {
@@ -249,6 +259,8 @@ struct DxgiDupCapture::Impl {
     bool cross_adapter_sharing = false;
     LUID dup_adapter_luid{};
     bool has_dup_adapter_luid = false;
+    std::string dup_adapter_name;
+    std::string last_error_detail;
     Microsoft::WRL::ComPtr<ID3D11Device> dup_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> dup_context;
     Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
@@ -287,12 +299,14 @@ struct DxgiDupCapture::Impl {
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
         HRESULT hr = consumer_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev));
         if (FAILED(hr) || !dxgi_dev) {
+            last_error_detail = "QueryInterface(IDXGIDevice) failed (" + format_hr(hr) + ")";
             if (throw_on_fail) throw_if_failed(hr, "QueryInterface(IDXGIDevice) failed");
             return false;
         }
         Microsoft::WRL::ComPtr<IDXGIAdapter> dev_adapter;
         hr = dxgi_dev->GetAdapter(&dev_adapter);
         if (FAILED(hr) || !dev_adapter) {
+            last_error_detail = "IDXGIDevice::GetAdapter failed (" + format_hr(hr) + ")";
             if (throw_on_fail) throw_if_failed(hr, "GetAdapter failed");
             return false;
         }
@@ -303,7 +317,10 @@ struct DxgiDupCapture::Impl {
         bool is_cross = false;
         if (cur_mon && !adapter_owns_monitor(dev_adapter.Get(), cur_mon)) {
             Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
-            if (SUCCEEDED(dev_adapter->GetParent(IID_PPV_ARGS(&fac))) && fac) {
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || !fac) {
+                dev_adapter->GetParent(IID_PPV_ARGS(&fac));
+            }
+            if (fac) {
                 for (UINT aidx = 0;; ++aidx) {
                     Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
                     if (fac->EnumAdapters1(aidx, &cand) == DXGI_ERROR_NOT_FOUND) break;
@@ -321,6 +338,7 @@ struct DxgiDupCapture::Impl {
 
         DXGI_ADAPTER_DESC target_ad_desc{};
         target_adapter->GetDesc(&target_ad_desc);
+        dup_adapter_name = wide_to_utf8_desc(target_ad_desc.Description);
         if (dup_device && dup_context && has_dup_adapter_luid &&
             dup_adapter_luid.LowPart == target_ad_desc.AdapterLuid.LowPart &&
             dup_adapter_luid.HighPart == target_ad_desc.AdapterLuid.HighPart) {
@@ -359,6 +377,7 @@ struct DxgiDupCapture::Impl {
             dup_device = consumer_device;
             consumer_device->GetImmediateContext(&dup_context);
         } else {
+            last_error_detail = "D3D11CreateDevice failed for monitor adapter [" + dup_adapter_name + "] (" + format_hr(dup_hr) + ")";
             if (throw_on_fail) throw_if_failed(dup_hr, "D3D11CreateDevice failed for monitor adapter");
             return false;
         }
@@ -372,19 +391,30 @@ struct DxgiDupCapture::Impl {
     bool rebind_output() {
         dupl.Reset();
         output1.Reset();
-        if (!target_hwnd) return false;
+        last_error_detail.clear();
+        if (!target_hwnd) {
+            last_error_detail = "Target HWND is null for DXGI OutputDuplication";
+            return false;
+        }
 
         HMONITOR cur_mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
         if (!ensure_dup_device_for_monitor(cur_mon, false) || !dup_device) {
+            if (last_error_detail.empty()) {
+                last_error_detail = "Failed to initialize DXGI duplication device";
+            }
             return false;
         }
 
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
-        if (FAILED(dup_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) {
+        HRESULT hr = dup_device->QueryInterface(IID_PPV_ARGS(&dxgi_dev));
+        if (FAILED(hr) || !dxgi_dev) {
+            last_error_detail = "dup_device QueryInterface(IDXGIDevice) failed (" + format_hr(hr) + ")";
             return false;
         }
         Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-        if (FAILED(dxgi_dev->GetAdapter(&adapter))) {
+        hr = dxgi_dev->GetAdapter(&adapter);
+        if (FAILED(hr) || !adapter) {
+            last_error_detail = "dup_device GetAdapter failed (" + format_hr(hr) + ")";
             return false;
         }
 
@@ -412,13 +442,26 @@ struct DxgiDupCapture::Impl {
             }
         }
         if (!matched_output) {
+            last_error_detail = "No DXGI output found on adapter [" + dup_adapter_name +
+                                "] (cross_adapter=" + (cross_adapter_sharing ? "yes" : "no") + ")";
             return false;
         }
-        if (FAILED(matched_output.As(&output1))) {
+        hr = matched_output.As(&output1);
+        if (FAILED(hr) || !output1) {
+            last_error_detail = "IDXGIOutput1 query failed on adapter [" + dup_adapter_name + "] (" + format_hr(hr) + ")";
             return false;
         }
-        if (FAILED(output1->DuplicateOutput(dup_device.Get(), &dupl))) {
+        hr = output1->DuplicateOutput(dup_device.Get(), &dupl);
+        if (FAILED(hr) || !dupl) {
             dupl.Reset();
+            last_error_detail = "IDXGIOutput1::DuplicateOutput failed on adapter [" + dup_adapter_name +
+                                "] (cross_adapter=" + (cross_adapter_sharing ? "yes" : "no") +
+                                ", hr=" + format_hr(hr) + ")";
+            if (hr == DXGI_ERROR_UNSUPPORTED && cross_adapter_sharing) {
+                last_error_detail += " (hybrid/Optimus GPU limitation; use default --capture wgc)";
+            } else if (hr == E_ACCESSDENIED) {
+                last_error_detail += " (desktop locked or secure desktop active)";
+            }
             return false;
         }
         target_mon = matched_hmon;
@@ -477,7 +520,10 @@ void DxgiDupCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     impl_->ensure_dup_device_for_monitor(cur_mon, true);
 
     if (!impl_->rebind_output()) {
-        throw std::runtime_error("IDXGIOutput1::DuplicateOutput failed for target monitor");
+        throw std::runtime_error(
+            impl_->last_error_detail.empty()
+                ? "IDXGIOutput1::DuplicateOutput failed for target monitor"
+                : impl_->last_error_detail);
     }
 
     {

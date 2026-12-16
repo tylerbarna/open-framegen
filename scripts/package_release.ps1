@@ -43,6 +43,12 @@ if (Test-Path $CommunityProfiles) {
     New-Item -ItemType Directory -Force -Path $StageProfDir | Out-Null
     Copy-Item (Join-Path $CommunityProfiles "*.json") $StageProfDir -Force
 }
+$DocsDir = Join-Path $RepoRoot "docs"
+if (Test-Path $DocsDir) {
+    $StageDocsDir = Join-Path $StageDir "docs"
+    New-Item -ItemType Directory -Force -Path $StageDocsDir | Out-Null
+    Copy-Item (Join-Path $DocsDir "*.md") $StageDocsDir -Force
+}
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE") -Force
 if (Test-Path (Join-Path $RepoRoot "CHANGELOG.md")) {

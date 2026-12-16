@@ -4,6 +4,20 @@ All notable changes to `open-framegen` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-15
+
+### Added
+- **Handheld Gaming PCs & Laptops Guide (`docs/HANDHELDS.md`, `README.md`):**
+  - Tested `open-framegen` on **AMD Ryzen Z1 Extreme / Radeon 780M** (`1920x1080 @ 120 Hz` FreeSync, Windows 11) and hybrid **NVIDIA GeForce RTX 3050 Ti Laptop GPU + Intel Iris Xe Graphics** (`2400x1600`, Windows 11) across `ofg-bench`, GPU compute suites, GUI smoke tests, and live `WGC` sessions, and updated hardware testing tables in `README.md`, `CONTRIBUTING.md`, `profiles/README.md`, and `profiles/community/ofg-test-target.json`.
+  - Documented handheld PC compatibility (ROG Ally / Ally X, ROG Xbox Ally / Xbox Ally X, Lenovo Legion Go / Go S / Go 2, MSI Claw / Claw 7 AI+ / Claw 8 AI+, Acer Nitro Blaze 7 / 8 / 11, Steam Deck, Ayaneo, GPD, OneXPlayer, Zotac Zone), direct **AFMF 2 / 2.1** comparison and tandem-use warning, and battery/TDP/thermal notes.
+- **Configurable Test Target Resolution (`tools/ofg_test_target/main.cpp`):**
+  - Added optional `--width`, `--height`, `--x`, and `--y` flags (defaulting to `320x240` at `48,48`) for multi-resolution live capture benchmarking.
+
+### Changed
+- **Release Packaging & Documentation (`CMakeLists.txt`, `scripts/`, `packaging/`, `docs/HANDHELDS.md`, `CONTRIBUTING.md`, `.github/workflows/`):**
+  - Bundled `docs/*.md` across all Windows, Linux, and macOS release archives, `Install.ps1`, Inno Setup installer, and CMake/CPack `install(...)` rules.
+  - Updated `scripts/generate_release_notes.ps1` with the AMD Radeon 780M and RTX 3050 Ti Laptop / Intel Iris Xe baselines, clarified handheld APU/display/AFMF 2 notes in `docs/HANDHELDS.md`, improved `DxgiDupCapture` adapter/HRESULT error reporting, and aligned CI check references to `build-and-test`.
+
 ## [0.2.2] - 2026-12-15
 
 ### Fixed
@@ -33,21 +47,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-15
 
 ### Added
-- **Modern Theme-Aware Native GUI (`OpenFrameGen.exe`):**
-  - Automatic Windows 10/11 Light & Dark theme synchronization (`AppsUseLightTheme` + live `WM_SETTINGCHANGE` updates, `DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded cards, crisp Fluent toggle switches, owner-drawn buttons, live status indicator dot, and hardware capability pill).
+- **Native Windows GUI (`OpenFrameGen.exe`):**
+  - Automatic Windows 10/11 Light & Dark theme synchronization (`AppsUseLightTheme` + live `WM_SETTINGCHANGE` updates, `DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded cards, custom toggle switches, owner-drawn buttons, status indicator, and GPU status badge).
   - Exposed **Quality Preset** (`Auto`, `Quality`, `Balanced`, `Performance`) and **GPU Adapter** (`Auto` or specific enumerated GPU) controls directly in the GUI and CLI (`--quality`, `--adapter`, `--version`).
 - **Broad GPU & Handheld APU Support:**
   - Multi-GPU DXGI adapter enumeration (`enumerate_hardware_adapters`) and `IDXGIFactory6` high-performance GPU preference (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`) for Optimus / AMD Advantage laptops.
   - Cross-adapter `IDXGIOutputDuplication` sharing (`IDXGIResource1::CreateSharedHandle` + `ID3D11Device1::OpenSharedResource1`) when the target monitor is attached to a different GPU than the compute adapter.
-  - `UnifiedMemoryArchitecture` (UMA) detection and three HLSL quality presets (`Quality`, `Balanced` sparse 5x5 level-1 search, `Performance` 1/8-res flow + bilinear warp) tailored for integrated GPUs and Windows handhelds such as the **ASUS ROG Ally (AMD Z1 / Z1 Extreme / Radeon 780M)**, Steam Deck, and Intel Arc/Iris Xe.
+  - `UnifiedMemoryArchitecture` (UMA) detection and three HLSL quality presets (`Quality`, `Balanced` sparse 5x5 level-1 search, `Performance` 1/8-res flow + bilinear warp) for integrated GPUs and Windows handhelds such as the **ASUS ROG Ally (AMD Z1 / Z1 Extreme / Radeon 780M)**, Steam Deck, and Intel Arc/Iris Xe.
   - Accurate NVIDIA `NVOFA` probing in `nvof_probe.cpp` using `nvCreateOpticalFlowD3D11` and `NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES` so Pascal (GTX 10-series) and `TU117` (GTX 1650) cards report and transition cleanly to HLSL compute.
-- **Versioned Release Packaging, Updater & Community Ecosystem:**
+- **Versioned Release Packaging, Updater & Community Profiles:**
   - Standalone zero-dependency MSVC static runtime (`/MT`) release builds with embedded `VS_VERSION_INFO` and CMake-configured `app.manifest`.
   - Zero-config **Auto-attach** using read-only Toolhelp32 executable matching (`CreateToolhelp32Snapshot`, zero `OpenProcess`), Windows `GameConfigStore` lookup, and borderless-fullscreen detection.
   - Default **Kernel Anti-Cheat Protection** blocking manual, auto-attach, and CLI attachment to protected games unless explicitly allowed on a per-game basis in **Settings...** after acknowledging the risk warning (or `--allow-anticheat` on CLI for a single run).
   - **Community Profiles** (`profiles/community/*.json`), `--list-profiles` / `--export-profile` CLI commands, schema validation (`scripts/validate_profiles.ps1`), and dedicated PR template.
   - Built-in **Update Checker & SHA-256-Verified Updater** (`Updates` button in GUI, `--check-update` / `--update` in CLI) using WinHTTP and Windows CNG (`bcrypt.dll`).
-  - Versioned release packaging scripts (`scripts/package_release.sh`, `scripts/package_release.ps1`), CPack ZIP support, self-contained `Install.ps1` / `Uninstall.ps1`, Inno Setup installer script (`packaging/OpenFrameGen.iss`), programmatic release notes generator (`scripts/generate_release_notes.ps1`), and automated tag/release GitHub Actions workflows.
+  - Versioned release packaging scripts (`scripts/package_release.sh`, `scripts/package_release.ps1`), CPack ZIP support, self-contained `Install.ps1` / `Uninstall.ps1`, Inno Setup installer script (`packaging/OpenFrameGen.iss`), release notes generator (`scripts/generate_release_notes.ps1`), and automated tag/release GitHub Actions workflows.
   - Public documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/LINUX_ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, PR/issue templates) with explicit hardware and platform testing notices.
 - **Linux & macOS Cross-Platform Support:**
   - **Linux (`src/platform/linux/`, `shaders/vulkan/`):** Native Vulkan 1.2+ compute pipeline (11 GLSL 450 compute shaders compiled to SPIR-V), X11/XWayland window enumeration/capture/click-through overlay, `clock_nanosleep(CLOCK_MONOTONIC)` high-resolution pacing, dynamic GTK3 GUI (`OpenFrameGen`), `open-framegen` CLI, `ofg-bench`, Mesa Lavapipe `--software` support, and `scripts/package_linux.sh` (`-linux-x86_64.tar.gz`).
@@ -55,7 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Multi-Platform POSIX Support:** Cross-platform user settings/XDG & Application Support paths (`src/app/user_settings.cpp`), POSIX SHA-256-verified `.tar.gz` updater (`src/app/updater.cpp`), and parallel Windows/Linux/macOS CI + Release artifact packaging workflows.
 
 ### Changed
-- Cleared hardcoded default game filter (`UserSettings::window_filter`) and defaulted Target Rate to `Auto (Display Hz)` for clean first-run public experience.
+- Cleared hardcoded default game filter (`UserSettings::window_filter`) and defaulted Target Rate to `Auto (Display Hz)` for cleaner first-run defaults.
 - Updated `CSHudDilate` with an early-out fast path on seed pixels and radius scaling in `Performance` mode.
 
 ## [0.1.0] - 2026-12-15

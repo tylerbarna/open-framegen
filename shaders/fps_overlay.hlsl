@@ -117,7 +117,7 @@ void CSFpsOverlay(uint3 dtid : SV_DispatchThreadID)
             uint bit_pos = (5u - ly) * 4u + (3u - gx);
             if (((bits >> bit_pos) & 1u) != 0u)
             {
-                // Highlight "OFG" prefix in cyan, rest in crisp off-white
+                // Highlight "OFG" prefix in cyan, rest in off-white
                 float3 text_col = (char_idx < 3u) ? float3(0.45f, 0.85f, 1.0f) : float3(0.95f, 0.97f, 1.0f);
                 out_rgb = text_col;
             }

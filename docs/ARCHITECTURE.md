@@ -1,12 +1,12 @@
 # Architecture & Technical Design
 
-This document details the internal GPU pipeline, continuous-phase scheduling math, and safety invariants behind `open-framegen`.
+Internal pipeline, frame pacing math, and design constraints for `open-framegen`.
 
 ---
 
 ## 1. Core Design Invariants
 
-Every change in `open-framegen` preserves three strict invariants:
+Design constraints:
 
 1. **Zero Process Touch (Out-of-Process Capture & Overlay):**
    - Never opens a handle to the target game process (`OpenProcess`), reads/writes target memory, injects DLLs (`dxgi.dll`, `d3d11.dll`, `Detours`, `SetWindowsHookEx`), or loads kernel drivers.
@@ -55,6 +55,8 @@ flowchart LR
     PACER --> SC["Waitable Flip SwapChain /<br/>DirectComposition Overlay"]
 ```
 
+On Linux (`shaders/vulkan/*.comp`, `src/platform/linux/`) and macOS (`shaders/metal/open_framegen.metal`, `src/platform/macos/`), the same 5-pass compute pipeline runs natively on Vulkan 1.2 and Metal respectively, paired with OS-native capture (`XComposite`/`XGetImage` on Linux, `ScreenCaptureKit` on macOS) and `clock_nanosleep(TIMER_ABSTIME)` / `WakeSignal` pacing.
+
 ---
 
 ## 3. Shader Passes & Quality Presets
@@ -64,7 +66,7 @@ All passes share texture contracts so `NVOFA` and the three `HLSL` quality prese
 - **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level Rec.709 luma pyramid (`1/2`, `1/4`, `1/8`, `1/16`) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
 - **Pass 1A (`shaders/flow_pyramid.hlsl`):**
   - `Quality`: Coarse-to-fine `1/16 -> 1/8 -> 1/4` block matching (`5x5` dense patch, `5x5` search window, 8-neighbor half-texel + parabolic sub-pixel refinement) + `3x3` vector median filter.
-  - `Balanced` (default for UMA/iGPUs such as AMD Radeon 780M / ROG Ally & Intel Iris Xe): Full `5x5` search at `1/16` and `1/8`, followed by `CSFlowLevelBalanced` at `1/4` using a `13`-tap checkerboard `5x5` patch and `3x3` local search (~3-4x lower texture bandwidth at level 1 while preserving large-motion tracking).
+  - `Balanced` (default for UMA/iGPUs such as AMD Radeon 780M & Intel Iris Xe): Full `5x5` search at `1/16` and `1/8`, followed by `CSFlowLevelBalanced` at `1/4` using a `13`-tap checkerboard `5x5` patch and `3x3` local search (~3-4x lower texture bandwidth at level 1 while preserving large-motion tracking).
   - `Performance`: Terminates motion search at `1/8` resolution (`4x` fewer flow/disocclusion threads) and switches `Pass 4` to bilinear warping and `5x5` HUD dilation for low-TDP handhelds.
 - **Pass 1B (`src/gpu/nvof_backend.cpp`, `shaders/nvof_convert.hlsl`):** Uses `NV_OF_MODE_OPTICALFLOW` on a `4x4` grid (`S10.5` fixed-point) on supported NVIDIA GPUs (Turing `TU10x` and newer, excluding `TU117`). Probes `nvCreateOpticalFlowD3D11` and `NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES` directly so GTX 10-series and GTX 1650 GPUs fall back cleanly to HLSL.
 - **Pass 2 (`shaders/disocclusion.hlsl`):** Multi-span flow divergence and warp-asymmetry check producing directional occlusion weights `(c_prev, c_curr)`.
@@ -77,7 +79,7 @@ All passes share texture contracts so `NVOFA` and the three `HLSL` quality prese
 
 You cannot interpolate between `Frame N-1` and `Frame N` at phase `alpha in (0, 1)` before `Frame N` arrives from the game.
 
-Given rolling robust input period `T_in` and target output period `T_out = 1 / F_target` (`Delta_alpha = T_out / T_in`), a continuous virtual clock generates phases `alpha_k in (0, 1]` inside each input window:
+Given trimmed-mean input period `T_in` (interquartile mean over the last 15 frames) and target output period `T_out = 1 / F_target` (`Delta_alpha = T_out / T_in`), a continuous virtual clock generates phases `alpha_k in (0, 1]` inside each input window:
 
 | Mode | Multiplier | `T_out` | Phase Step `Delta_alpha` | Emitted Phases Per Input Window |
 | :--- | :--- | :--- | :--- | :--- |

@@ -89,7 +89,7 @@ bool parse_quality_preset(const std::string& mode, QualityPreset& out_quality);
 // Resolves effective ShaderParamsConfig from hud_strength ("standard", "strong", "off", "custom") and stored thresholds.
 ShaderParamsConfig resolve_shader_params(const std::string& hud_strength, const ShaderParamsConfig& stored);
 
-// Updates hud_strength ("standard"/"strong"/"off"/"custom") and stored shader_params cleanly.
+// Updates hud_strength ("standard"/"strong"/"off"/"custom") and stored shader_params.
 void apply_shader_params_to_settings(UserSettings& s, const ShaderParamsConfig& params);
 
 // Per-game kernel anti-cheat allowlist helpers (exact executable filenames only; no wildcards/paths).

@@ -21,6 +21,16 @@
       "gpu": "NVIDIA GeForce RTX 2080",
       "resolution": "2560x1440",
       "source_fps": 60
+    },
+    {
+      "gpu": "AMD Radeon 780M (Ryzen Z1 Extreme)",
+      "resolution": "1920x1080",
+      "source_fps": 60
+    },
+    {
+      "gpu": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+      "resolution": "1280x720",
+      "source_fps": 60
     }
   ]
 }

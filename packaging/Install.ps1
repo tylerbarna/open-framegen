@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $SrcGuiExe -PathType Leaf)) {
 }
 $Version = (Get-Item -LiteralPath $SrcGuiExe).VersionInfo.ProductVersion
 if (-not $Version) {
-    $Version = "0.2.2"
+    $Version = "0.2.3"
 }
 
 Write-Host "Installing OpenFrameGen v$Version to $InstallDir..."
@@ -51,6 +51,15 @@ if (Test-Path -LiteralPath $ProfileSrc -PathType Container) {
     New-Item -ItemType Directory -Force -Path $ProfileDst | Out-Null
     Get-ChildItem -LiteralPath $ProfileSrc -Filter "*.json" -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $ProfileDst -Force
+    }
+}
+
+$DocsSrc = Join-Path $SourceDir "docs"
+if (Test-Path -LiteralPath $DocsSrc -PathType Container) {
+    $DocsDst = Join-Path $InstallDir "docs"
+    New-Item -ItemType Directory -Force -Path $DocsDst | Out-Null
+    Get-ChildItem -LiteralPath $DocsSrc -Filter "*.md" -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $DocsDst -Force
     }
 }
 

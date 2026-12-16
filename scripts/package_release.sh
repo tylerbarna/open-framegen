@@ -41,6 +41,10 @@ if [[ -d "${REPO_ROOT}/profiles/community" ]]; then
     mkdir -p "${STAGE_DIR}/profiles/community"
     cp -f "${REPO_ROOT}/profiles/community/"*.json "${STAGE_DIR}/profiles/community/"
 fi
+if [[ -d "${REPO_ROOT}/docs" ]]; then
+    mkdir -p "${STAGE_DIR}/docs"
+    cp -f "${REPO_ROOT}/docs/"*.md "${STAGE_DIR}/docs/"
+fi
 cp -f "${REPO_ROOT}/README.md" "${STAGE_DIR}/README.md"
 cp -f "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE"
 if [[ -f "${REPO_ROOT}/CHANGELOG.md" ]]; then

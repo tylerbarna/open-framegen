@@ -154,7 +154,7 @@ LinuxCheckVerdict worst_verdict(LinuxCheckVerdict a, LinuxCheckVerdict b) {
 }
 
 // Minimal dynamic X11 / XRandR / XShape ABI surface loaded via dlopen("libX11.so.6")
-// so open-framegen runs cleanly on both X11/XWayland desktops and headless/pure-Wayland systems.
+// so open-framegen runs on both X11/XWayland desktops and headless/pure-Wayland systems.
 using XDisplay = void;
 using XWindow = unsigned long;
 using XAtom = unsigned long;

@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
     }
 
     if (self_test) {
-        // Verify Vulkan + Settings + Community Profiles + Pacer bootstrap cleanly even in headless CI
+        // Verify Vulkan + Settings + Community Profiles + Pacer initialize even in headless CI
         const auto settings = ofg::load_user_settings(ofg::default_settings_path());
         const auto comm = ofg::load_community_profiles(ofg::default_community_profiles_dir());
         (void)settings;

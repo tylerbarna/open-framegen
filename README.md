@@ -1,28 +1,28 @@
 # open-framegen
 
-An open-source (**MIT**), zero-injection real-time frame-generation utility (`60 -> 120 / 144 / 165 / 240 Hz`, arbitrary continuous-phase interpolation, `2x / 3x / 4x` multipliers) for **Windows 10 / 11 (Direct3D 11)**, **macOS (Apple Silicon Metal + ScreenCaptureKit)**, and **Linux (Vulkan 1.2 Compute + X11/XWayland)** borderless and windowed applications.
+`open-framegen` is an open-source (MIT) out-of-process frame generation utility for **Windows 10/11 (Direct3D 11)**, **macOS (Apple Silicon Metal + ScreenCaptureKit)**, and **Linux (Vulkan 1.2 + X11/XWayland)**. It targets borderless and windowed applications with `2x`, `3x`, `4x`, or custom continuous-phase refresh rates (`120`, `144`, `165`, `240 Hz`, or `Auto`).
 
-`open-framegen` runs completely outside the target game process: it captures compositor frames via `Windows.Graphics.Capture` / `IDXGIOutputDuplication` on Windows, `ScreenCaptureKit` (`IOSurface`) on macOS, or `X11`/`XWayland` on Linux, computes optical flow, forward-backward disocclusion masks, and static-HUD preservation strictly on GPU compute, and presents paced frames through a transparent click-through overlay.
+It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOutputDuplication` on Windows, `ScreenCaptureKit` on macOS, `XComposite`/`XGetImage` on Linux), runs optical flow, disocclusion masking, and static-HUD preservation on GPU compute, and presents paced frames in a transparent click-through overlay without injecting into the game process.
 
 > **Testing Status:**
-> - **Windows:** Validated on physical **NVIDIA GeForce RTX 2080** hardware (plus Microsoft `WARP` software rendering in CI). Other NVIDIA, AMD Radeon/APU, and Intel GPUs use the universal HLSL `cs_5_0` compute path and remain community-untested.
-> - **macOS:** Validated on **Apple M1 Pro** (macOS ARM64) with Metal Compute, ScreenCaptureKit, and Cocoa GUI.
-> - **Linux:** Validated using **Vulkan 1.2 Compute** via **Mesa Lavapipe** software Vulkan (`WSLg` XWayland capture/overlay + CI); physical Linux GPUs (`RADV`, `ANV`, NVIDIA proprietary) remain untested. Test reports, bug fixes, and community profiles are welcome.
+> - **Windows:** Tested on **NVIDIA GeForce RTX 2080** (`2560x1440`), **NVIDIA GeForce RTX 3050 Ti Laptop GPU + Intel Iris Xe Graphics** (Optimus hybrid, `2400x1600`, Windows 11), and **AMD Ryzen Z1 Extreme / Radeon 780M** (`1920x1080 @ 120 Hz` FreeSync, Windows 11), plus Microsoft `WARP` in CI. Other Windows GPUs use the HLSL `cs_5_0` compute path and have not been tested on hardware.
+> - **macOS:** Tested on **Apple M1 Pro** (macOS ARM64) with Metal Compute, ScreenCaptureKit, and Cocoa GUI.
+> - **Linux:** Tested with **Vulkan 1.2 Compute** on **Mesa Lavapipe** (`WSLg` XWayland and CI). Bare-metal Linux GPUs (`RADV`, `ANV`, proprietary NVIDIA) have not been tested yet; test reports and fixes are welcome.
 
 ---
 
 ## Key Features
 
-- **Zero Process Touch (Out-of-Process):** Never opens target process handles (`OpenProcess`), never reads/writes target memory, and never injects DLLs or kernel drivers. Executable matching uses read-only OS process table snapshots (`CreateToolhelp32Snapshot`).
-- **Broad GPU Support (NVIDIA, AMD, Intel):**
-  - **Universal HLSL `cs_5_0` Compute Pipeline** for AMD Radeon / RDNA APUs (ROG Ally, desktop RX series), Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
-  - **Optional NVIDIA `NVOFA` Hardware Acceleration** dynamically loads driver-resident `nvofapi64.dll` on supported RTX GPUs (`~0.035 ms` flow pass at `1440p` on RTX 2080).
-  - **Automatic GPU-Matched Quality Presets** (`Quality`, `Balanced`, `Performance`) + multi-GPU adapter selection for Optimus / hybrid laptops.
-- **Zero-Config Auto-Attach & Community Profiles:** Leave **Title Match** blank and enable **Auto-attach** to attach automatically to matching saved/community profiles, Windows-recognized games (`GameConfigStore`), or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
-- **Arbitrary Refresh Rates & VRR:** Smooth continuous-phase scheduling for `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, or `2x/3x/4x` multipliers, with optional **VRR Reflex Ceiling (`-3 Hz`)** and **`ALLOW_TEARING`** FreeSync / G-Sync support.
-- **Static-HUD Protection & Scene-Cut Guard:** 3-frame temporal stationarity detection keeps minimaps, health bars, and subtitles crisp while panning, and hard scene cuts fall back to bit-exact frame passthrough.
-- **Built-in Compatibility Check, Test Viewport & Updater:** Verify display/timer/GPU readiness, tune HUD/ghosting thresholds live against 2D/3D test scenes, and check or apply SHA-256-verified updates directly from GitHub Releases.
-- **Safety Guardrails Built In:** Global panic exit hotkey (`Ctrl+Shift+F12`), automatic overlay pause/hide on `Alt+Tab` or minimize, self-capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and a `3.0 s` render-stall dead-man watchdog.
+- **Out-of-process capture and overlay:** No `OpenProcess` calls, memory reads/writes, DLL injection, or kernel drivers. Executable matching reads OS process snapshots (`CreateToolhelp32Snapshot` on Windows).
+- **Multi-vendor GPU support:**
+  - Universal HLSL `cs_5_0` compute shaders on Windows for AMD Radeon / APUs, Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
+  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~0.035 ms` flow pass at `1440p` on RTX 2080).
+  - Automatic `Quality`, `Balanced`, and `Performance` presets based on GPU architecture and resolution, plus adapter selection for hybrid/Optimus laptops.
+- **Auto-attach and community profiles:** Leave **Title Match** blank with **Auto-attach** enabled to match saved/community profiles, Windows `GameConfigStore` titles, or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
+- **Continuous-phase pacing and VRR:** Supports `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, and arbitrary `1.1x-8.0x` multipliers, with `-3 Hz` VRR Reflex ceiling clamping and `ALLOW_TEARING` FreeSync / G-Sync support.
+- **Static-HUD masking and scene-cut passthrough:** 3-frame stationarity detection preserves minimaps, health bars, and subtitles while panning, and hard cuts pass source frames through unmodified.
+- **Built-in test scene, compatibility check, and updater:** Check timer/display/GPU readiness, tune HUD and ghosting thresholds live on 2D/3D test scenes, and pull SHA-256-verified updates from GitHub Releases.
+- **Safety controls:** Global panic hotkey (`Ctrl+Shift+F12`), automatic overlay pause/hide on `Alt+Tab` or minimize, self-capture exclusion (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone`), and a `3.0 s` render-stall watchdog.
 
 ---
 
@@ -33,24 +33,24 @@ An open-source (**MIT**), zero-injection real-time frame-generation utility (`60
 - **GPU:** Any Direct3D 11.0+ GPU (AMD, NVIDIA, or Intel)
 - **Runtime:** Zero external dependencies (release binaries statically link the MSVC runtime)
 
-**Option A — Windows Installer (`OpenFrameGen-v0.2.2-win64-Setup.exe`):**
-1. Download `OpenFrameGen-v0.2.2-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
+**Option A: Windows Installer (`OpenFrameGen-v0.2.3-win64-Setup.exe`)**
+1. Download `OpenFrameGen-v0.2.3-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
 2. Run the installer (installs per-user to `%LOCALAPPDATA%\Programs\OpenFrameGen` without requiring administrator privileges).
 3. Launch **OpenFrameGen** from the Start Menu.
 
-**Option B — Portable ZIP Archive (`open-framegen-v0.2.2-win64.zip`):**
-1. Download and extract `open-framegen-v0.2.2-win64.zip` to any folder.
+**Option B: Portable ZIP Archive (`open-framegen-v0.2.3-win64.zip`)**
+1. Download and extract `open-framegen-v0.2.3-win64.zip` to any folder.
 2. Run `OpenFrameGen.exe` directly for portable use, **or** run `Install.ps1` in PowerShell to install to `%LOCALAPPDATA%\Programs\OpenFrameGen`, add a Start Menu shortcut, and add `open-framegen.exe` to your user `PATH`:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install.ps1
    ```
    To uninstall later, run `Uninstall.ps1` in the install folder (or remove via **Windows Settings -> Installed apps**).
 
-### macOS (`open-framegen-v0.2.2-macos-arm64.tar.gz`)
+### macOS (`open-framegen-v0.2.3-macos-arm64.tar.gz`)
 - **Requirements:** Apple Silicon macOS with Metal + ScreenCaptureKit (grant **Screen & System Audio Recording** in System Settings when capturing windows) and `curl`/`tar` for updates.
 - Extract the archive and run `./OpenFrameGen` (Cocoa GUI) or `./open-framegen --check` (CLI). Settings live in `~/Library/Application Support/OpenFrameGen/settings.json`.
 
-### Linux (`open-framegen-v0.2.2-linux-x86_64.tar.gz`)
+### Linux (`open-framegen-v0.2.3-linux-x86_64.tar.gz`)
 - **Requirements:** Vulkan 1.2+ driver (`vulkan-icd-loader`), X11 or XWayland session (`libX11`, `libXext`, `libXrandr`, optional `libXcomposite` for offscreen window capture), and GTK3 (`libgtk-3-0`) for the desktop GUI (`open-framegen` CLI runs headless or without GTK3).
 - Extract the archive and run `./OpenFrameGen` (GTK3 GUI) or `./open-framegen --check` (CLI). Settings live in `$XDG_CONFIG_HOME/open-framegen/settings.json` (`~/.config/open-framegen/settings.json`).
 
@@ -110,16 +110,19 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 ## GPU & Handheld Compatibility
 
-> **Note:** Only **NVIDIA GeForce RTX 2080** (plus CI `WARP`) has been verified on physical hardware so far. Other entries below reflect implemented code paths awaiting community verification; please share test results via a [GPU Compatibility Report](.github/ISSUE_TEMPLATE/gpu_compatibility.md).
+> Untested entries below reflect implemented code paths; please share results via a [GPU Compatibility Report](.github/ISSUE_TEMPLATE/gpu_compatibility.md).
 
 | Hardware Class | Motion Engine | Default `Auto` Quality | Verification Status |
 | :--- | :--- | :--- | :--- |
 | **NVIDIA RTX 2080** (Turing) | `NVOFA` (hardware ASIC) | `Quality` | **Tested** (`2560x1440`, WGC & DXGI) |
+| **NVIDIA RTX 3050 Ti Laptop** (Ampere, Optimus hybrid) | `NVOFA` (hardware ASIC) | `Quality` | **Tested** (`1280x720` live WGC, `1080p` / `2400x1600` bench) |
+| **Intel Iris Xe** (hybrid laptop iGPU) | `HLSL Compute` | `Balanced` (`<=1080p`) / `Performance` (`>1080p`) | **Tested** (`1280x720` live WGC, `720p` / `1080p` bench; Intel Arc dGPU untested) |
+| **AMD Ryzen Z1 Extreme / Radeon 780M** | `HLSL Compute` | `Balanced` (`<=1080p`) / `Performance` (`>1080p`) | **Tested** (`1920x1080 @ 120 Hz` FreeSync, WGC & DXGI) |
 | **NVIDIA RTX 20 / 30 / 40 / 50** (other models) | `NVOFA` (hardware ASIC) | `Quality` | Untested (community reports welcome) |
 | **NVIDIA GTX 10-series & GTX 1650 (`TU117`)** | `HLSL Compute` | `Quality` | Untested (NVOFA fallback probed via `nvCreateOpticalFlowD3D11`) |
 | **AMD Radeon RX 5000 / 6000 / 7000 / 9000** | `HLSL Compute` | `Quality` | Untested (community reports welcome) |
-| **AMD RDNA3 / RDNA2 APUs (ROG Ally, 780M, Steam Deck Windows)** | `HLSL Compute` | `Balanced` (`1080p`) / `Performance` (`>1080p`) | Untested (UMA heuristic implemented) |
-| **Intel Arc & Iris Xe** | `HLSL Compute` | `Balanced` (iGPU) / `Quality` (Arc dGPU) | Untested (hybrid `IDXGIFactory6` preference implemented) |
+| **Other AMD RDNA3 / RDNA2 Handhelds (ROG Ally, Legion Go, Nitro Blaze, Ayaneo, GPD, Steam Deck Windows)** | `HLSL Compute` | `Balanced` (`<=1080p`) / `Performance` (`>1080p`) | Untested (same UMA heuristic; see [Handheld Guide](docs/HANDHELDS.md)) |
+| **Intel Arc (dGPU & Core Ultra / MSI Claw)** | `HLSL Compute` | `Balanced` (iGPU) / `Quality` (Arc dGPU) | Untested (hybrid `IDXGIFactory6` preference implemented) |
 
 ### Measured `2560x1440` (`60 -> 144 Hz`) Cycle Timings (`ofg-bench.exe`, NVIDIA RTX 2080)
 
@@ -130,10 +133,41 @@ Run `open-framegen.exe --help` for the complete list of flags.
 | `HLSL` (`Balanced`) | `1.042 ms` | `0.270 ms` | `1.968 ms` (`2.890 ms`) |
 | `HLSL` (`Performance`) | `0.543 ms` | `0.154 ms` | `1.197 ms` (`1.360 ms`) |
 
-### Tips for Windows Handhelds & iGPUs
-- Set the game to **Borderless Windowed** at `900p` or `1080p` and cap the game to **`40 FPS`** (with **Target Rate** `3x` or `120`) or **`60 FPS`** (`2x` / `120`).
-- Enable **VRR Reflex Ceiling (-3 Hz)** + **Allow Tearing** to stay inside the panel's FreeSync window (`117 Hz` on a `120 Hz` display).
-- Try **Quality: `Balanced`** on higher TDP modes or **`Performance`** on `15W` battery mode to reduce shader bandwidth.
+### Measured `1080p` / `2400x1600` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, RTX 3050 Ti Laptop & Intel Iris Xe)
+
+| Adapter | Resolution | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `RTX 3050 Ti Laptop` | `1920x1080` | `NVOFA` (`Quality`) | `0.665 ms` | `0.333 ms` | `1.465 ms` (`3.062 ms`) |
+| `RTX 3050 Ti Laptop` | `1920x1080` | `HLSL` (`Quality`) | `3.125 ms` | `0.323 ms` | `3.845 ms` (`5.195 ms`) |
+| `RTX 3050 Ti Laptop` | `1920x1080` | `HLSL` (`Balanced`) | `1.862 ms` | `0.398 ms` | `2.697 ms` (`3.906 ms`) |
+| `RTX 3050 Ti Laptop` | `1920x1080` | `HLSL` (`Performance`) | `0.714 ms` | `0.153 ms` | `1.234 ms` (`2.009 ms`) |
+| `RTX 3050 Ti Laptop` | `2400x1600` | `NVOFA` (`Quality`) | `0.784 ms` | `0.583 ms` | `2.537 ms` (`3.143 ms`) |
+| `RTX 3050 Ti Laptop` | `2400x1600` | `HLSL` (`Balanced`) | `2.660 ms` | `0.586 ms` | `3.921 ms` (`4.997 ms`) |
+| `RTX 3050 Ti Laptop` | `2400x1600` | `HLSL` (`Performance`) | `1.667 ms` | `0.321 ms` | `2.688 ms` (`3.387 ms`) |
+| `Intel Iris Xe` | `1920x1080` | `HLSL` (`Balanced`) | `2.655 ms` | `0.737 ms` | `4.287 ms` (`4.460 ms`) |
+| `Intel Iris Xe` | `1920x1080` | `HLSL` (`Performance`) | `1.306 ms` | `0.344 ms` | `2.445 ms` (`2.573 ms`) |
+| `Intel Iris Xe` | `1280x720` | `HLSL` (`Performance`) | `0.651 ms` | `0.149 ms` | `1.156 ms` (`1.233 ms`) |
+
+### Measured `1080p` / `900p` / `720p` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, AMD Radeon 780M)
+
+| Resolution | Preset | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
+| :--- | :--- | :--- | :--- | :--- |
+| `1920x1080` | `HLSL` (`Quality`) | `3.336 ms` | `0.439 ms` | `4.727 ms` (`8.587 ms`) |
+| `1920x1080` | `HLSL` (`Balanced`, `Auto`) | `2.084 ms` | `0.525 ms` | `3.587 ms` (`5.675 ms`) |
+| `1920x1080` | `HLSL` (`Performance`) | `1.396 ms` | `0.413 ms` | `2.780 ms` (`3.343 ms`) |
+| `1600x900` | `HLSL` (`Balanced`) | `1.838 ms` | `0.420 ms` | `2.957 ms` (`4.113 ms`) |
+| `1280x720` | `HLSL` (`Performance`) | `0.912 ms` | `0.221 ms` | `1.596 ms` (`1.631 ms`) |
+
+### Handheld Gaming PCs, AFMF Comparison & Laptops
+
+See the [**Handheld Gaming PCs & Laptops Guide**](docs/HANDHELDS.md) for device coverage (**ASUS ROG Ally / Ally X / Xbox Ally**, **Lenovo Legion Go / Go S / Go 2**, **MSI Claw / Claw 8 AI+**, **Acer Nitro Blaze**, **Steam Deck**, **Ayaneo**, **GPD**, **OneXPlayer**, **Zotac Zone**) and power/latency notes:
+
+- **Handheld Setup:** Run games in **Borderless Windowed** at `720p` or `900p` (or `1080p` with `Performance`) and cap at **`40 FPS`** (`3x` / `120 Hz`) or **`60 FPS`** (`2x` / `120 Hz`) with **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**. Leave `--profile-gpu` off during gameplay on UMA APUs to avoid timestamp-readback stalls.
+- **vs. AMD Fluid Motion Frames (AFMF 2 / 2.1):**
+  - **Do not run AFMF and `open-framegen` together** (disable AFMF/HYPR-RX in Adrenalin for any game using `open-framegen`). Double interpolation compounds artifacts, causes erratic cadence when AFMF toggles off during fast camera sweeps, wastes shared UMA bandwidth, and stacks latency.
+  - **AFMF 2 / 2.1** is usually the better fit on AMD RDNA2/RDNA3 Windows handhelds for standard `2x` play due to lower driver-level latency (with Anti-Lag) and lower TDP overhead.
+  - **`open-framegen`** is useful for `3x`/`4x` or fractional refresh rates (`40 -> 120 Hz`, `60 -> 144 Hz`), windowed apps or emulators where AFMF does not engage, continuous interpolation without fast-pan drop-outs, tunable static-HUD masking, or non-AMD GPUs (Intel Core Ultra / MSI Claw, NVIDIA, macOS, Linux).
+- **Laptops & Battery:** On battery-powered laptops and handhelds, continuous GPU compute and `120+ Hz` overlay presentation raise SoC power draw, shorten battery runtime, and share TDP and memory bandwidth with the game. Use `720p`/`900p` and **`Performance`** when unplugged.
 
 ---
 
@@ -187,6 +221,7 @@ bash scripts/package_macos.sh --build-dir build-macos --out-dir dist
 
 ## Documentation & Roadmap
 
+- [**Handheld Gaming PCs & Laptops Guide**](docs/HANDHELDS.md): Supported handhelds, AMD Radeon 780M benchmarks, AFMF 2 comparison, and battery/TDP notes.
 - [**Architecture & Pipeline Design**](docs/ARCHITECTURE.md): VRAM ring buffer, HLSL/NVOFA contracts, disocclusion, static-HUD masking, and continuous-phase pacer math.
 - [**Community Profiles Guide**](profiles/README.md): JSON schema and Pull Request submission guide.
 - [**Linux Architecture & Wayland Roadmap**](docs/LINUX_ROADMAP.md): Current Vulkan 1.2 + X11/XWayland implementation and planned pure-Wayland Portal/PipeWire/`wlr-layer-shell` path.
@@ -196,7 +231,7 @@ bash scripts/package_macos.sh --build-dir build-macos --out-dir dist
 ## Anti-Cheat Compatibility & Disclaimer
 
 ### Kernel Anti-Cheat & Competitive Multiplayer Games
-Although `open-framegen` operates entirely out-of-process (`Windows.Graphics.Capture` / `IDXGIOutputDuplication`) without `OpenProcess`, memory modification, or DLL injection, **kernel-level anti-cheat drivers operate at the OS level and can still flag, block, or penalize unsigned topmost transparent overlays (`WS_EX_TOPMOST | WS_EX_TRANSPARENT`) and continuous screen capture**. Furthermore, generated frames add display latency and can be prohibited under competitive fair-play rules.
+Although `open-framegen` operates entirely out-of-process (`Windows.Graphics.Capture` / `IDXGIOutputDuplication`) without `OpenProcess`, memory modification, or DLL injection, **kernel-level anti-cheat drivers operate at the OS level and can still flag, block, or penalize unsigned topmost transparent overlays (`WS_EX_TOPMOST | WS_EX_TRANSPARENT`) and continuous screen capture**. Generated frames also add display latency and may violate competitive fair-play rules.
 
 **By default, `open-framegen` refuses to attach to games detected as using kernel anti-cheat** (both manually and via **Auto-attach**). This includes known protected titles as well as games whose install folders or active session helpers indicate:
 - **Riot Vanguard** (*Valorant*, *League of Legends*)
@@ -208,7 +243,7 @@ Although `open-framegen` operates entirely out-of-process (`Windows.Graphics.Cap
 - **Zakynthos** (*PUBG: Battlegrounds*)
 - **nProtect GameGuard** / **Anti-Cheat Expert (ACE)** / **HoYoProtect** (*Genshin Impact*, *Honkai: Star Rail*, *Zenless Zone Zero*)
 
-We advise **against** enabling frame generation for protected multiplayer titles. If you choose to override this safeguard anyway, you must explicitly open **Settings...**, add the specific game executable to the **per-game kernel anti-cheat allowlist**, and acknowledge the risk warning (or pass `--allow-anticheat` on the CLI for a single run). Review each game's Terms of Service before doing so.
+Using frame generation on protected multiplayer titles is not recommended. If you choose to override this block anyway, open **Settings...**, add the specific game executable to the **per-game kernel anti-cheat allowlist**, and acknowledge the risk warning (or pass `--allow-anticheat` on the CLI for a single run). Check each game's Terms of Service first.
 
 ### Disclaimer (Use at Your Own Risk)
 `open-framegen` is provided **"as is"**, without warranty of any kind, express or implied, as set forth in the [MIT License](LICENSE). **You use this software solely at your own risk.** The authors, maintainers, and contributors assume no responsibility or liability for any hardware, GPU, display, driver, or system issues or damage, data loss, Terms of Service violations, or account restrictions, suspensions, or bans resulting from your use of `open-framegen`.

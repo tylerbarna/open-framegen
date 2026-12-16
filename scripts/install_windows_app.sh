@@ -10,6 +10,7 @@ resolve_win_dir() {
     fi
 }
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP_DIR="$(resolve_win_dir TEMP)"
 LOCALAPPDATA_DIR="$(resolve_win_dir LOCALAPPDATA)"
 APPDATA_DIR="$(resolve_win_dir APPDATA)"
@@ -36,6 +37,15 @@ cp -f "${BUILD_DIR}/shaders/"*.hlsli "${INSTALL_DIR}/shaders/"
 if [[ -d "${BUILD_DIR}/profiles/community" ]]; then
     mkdir -p "${INSTALL_DIR}/profiles/community"
     cp -f "${BUILD_DIR}/profiles/community/"*.json "${INSTALL_DIR}/profiles/community/"
+fi
+if [[ -d "${REPO_ROOT}/docs" ]]; then
+    mkdir -p "${INSTALL_DIR}/docs"
+    cp -f "${REPO_ROOT}/docs/"*.md "${INSTALL_DIR}/docs/"
+fi
+cp -f "${REPO_ROOT}/README.md" "${INSTALL_DIR}/README.md"
+cp -f "${REPO_ROOT}/LICENSE" "${INSTALL_DIR}/LICENSE"
+if [[ -f "${REPO_ROOT}/CHANGELOG.md" ]]; then
+    cp -f "${REPO_ROOT}/CHANGELOG.md" "${INSTALL_DIR}/CHANGELOG.md"
 fi
 
 VBS_WSL="/tmp/ofg_create_lnk_$$.vbs"

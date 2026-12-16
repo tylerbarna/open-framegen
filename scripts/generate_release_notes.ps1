@@ -95,7 +95,7 @@ try {
     if ($PreviousTag) {
         $lines += "Changes since **$PreviousTag**:"
     } else {
-        $lines += "Initial release notes generated from repository history:"
+        $lines += "Changes in ${TagName}:"
     }
     $lines += ""
 
@@ -126,9 +126,9 @@ try {
     }
 
     $lines += "### Platform & Hardware Testing Status"
-    $lines += "- **Windows:** Validated on real hardware with an **NVIDIA GeForce RTX 2080** (D3D11 + NVOF/HLSL) and Microsoft WARP software rendering in CI. Other Windows GPUs (AMD Radeon/APU, Intel Arc/Iris Xe) use the universal HLSL compute pipeline and remain community-untested."
-    $lines += "- **macOS:** Validated on Apple Silicon (**Apple M1 Pro**, macOS) with Metal Compute, ScreenCaptureKit, and Cocoa GUI."
-    $lines += "- **Linux:** Validated with **Vulkan 1.2 Compute** via **Mesa Lavapipe** software Vulkan and **X11/XWayland** window capture/overlay; physical Linux hardware GPUs (NVIDIA proprietary, AMD RADV, Intel ANV) remain untested."
+    $lines += "- **Windows:** Tested on **NVIDIA GeForce RTX 2080** (D3D11 + NVOF/HLSL), **NVIDIA GeForce RTX 3050 Ti Laptop GPU + Intel Iris Xe Graphics** (hybrid Optimus, NVOF/HLSL, Windows 11), and **AMD Ryzen Z1 Extreme / Radeon 780M** (1920x1080 @ 120 Hz FreeSync, HLSL compute, Windows 11), plus Microsoft WARP in CI. Other Windows GPUs use the HLSL compute path and remain untested on physical hardware."
+    $lines += "- **macOS:** Tested on **Apple M1 Pro** with Metal Compute, ScreenCaptureKit, and Cocoa GUI."
+    $lines += "- **Linux:** Tested with **Vulkan 1.2 Compute** via **Mesa Lavapipe** and **X11/XWayland** capture/overlay; physical Linux GPUs (NVIDIA proprietary, AMD RADV, Intel ANV) have not been tested yet."
     $lines += ""
 
     if ($Contributors.Count -gt 0) {

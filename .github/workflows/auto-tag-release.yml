@@ -82,7 +82,7 @@ jobs:
           git push -u origin $branch
 
           $ciNote = if ($env:HAS_RELEASE_PAT -eq 'true') {
-            "Opened with ``RELEASE_PAT`` so required ``Windows CI`` checks trigger automatically."
+            "Opened with ``RELEASE_PAT`` so required ``build-and-test`` checks trigger automatically."
           } else {
             "**Branch Protection Note:** Opened with ``GITHUB_TOKEN``, which does not trigger ``on: pull_request`` CI checks. Either configure a ``RELEASE_PAT`` secret, push an empty commit to ``$branch`` (``git commit --allow-empty -m 'Trigger CI' && git push``), or merge a normal version-bump PR and dispatch this workflow with ``tag_current``."
           }

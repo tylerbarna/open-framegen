@@ -6,9 +6,9 @@ labels: bug
 ---
 
 ## Environment
-- **OpenFrameGen Version:** (e.g. v0.2.0)
-- **Windows Version / Build:** (e.g. Windows 11 24H2)
-- **GPU & Driver Version:** (attach output of `open-framegen.exe --probe`)
+- **OpenFrameGen Version:** (e.g. v0.2.3)
+- **OS & Version:** (e.g. Windows 11 24H2, macOS 15, Ubuntu 24.04)
+- **GPU & Driver Version:** (attach output of `open-framegen --probe`)
 - **Display / Refresh Rate / VRR:** (e.g. 1440p 144 Hz FreeSync)
 
 ## Target Game / Application

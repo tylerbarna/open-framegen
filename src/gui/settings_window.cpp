@@ -598,7 +598,7 @@ struct SettingsWindow::Impl {
         constexpr int kBtnConfirm = 101;
         constexpr int kBtnCancel = 102;
         TASKDIALOG_BUTTON buttons[2]{
-            {kBtnConfirm, L"I Understand the Risks \u2014 Allow This Game"},
+            {kBtnConfirm, L"I Understand the Risks - Allow This Game"},
             {kBtnCancel, L"Keep Blocked (Recommended)"},
         };
 

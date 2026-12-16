@@ -66,13 +66,33 @@ int main(int argc, char** argv) {
     SetDllDirectoryW(L"");
     double seconds = 3.5;
     double fps = 60.0;
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--seconds" && i + 1 < argc) {
-            seconds = std::stod(argv[++i]);
-        } else if (arg == "--fps" && i + 1 < argc) {
-            fps = std::max(1.0, std::stod(argv[++i]));
+    int width = 320;
+    int height = 240;
+    int pos_x = 48;
+    int pos_y = 48;
+    try {
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--width PX] [--height PX] [--x PX] [--y PX]\n";
+                return 0;
+            } else if (arg == "--seconds" && i + 1 < argc) {
+                seconds = std::max(0.1, std::stod(argv[++i]));
+            } else if (arg == "--fps" && i + 1 < argc) {
+                fps = std::max(1.0, std::stod(argv[++i]));
+            } else if (arg == "--width" && i + 1 < argc) {
+                width = std::max(64, std::stoi(argv[++i]));
+            } else if (arg == "--height" && i + 1 < argc) {
+                height = std::max(64, std::stoi(argv[++i]));
+            } else if (arg == "--x" && i + 1 < argc) {
+                pos_x = std::stoi(argv[++i]);
+            } else if (arg == "--y" && i + 1 < argc) {
+                pos_y = std::stoi(argv[++i]);
+            }
         }
+    } catch (const std::exception& ex) {
+        std::cerr << "Invalid argument: " << ex.what() << "\n";
+        return 1;
     }
 
     WNDCLASSEXW wc{};
@@ -82,15 +102,15 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"OfgTestTargetClass";
     RegisterClassExW(&wc);
 
-    constexpr int kWidth = 320;
-    constexpr int kHeight = 240;
+    const int kWidth = width;
+    const int kHeight = height;
 
     HWND hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         wc.lpszClassName,
         L"ofg-test-target-window",
         WS_POPUP,
-        48, 48, kWidth, kHeight,
+        pos_x, pos_y, kWidth, kHeight,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
         std::cerr << "CreateWindowExW failed\n";
@@ -182,8 +202,9 @@ int main(int argc, char** argv) {
         ctx1->ClearRenderTargetView(rtv.Get(), bg);
 
         // Moving bright bar at 6 px/frame
-        LONG bx = (frame * 6) % (kWidth - 32);
-        D3D11_RECT bar{bx, 60, bx + 32, 180};
+        const int bar_w = std::max(32, kWidth / 10);
+        LONG bx = (frame * 6) % std::max(1, kWidth - bar_w);
+        D3D11_RECT bar{bx, kHeight / 4, bx + bar_w, (kHeight * 3) / 4};
         const float bar_col[4] = {0.95f, 0.45f, 0.15f, 1.0f};
         ctx1->ClearView(rtv.Get(), bar_col, &bar, 1);
 
