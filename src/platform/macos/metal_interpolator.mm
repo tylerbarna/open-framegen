@@ -285,6 +285,7 @@ struct MetalFrameInterpolator::Impl {
     id<MTLTexture> occ_conf_8 = nil;
     id<MTLTexture> hud_seed = nil;
     id<MTLTexture> hud_mask = nil;
+    id<MTLTexture> hud_edges = nil;  // running average of luma gradients, packed into 32 bits
     id<MTLTexture> dummy_flow = nil;
     id<MTLBuffer> cut_flag_buf = nil;
     MTLPixelFormat input_fmt = MTLPixelFormatRGBA8Unorm;
@@ -445,6 +446,7 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         impl_->flow_final_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_seed = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->hud_edges = impl_->make_tex(width, height, MTLPixelFormatR32Uint, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_mask = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 
         active_backend_ = BackendKind::Metal;
@@ -626,12 +628,15 @@ void MetalFrameInterpolator::push_frame(void* input_mtl_texture) {
         auto encode_hud = [&](id<MTLCommandBuffer> cmd) {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             id<MTLTexture> prev2 = (frame_count_ >= 3) ? impl_->ring[0] : impl_->ring[1];
-            FrameParamsCB cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, 0u, 0.5f, cfg_, active_quality_);
+            // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
+            const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u));
+            FrameParamsCB cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, frames, 0.5f, cfg_, active_quality_);
             [enc setTexture:prev2 atIndex:0];
             [enc setTexture:impl_->ring[1] atIndex:1];
             [enc setTexture:impl_->ring[2] atIndex:2];
             [enc setTexture:active_flow_out atIndex:3];
             [enc setTexture:impl_->hud_seed atIndex:4];
+            [enc setTexture:impl_->hud_edges atIndex:5];
             [enc setBytes:&cb length:sizeof(cb) atIndex:0];
             dispatch_2d(enc, impl_->pso_hud_mask, width_, height_);
 

@@ -48,6 +48,40 @@ std::vector<uint8_t> make_pan_with_hud(uint32_t w, uint32_t h, float shift_x, fl
     return buf;
 }
 
+// Busy, high-contrast scenery sliding past, with or without a faint see-through panel outline on top.
+std::vector<uint8_t> make_busy_pan(uint32_t w, uint32_t h, uint32_t shift, bool with_outline) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u, 255);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t v = ((x + 4096u - shift) / 4u) * 374761393u + (y / 4u) * 668265263u;
+            v = (v ^ (v >> 13)) * 1274126177u;
+            v ^= v >> 16;
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4u;
+            for (uint32_t c = 0; c < 3u; ++c) {
+                uint32_t value = 20u + ((v >> (8u * c)) & 255u) * 150u / 255u;
+                if (with_outline && in_glass_outline(x, y)) value = (value * 55u + 255u * 45u) / 100u;
+                buf[i + c] = static_cast<uint8_t>(value);
+            }
+        }
+    }
+    return buf;
+}
+
+// Share of the outline that the HUD mask covers, in percent.
+template <typename Session>
+double outline_coverage(Session& gpu, uint32_t w, uint32_t h) {
+    const auto mask = gpu.interp.download_hud_mask_r8();
+    uint32_t total = 0, covered = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            if (!in_glass_outline(x, y)) continue;
+            ++total;
+            if (mask[static_cast<size_t>(y) * w + x] > 127) ++covered;
+        }
+    }
+    return 100.0 * covered / total;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -126,6 +160,30 @@ int main(int argc, char** argv) {
     std::cout << "See-through outline kept: " << kept_pct << "%\n";
     if (kept_pct < 90.0) {
         std::cerr << "FAIL: See-through HUD outline was dragged along with the background\n";
+        return 1;
+    }
+
+    // Over busy scenery three frames are not enough to tell HUD from clutter. The edge memory needs a few more, and
+    // must let go as soon as the HUD is gone.
+    ofg_test::GpuTestSession busy(force_warp, ofg::BackendKind::Hlsl, ofg::QualityPreset::Quality);
+    busy.initialize(W, H);
+    auto tex = busy.create_input(W, H);
+    constexpr uint32_t kFrames = 16;
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        busy.upload_rgba8(tex, make_busy_pan(W, H, 7u * i, true), W, H);
+        busy.push_frame(tex);
+    }
+    const double held_pct = outline_coverage(busy, W, H);
+    busy.upload_rgba8(tex, make_busy_pan(W, H, 7u * kFrames, false), W, H);
+    busy.push_frame(tex);
+    const double stale_pct = outline_coverage(busy, W, H);
+    std::cout << "Faint outline over busy scenery: " << held_pct << "% masked, " << stale_pct << "% one frame after it is gone\n";
+    if (held_pct < 60.0) {  // about 75 with the edge memory, 41 without
+        std::cerr << "FAIL: Faint HUD over busy scenery was not recognised\n";
+        return 1;
+    }
+    if (stale_pct > 10.0) {
+        std::cerr << "FAIL: The HUD mask kept covering a HUD that had disappeared\n";
         return 1;
     }
 

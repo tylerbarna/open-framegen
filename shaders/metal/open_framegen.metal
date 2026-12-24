@@ -800,12 +800,50 @@ inline bool IsSeeThroughHudEdge(
     return dot(d0, d0) <= max_d2;
 }
 
+constant float kEdgeMemoryRate = 0.08f;   // running average over about 12 frames
+constant float kEdgeMemorySteady = 0.90f; // averaged edge against typical edge strength: 1 = fixed, ~0.2 = clutter
+constant float kEdgeMemoryMin = 0.20f;    // of hud_edge_thresh
+constant float kEdgeMemoryMargin = 0.03f; // colour difference by which standing still must beat moving along
+constant float kEdgeMemoryMatch = 0.6f;   // the current edge must still hold this much of the average
+
+// Average gradient (11 bits per axis) and average gradient length (10 bits).
+inline uint PackEdges(float3 e) {
+    uint x = uint(round(saturate(e.x * 0.5f + 0.5f) * 2046.0f));
+    uint y = uint(round(saturate(e.y * 0.5f + 0.5f) * 2046.0f));
+    return x | (y << 11) | (uint(round(saturate(e.z / 1.4143f) * 1023.0f)) << 22);
+}
+
+inline float3 UnpackEdges(uint p) {
+    return float3(float2(float(p & 2047u), float((p >> 11) & 2047u)) / 1023.0f - 1.0f, float(p >> 22) * (1.4143f / 1023.0f));
+}
+
+// Averages the luma gradient over many frames. HUD edges stay put and add up; scenery moving behind them cancels out.
+// So HUD too faint or too busy for the three-frame test still shows. A pixel counts only while its current edge
+// agrees with the average, so a HUD that changes or disappears is let go at once.
+inline bool UpdateEdgeMemory(texture2d<float, access::sample> FCurrTex, texture2d<uint, access::read_write> EdgeMemory, int2 px,
+    constant FrameParams& params) {
+    uint frames = params.pyramid_level;  // counted from the start, capped at 255
+    float2 g = LumaGrad(FCurrTex, px, params.full_size);
+    float3 e = float3(g, length(g));
+    if (frames > 2u)
+        e = mix(UnpackEdges(EdgeMemory.read(uint2(px)).r), e, max(kEdgeMemoryRate, 1.0f / float(frames)));
+    EdgeMemory.write(uint4(PackEdges(e)), uint2(px));
+
+    float len2 = dot(e.xy, e.xy);
+    float min_len = kEdgeMemoryMin * params.hud_edge_thresh;
+    return frames >= 6u
+        && len2 > min_len * min_len
+        && len2 > kEdgeMemorySteady * kEdgeMemorySteady * e.z * e.z
+        && dot(g, e.xy) > kEdgeMemoryMatch * len2;
+}
+
 kernel void CSHudMask(
     texture2d<float, access::sample> FPrev2Tex [[texture(0)]],
     texture2d<float, access::sample> FPrev1Tex [[texture(1)]],
     texture2d<float, access::sample> FCurrTex [[texture(2)]],
     texture2d<float, access::sample> FlowQtrTex [[texture(3)]],
     texture2d<float, access::write> OutHudMask [[texture(4)]],
+    texture2d<uint, access::read_write> EdgeMemory [[texture(5)]],
     constant FrameParams& params [[buffer(0)]],
     uint2 dtid [[thread_position_in_grid]])
 {
@@ -815,8 +853,12 @@ kernel void CSHudMask(
     int2 px = int2(dtid);
     float3 c2_rgb;
     bool see_through = false;
+    bool only_remembered = false;
+    bool remembered = params.quality_mode < 2u && UpdateEdgeMemory(FCurrTex, EdgeMemory, px, params);
     if (!IsTemporallyStatic(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_diff_thresh, c2_rgb)) {
         see_through = params.quality_mode < 2u && IsSeeThroughHudEdge(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_edge_thresh);
+        only_remembered = remembered && !see_through;
+        see_through = see_through || remembered;
         if (!see_through) {
             OutHudMask.write(float4(0.0f), dtid);
             return;
@@ -861,6 +903,17 @@ kernel void CSHudMask(
 
     float2 v_loc = FlowQtrTex.sample(kLinearClamp, uv, level(0.0f)).xy;
     float v_loc_len = length(v_loc);
+
+    // A straight scenery edge sliding along itself also looks fixed to the edge memory. Keep only pixels that
+    // standing still explains better than moving with the scenery does.
+    if (only_remembered && v_loc_len > 0.5f) {
+        float3 moved = FPrev1Tex.sample(kLinearClamp, (pos - v_loc) * inv_full, level(0.0f)).rgb;
+        float still_err = MaxChannelDiff(c2_rgb, FPrev1Tex.read(uint2(px)).rgb);
+        if (MaxChannelDiff(c2_rgb, moved) < still_err + kEdgeMemoryMargin) {
+            OutHudMask.write(float4(0.0f), dtid);
+            return;
+        }
+    }
     if (v_loc_len > 1.25f && grad_len > 1e-4f) {
         float2 g_dir = float2(gx, gy) / grad_len;
         float2 v_dir = v_loc / v_loc_len;
