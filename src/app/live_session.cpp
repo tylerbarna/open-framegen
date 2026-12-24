@@ -819,6 +819,11 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
             }
             stats.exit_reason = kExitDeviceLost;
         }
+        // A session can post WM_QUIT more than once while ending. A leftover would end the next attempt, or the next
+        // session on this thread, at once.
+        MSG leftover{};
+        while (PeekMessageW(&leftover, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+        }
         add_earlier_attempt(stats, earlier);
         stats.device_recoveries = recoveries;
 
@@ -830,11 +835,6 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         earlier = stats;
         attempt.simulate_device_loss_after_s = 0.0;
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        // Session teardown can post WM_QUIT more than once; a leftover would end the next attempt at once.
-        MSG leftover{};
-        while (PeekMessageW(&leftover, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
-        }
-
         if (!IsWindow(opts.target_hwnd)) {
             stats.exit_reason = "target_window_closed";
             return stats;

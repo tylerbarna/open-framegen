@@ -329,6 +329,9 @@ int main(int argc, char** argv) {
         lopts.simulate_device_loss_after_s = 0.6;
         const auto recovered = ofg::run_live_session(lopts, &ctrl);
         vp.stop();
+        // A driver reset is timing-dependent, so say what happened when this fails.
+        std::cout << "Device loss: " << recovered.device_recoveries << " rebuilds, " << recovered.presented_frames
+                  << " frames against " << stats.presented_frames << " without, ended by " << recovered.exit_reason << "\n";
         ASSERT_TRUE(recovered.device_recoveries == 1, "session rebuilt once after device loss");
         ASSERT_TRUE(recovered.exit_reason == "max_seconds_elapsed", "recovered session ran to its time limit");
         ASSERT_TRUE(recovered.presented_frames > stats.presented_frames, "recovered session kept presenting");
