@@ -26,7 +26,7 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | :--- | :--- |
 | Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
 | Shader flow, the largest pass without NVIDIA hardware | Open |
-| Static-HUD pass, about 0.2 ms at 1440p | Open |
+| Static-HUD pass at 1440p | Done: 0.242 -> 0.215 ms, and 0.225 -> 0.150 ms in Performance, with identical output |
 
 ## 3. A small neural network (research)
 

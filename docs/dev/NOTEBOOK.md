@@ -134,3 +134,13 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - Packed into one R32_UINT texture updated in place: same scores as RGBA16F, 15 MB instead of 59 MB at 1440p, HUD pass 0.279 -> 0.242 ms (0.203 without memory).
 - `--eval-scenes` pushes too few frames for the memory to switch on, so it says nothing about it. `test_hud_mask` has a 16-frame case: 75% of the outline masked with memory, 41% without, 4% left one frame after the HUD is gone.
 - An earlier prototype's HUD memory (an average of the finished mask) gained only 0.09 dB: it can't remember what was never detected.
+
+### 2026-12-24: cheaper HUD pass
+
+- Split at 1440p before the change (RTX 2080, NVOFA Quality, 0.242 ms): leaving out the seed search saved 0.13 ms, the edge memory 0.04 and the dilation 0.04.
+- **`quality_mode < 2u && UpdateEdgeMemory(px)` does not skip anything.** HLSL runs both sides of `&&`, even with a constant `false` on the left if the right side writes to a texture. Performance paid for the memory and the see-through check without using them. Use an `if`.
+- `[branch]` around those checks fixed Performance (0.145 ms) but made Quality slower (0.242 -> 0.289 ms). Two copies chosen at the top give both presets their fast version.
+- Dilation: a flag per 16x16 tile skips tiles without a seed, about 0.025 ms.
+- No gain: sharing the neighbour reads, a luma tile in shared memory (0.254 / 0.174 ms), dilation with `Gather` (0.258 / 0.131; the best for Performance, worse for Quality).
+- Result: 0.215 ms, 0.221 with shader flow, 0.150 in Performance. Per-frame scores are identical on 3 clips in all 4 modes.
+- The same `&&` pattern in `CSResolveNvOfMidpoint` costs nothing measurable. Left alone.

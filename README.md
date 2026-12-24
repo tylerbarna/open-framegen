@@ -128,10 +128,10 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
 | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.84 ms` | `0.27 ms` | `2.70 ms` (`4.06 ms`) |
-| `HLSL` (`Quality`) | `1.15 ms` | `0.31 ms` | `2.12 ms` (`2.45 ms`) |
-| `HLSL` (`Balanced`) | `0.45 ms` | `0.42 ms` | `1.63 ms` (`2.12 ms`) |
-| `HLSL` (`Performance`) | `0.18 ms` | `0.15 ms` | `0.81 ms` (`1.25 ms`) |
+| `NVOFA` (`Quality`) | `1.83 ms` | `0.28 ms` | `2.72 ms` (`4.17 ms`) |
+| `HLSL` (`Quality`) | `1.15 ms` | `0.32 ms` | `2.17 ms` (`2.52 ms`) |
+| `HLSL` (`Balanced`) | `0.45 ms` | `0.43 ms` | `1.68 ms` (`2.13 ms`) |
+| `HLSL` (`Performance`) | `0.18 ms` | `0.17 ms` | `0.81 ms` (`1.00 ms`) |
 
 Measured with other GPU work queued between cycles, as in a game, so the GPU runs at full clocks. The tables below were taken without it, so they may read high.
 
