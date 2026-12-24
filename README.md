@@ -64,7 +64,7 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
    - Select a running app from **Window**, pick a saved or `[Community]` **Profile**, or leave **Title Match** blank with **Auto-attach** enabled to detect active games automatically.
    - Choose **Target Rate** (`Auto (Display Hz)`, `120`, `144`, `165`, `240`, `2x`, `3x`, `4x`, or a custom number).
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
-   - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**. This is the smoothest mode: at `2560x1440`, `60 -> 141 Hz` on an RTX 2080 ran without hitches in short test-pattern sessions, while `60 -> 144 Hz` without VRR slips one refresh about once or twice a second.
+   - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**. This was the smoothest mode in our tests: a 5-minute `60 -> 141 Hz` session on an RTX 2080 averaged `138.6 FPS` with about one hitch every 6 seconds. Without VRR, output also depends on the Windows compositor, which on the same PC paused for about `20 ms` several times in 10 seconds even with no overlay running.
    - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
    - Click **Settings...** to configure game auto-detection, startup update checks, tray startup, and per-game kernel anti-cheat allowlist overrides (if desired at your own risk).
    - Click **Updates** (or **Check for Updates...** in the tray menu) to check for newer releases and install SHA-256-verified updates.

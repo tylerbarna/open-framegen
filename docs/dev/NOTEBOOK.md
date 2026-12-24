@@ -19,6 +19,8 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 | Occlusion trigger on flow discontinuity alone | Cost 5-9 dB on plain motion, neutral on scenes. Removed. |
 | 0.2.3 flow search with the new median | Best on synthetic tests, 18 dB on the repeating grid. Rejected. |
 | 0.2.3 flow search at one or two levels only | Each mix trades one weakness for another. Rejected. |
+| Locking output slots to DWM's refresh clock | No fewer skips on hardware, more delay. Removed. |
+| Dropping NVOFA hints when the cut flag is late | Fails `test_nvof_backend` every time. Reverted. |
 
 ## Log
 
@@ -31,8 +33,21 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 
 ## Open questions
 
-- [ ] Linux: shaders changed but not compiled or run.
+- [ ] Linux: shaders compile, C++ not compiled, nothing run. Needs the packages from `ci.yml` in WSL.
 - [ ] Leading edges with shader flow: 17 dB vs 33 dB in 0.2.3 (`test_disocclusion`).
-- [ ] No real game tested. No long session tested (leaks, drift).
-- [ ] Window lifecycle: resize, minimize, focus loss, target exit, display mode change, device loss.
-- [ ] `CSFlowLevel` takes 43 s to compile with fxc; a missing `.cso` would mean a 43 s freeze at start-up.
+- [ ] No real game tested. (5-minute soak: no leak.)
+- [ ] Lifecycle still untested: focus loss, display mode change, device loss. (Move, resize, minimize, hide, freeze, exit: pass.)
+- [ ] Start-up hitches in the first second.
+
+### 2026-12-23: production pass, part 1
+
+- `ofg-test-target --lifecycle` (move, resize, drag-resize, minimize, hide, freeze, close on a 12 s cycle): session survives two full cycles, exits `target_window_closed`, handles 476-481, threads 34-35.
+- **Display-locked pacing: built, measured, removed.** The simulator predicted ~6 skipped refreshes per second from clock drift (assuming a 143.97 Hz display) and 0 with outputs locked to DWM's clock. On hardware (RTX 2080, 1440p, 60 and 40 FPS sources, 2 x 9 s each, alternating, first second excluded): the real clock is 144.03-144.08 Hz, i.e. one skip per 12-30 s; the lock put deadlines at phase 0.5 as designed but did not reduce skips and presented later (p90 10.5 ms).
+- **The 20 ms stalls are the Windows compositor.** `DwmFlush` timing, 7 s per condition, 2 rounds: slow intervals (>17 ms) idle 4 / 0, test game alone 9 / 12, game + overlay 14 / 11. Same bursts without our overlay. During a burst DWM, WGC timestamps and our latency wait all run at 20.5 ms (48.8 Hz). Cause unknown (guess: variable refresh); only seen on one PC.
+- Start-up is rough: ~18 of 30 long gaps in a 10 s run were in the first 0.8 s, one of 203 ms. Exclude the first second from A/B runs; 4 s runs mostly measure start-up.
+- 5-minute soak (60 FPS +-15%, 141 Hz VRR mode): private memory flat at 115.7 MB, handles 462-467, 138.6 of 141 FPS, 46 hitches, longest gap 98 ms.
+- Independent review of the GPU code: slot handed back on the late-drop exit (fixed), Vulkan feature never enabled (fixed), Metal threadgroup limit unchecked (fixed).
+- Review suggestion rejected: dropping NVOFA temporal hints when the cut flag is not readable yet. Fails `test_nvof_backend` 6/6 (occlusion 16.97 dB), because "not ready" is the normal case under load. A late or missed reset after a cut remains a known minor flaw.
+- `CSFlowLevel`: loops instead of forced unrolling, and a real branch for the extra taps. fxc 43 s -> 2.4 s, scene PSNR identical (32.580 / 30.703 dB), flow pass 1.55 -> 1.48 ms (one run each).
+- GUI shows plain stop reasons and average FPS instead of internal codes and P50.
+- All 11 Vulkan shaders compile with an old local glslang 11.0. The Linux C++ is still not compiled; nothing has run on Linux.

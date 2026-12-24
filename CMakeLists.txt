@@ -466,3 +466,9 @@ else()
 
     add_test(NAME test_gui_smoke COMMAND OpenFrameGen --self-test-gui)
 endif()
+
+# A hung GPU or window test must fail instead of blocking the whole run.
+get_property(ofg_all_tests DIRECTORY PROPERTY TESTS)
+if(ofg_all_tests)
+    set_tests_properties(${ofg_all_tests} PROPERTIES TIMEOUT 120)
+endif()

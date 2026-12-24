@@ -383,6 +383,11 @@ MetalFrameInterpolator::MetalFrameInterpolator(
                 std::string pmsg = perr ? std::string([[perr localizedDescription] UTF8String]) : "unknown error";
                 throw std::runtime_error(std::string("Failed creating Metal PSO ") + fn_name + ": " + pmsg);
             }
+            // Every kernel is dispatched with 16x16 threadgroups; a larger group than the PSO allows is undefined.
+            if ([pso maxTotalThreadsPerThreadgroup] < 256) {
+                throw std::runtime_error(std::string("This GPU cannot run Metal kernel ") + fn_name +
+                                         " with 16x16 threadgroups");
+            }
             return pso;
         };
 

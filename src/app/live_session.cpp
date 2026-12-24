@@ -464,6 +464,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                             if (controller) controller->dropped_frames.store(stats.dropped_frames);
                             cycle_overloaded = true;
                             if (newer_waiting) {
+                                if (has_later_job) {
+                                    pacer.abandon_from(jobs[idx + 1].present_deadline_us);
+                                }
                                 break;
                             }
                             continue;

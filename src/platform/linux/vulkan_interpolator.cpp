@@ -405,6 +405,18 @@ VulkanContext::VulkanContext(
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 
+    // The r8 / r16f / rg16f storage images need this optional feature.
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(impl_->physical_device, &supported);
+    if (!supported.shaderStorageImageExtendedFormats) {
+        vkDestroyInstance(impl_->instance, nullptr);
+        impl_->instance = VK_NULL_HANDLE;
+        throw std::runtime_error(std::string("Vulkan adapter lacks shaderStorageImageExtendedFormats: ") + props.deviceName);
+    }
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.shaderStorageImageExtendedFormats = VK_TRUE;
+    dci.pEnabledFeatures = &enabled;
+
     vk_check(vkCreateDevice(impl_->physical_device, &dci, nullptr, &impl_->device), "vkCreateDevice failed");
     vkGetDeviceQueue(impl_->device, chosen_qfam, 0, &impl_->compute_queue);
 

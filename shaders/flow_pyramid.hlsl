@@ -57,33 +57,32 @@ float EvalPatchSAD17(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
-float EvalPatchSAD25(float2 pos_lvl, float2 v_lvl, float2 inv_size)
-{
-    float cost = EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
-    static const float2 kMid[8] = {
-        float2(-2.0f, -1.0f), float2(-2.0f,  1.0f),
-        float2( 2.0f, -1.0f), float2( 2.0f,  1.0f),
-        float2(-1.0f, -2.0f), float2( 1.0f, -2.0f),
-        float2(-1.0f,  2.0f), float2( 1.0f,  2.0f)
-    };
-    [unroll]
-    for (int i = 0; i < 8; ++i)
-    {
-        float2 p = pos_lvl + kMid[i];
-        float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
-        float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-        float l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
-        float l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
-        cost += abs(l0 - l1);
-    }
-    return cost;
-}
-
+// 17 taps, plus the remaining 8 of the 5x5 patch at the finest level. A real branch: HLSL evaluates
+// both sides of ?:, which would sample the extra ring at every level.
 float EvalPatchSADFine(float2 pos_lvl, float2 v_lvl, float2 inv_size)
 {
-    return (pyramid_level == 1u)
-        ? EvalPatchSAD25(pos_lvl, v_lvl, inv_size)
-        : EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
+    float cost = EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
+    [branch]
+    if (pyramid_level == 1u)
+    {
+        static const float2 kMid[8] = {
+            float2(-2.0f, -1.0f), float2(-2.0f,  1.0f),
+            float2( 2.0f, -1.0f), float2( 2.0f,  1.0f),
+            float2(-1.0f, -2.0f), float2( 1.0f, -2.0f),
+            float2(-1.0f,  2.0f), float2( 1.0f,  2.0f)
+        };
+        [unroll]
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 p = pos_lvl + kMid[i];
+            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+            float l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
+            float l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
+            cost += abs(l0 - l1);
+        }
+    }
+    return cost;
 }
 
 [numthreads(16, 16, 1)]
@@ -106,10 +105,10 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         float2 best_v = float2(0.0f, 0.0f);
         float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
 
-        [unroll]
+        [loop]
         for (int sy = -1; sy <= 1; ++sy)
         {
-            [unroll]
+            [loop]
             for (int sx = -1; sx <= 1; ++sx)
             {
                 if (sx == 0 && sy == 0)
@@ -142,10 +141,10 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 
         float2 half_center = best_v;
         float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
-        [unroll]
+        [loop]
         for (int hy = -1; hy <= 1; ++hy)
         {
-            [unroll]
+            [loop]
             for (int hx = -1; hx <= 1; ++hx)
             {
                 if (hx == 0 && hy == 0)
@@ -186,11 +185,11 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     float2 best_v = cands[0];
     float best_cost = EvalPatchSADFine(pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
 
-    [unroll]
+    [loop]
     for (int i = 1; i < 6; ++i)
     {
         bool dup = false;
-        [unroll]
+        [loop]
         for (int j = 0; j < i; ++j)
         {
             if (SameFlowCand(cands[i], cands[j]))
@@ -216,7 +215,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
             float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
             float2( 0.0f,  1.0f), float2( 0.0f, -1.0f)
         };
-        [unroll]
+        [loop]
         for (int k = 0; k < 4; ++k)
         {
             float c = EvalPatchSADFine(pos_lvl, kZeroProbe[k], inv_size) + mag_reg * length(kZeroProbe[k]);
@@ -230,10 +229,10 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 
     // Integer 3x3 local search around winning candidate
     float2 search_center = best_v;
-    [unroll]
+    [loop]
     for (int dy = -1; dy <= 1; ++dy)
     {
-        [unroll]
+        [loop]
         for (int dx = -1; dx <= 1; ++dx)
         {
             if (dx == 0 && dy == 0)
@@ -253,10 +252,10 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     // Unbiased half-texel refinement around integer winner
     float2 half_center = best_v;
     float best_sad = EvalPatchSADFine(pos_lvl, best_v, inv_size);
-    [unroll]
+    [loop]
     for (int hy = -1; hy <= 1; ++hy)
     {
-        [unroll]
+        [loop]
         for (int hx = -1; hx <= 1; ++hx)
         {
             if (hx == 0 && hy == 0)
@@ -279,7 +278,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
             float2( 0.25f,  0.0f), float2(-0.25f,  0.0f),
             float2( 0.0f,  0.25f), float2( 0.0f, -0.25f)
         };
-        [unroll]
+        [loop]
         for (int q = 0; q < 4; ++q)
         {
             float2 cand = qtr_center + kQtrDiamond[q];

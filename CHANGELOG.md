@@ -14,12 +14,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Generated phases follow a smoothed source timeline instead of raw arrival times, cutting simulated judder by about 70%.
   - One late cycle no longer pauses frame generation for four input frames; only repeated lateness does.
 - **Overlay (`src/overlay/overlay_window.cpp`):** A frame abandoned after waiting for a swapchain slot keeps that slot, so the next wait cannot block for its full 100 ms timeout.
+- **Clear errors for unsupported GPUs:** Vulkan enables and checks for `shaderStorageImageExtendedFormats`; Metal checks that kernels accept `16x16` threadgroups.
 
 ### Changed
 - **Interpolation quality (HLSL, Vulkan, Metal):** Bidirectional NVOFA with midpoint resolve, wider candidate search in the shader flow, edge-aware flow selection in the warp, and a stricter static-HUD test. Mean PSNR over the four `ofg-bench --eval-scenes` scenes on an RTX 2080 went from `28.6` to `32.6 dB` (`NVOFA`) and from `28.2` to `30.7 dB` (`HLSL`). `NVOFA` costs about `1.4 ms` more per cycle at `1440p`.
 - Known limitation: with shader flow, the leading edge of a fast object over a static background is less accurate than in 0.2.3 in the synthetic `test_disocclusion` case (`17 dB` vs `33 dB`).
 
+- `CSFlowLevel` compiles in about 2 seconds with `fxc` instead of 43, with identical output on the evaluation scenes. This speeds up builds and start-up when a precompiled shader is missing.
+- The GUI explains in plain words why a session stopped and shows the average output FPS.
+- CTest tests time out after 120 seconds.
+
 ### Added
+- `ofg-test-target --lifecycle`, which moves, resizes, minimizes, hides and freezes the test window.
 - Session statistics for achieved output FPS, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
 - `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
 - `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.

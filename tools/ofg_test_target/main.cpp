@@ -52,6 +52,46 @@ void qpc_sleep_until_us(HANDLE timer, uint64_t freq_hz, uint64_t target_us) {
     }
 }
 
+// Window events a game puts a capture session through, on a repeating 12 s cycle.
+class LifecycleScript {
+public:
+    LifecycleScript(HWND hwnd, int x, int y, int w, int h) : hwnd_(hwnd), x_(x), y_(y), w_(w), h_(h) {}
+
+    // Returns true while the "game" should stop presenting (simulated loading freeze).
+    bool step(double elapsed_s) {
+        const double t = std::fmod(elapsed_s, 12.0);
+        const int phase = static_cast<int>(t);
+        if (phase == 3 || phase == 4) {
+            // Drag-resize: a new size every frame.
+            const int d = static_cast<int>(60.0 * std::sin(t * 12.0));
+            SetWindowPos(hwnd_, nullptr, x_, y_, w_ + d, h_ + d / 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (phase != last_phase_) {
+            last_phase_ = phase;
+            switch (phase) {
+            case 1: place(x_ + 80, y_ + 40, w_, h_); break;
+            case 2: place(x_, y_, w_ * 3 / 4, h_ * 3 / 4); break;
+            case 5: place(x_, y_, w_, h_); break;
+            case 6: ShowWindow(hwnd_, SW_SHOWMINNOACTIVE); break;
+            case 7: ShowWindow(hwnd_, SW_SHOWNOACTIVATE); break;
+            case 8: ShowWindow(hwnd_, SW_HIDE); break;
+            case 9: ShowWindow(hwnd_, SW_SHOWNOACTIVATE); break;
+            default: break;
+            }
+        }
+        return phase == 10;
+    }
+
+private:
+    void place(int x, int y, int w, int h) {
+        SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    HWND hwnd_;
+    int x_, y_, w_, h_;
+    int last_phase_ = 0;
+};
+
 LRESULT CALLBACK target_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE || msg == WM_DESTROY) {
         PostQuitMessage(0);
@@ -68,6 +108,7 @@ int main(int argc, char** argv) {
     double fps = 60.0;
     double jitter_pct = 0.0;
     int gpu_load = 0;
+    bool lifecycle = false;
     int width = 320;
     int height = 240;
     int pos_x = 48;
@@ -76,7 +117,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--jitter-pct N] [--gpu-load COPIES] [--width PX] [--height PX] [--x PX] [--y PX]\n";
+                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--jitter-pct N] [--gpu-load COPIES] [--lifecycle] [--width PX] [--height PX] [--x PX] [--y PX]\n";
                 return 0;
             } else if (arg == "--seconds" && i + 1 < argc) {
                 seconds = std::max(0.1, std::stod(argv[++i]));
@@ -84,6 +125,8 @@ int main(int argc, char** argv) {
                 fps = std::max(1.0, std::stod(argv[++i]));
             } else if (arg == "--jitter-pct" && i + 1 < argc) {
                 jitter_pct = std::clamp(std::stod(argv[++i]), 0.0, 90.0);
+            } else if (arg == "--lifecycle") {
+                lifecycle = true;
             } else if (arg == "--gpu-load" && i + 1 < argc) {
                 gpu_load = std::clamp(std::stoi(argv[++i]), 0, 1000);
             } else if (arg == "--width" && i + 1 < argc) {
@@ -206,6 +249,7 @@ int main(int argc, char** argv) {
     uint64_t next_frame_us = t0_us;
     uint32_t jitter_rng = 0x9E3779B9u;  // fixed seed: runs are repeatable
     int frame = 0;
+    LifecycleScript script(hwnd, pos_x, pos_y, kWidth, kHeight);
     MSG msg{};
     while (true) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -222,6 +266,11 @@ int main(int argc, char** argv) {
         double elapsed = static_cast<double>(now_us - t0_us) / 1000000.0;
         if (elapsed >= seconds) {
             break;
+        }
+        if (lifecycle && script.step(elapsed)) {
+            Sleep(10);
+            next_frame_us = qpc_now_us(qpc_freq);
+            continue;
         }
 
         const float bg[4] = {0.10f, 0.16f, 0.28f, 1.0f};
