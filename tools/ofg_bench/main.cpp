@@ -5,9 +5,11 @@
 #include "gpu/frame_interpolator.h"
 #include "pacing/frame_pacer.h"
 
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1095,6 +1097,17 @@ int wmain(int argc, wchar_t** argv) {
             ofg::FramePacer pacer(rcfg);
             const auto step = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / input_fps));
             uint64_t input = 0;
+            // The game keeps the GPU full, so our work has to wait its turn. Time until it is done, from a fence that wakes
+            // this thread: polling a query only noticed at the next 15.6 ms system clock tick.
+            Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+            Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+            ofg::throw_if_failed(ctx.device()->QueryInterface(IID_PPV_ARGS(&device5)), "ID3D11Device5 unavailable");
+            ofg::throw_if_failed(ctx.context()->QueryInterface(IID_PPV_ARGS(&context4)), "ID3D11DeviceContext4 unavailable");
+            ofg::throw_if_failed(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence failed");
+            Microsoft::WRL::Wrappers::Event fence_event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            uint64_t fence_value = 0;
+            std::vector<double> ready_ms;
             auto game_rate = [&](double seconds, bool generate) {
                 const auto begin = clock::now();
                 const auto end = begin + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(seconds));
@@ -1102,18 +1115,24 @@ int wmain(int argc, wchar_t** argv) {
                 for (auto next = begin; next < end; next += step) {
                     std::this_thread::sleep_until(next);
                     if (!generate) continue;
+                    const auto submitted = clock::now();
                     const auto jobs = pacer.on_input_frame(static_cast<uint64_t>(static_cast<double>(input) * 1e6 / input_fps));
                     interp.push_frame(source_tex[input % source_count].Get());
                     for (const auto& j : jobs) {
                         if (!j.is_passthrough_only) interp.render_phase(j.alpha, out_tex.Get());
                     }
+                    ofg::throw_if_failed(context4->Signal(fence.Get(), ++fence_value), "Signal failed");
                     ctx.context()->Flush();
+                    ofg::throw_if_failed(fence->SetEventOnCompletion(fence_value, fence_event.Get()), "SetEventOnCompletion failed");
+                    WaitForSingleObject(fence_event.Get(), 1000);
+                    ready_ms.push_back(std::chrono::duration<double, std::milli>(clock::now() - submitted).count());
                     ++input;
                 }
                 const double elapsed = std::chrono::duration<double>(clock::now() - begin).count();
                 return static_cast<double>(game.frames() - before) / elapsed;
             };
-            game_rate(0.5, true);
+            game_rate(3.0, true);  // a cool GPU reads lower
+            ready_ms.clear();
             // Each window with frame generation is compared with the quiet ones around it, which cancels slow drift.
             constexpr int kRounds = 10;
             std::vector<double> alone_fps{game_rate(1.0, false)}, with_fps, cost_ms;
@@ -1134,7 +1153,9 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << std::fixed << std::setprecision(2) << "Backend:              " << active_name << "\n"
                       << "Game load:            " << median(alone_fps) << " fps alone, " << median(with_fps)
                       << " fps while generating frames\n"
-                      << "Cost to the game:     " << mean << " +/- " << error << " ms per game frame\n";
+                      << "Cost to the game:     " << mean << " +/- " << error
+                      << " ms per game frame (scatter within this run; separate runs differ by more)\n"
+                      << "Frames ready after:   " << median(ready_ms) << " ms (P99=" << p99(ready_ms) << " ms)\n";
             return 0;
         }
 

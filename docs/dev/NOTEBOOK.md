@@ -167,3 +167,20 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - Shader modes cost the game about 1.2 ms more than their pass times add up to (Performance 0.6). Cause unknown.
 - It is a stand-in, not a game. The stand-in has to keep the GPU at 100%: with 3 short frames queued it left gaps and "costs" came out negative; with 10 the load read 97-100%.
 - `--timing-frames` now plays up to 12 consecutive frames. With 3, every third step jumped back, which made NVOFA read 4.1 instead of 3.8 ms and shader Quality 2.25 instead of 2.1.
+
+### 2026-12-24: where the shader modes' extra cost goes
+
+Shader Quality at 1440p on the RTX 2080, in ms.
+
+- **Our timer misses nothing.** Timed with a stopwatch over 300-400 passes in a row: analysis 1.18-1.30, warp 0.40, cycle 2.10-2.13, the same as the pass timers.
+- **No fixed switching cost.** Cost to the game: one analysis alone 1.47, two 2.56, four 6.12. One analysis plus 1, 3 or 8 generated frames 2.33, 3.76, 6.69. So analysis costs about 1.2 times its pass time, and each generated frame 0.65-0.86 against 0.41 on our timer. The extra appears only when sharing the GPU. Why is not known.
+- Not the clock: 1964 MHz with and without frame generation, 186 and 191 W.
+- The stand-in game reads a known 1.06 ms memory-heavy workload as 1.14. A stand-in with only arithmetic reads 1.6-1.9 times too high, so it was not used.
+- **Repeats scatter more than the +/- printed.** Same scene, separate runs: NVOFA 1.51-2.51, shader Quality 3.05-3.82. The first run on a cool GPU reads lowest, so there is now a 3 s warm-up. The earlier "+/- 0.1" was only the scatter within one run.
+- New figures, three scenes, mean: NVOFA 2.3, Quality 3.6, Balanced 3.2, Performance 1.4. The order of the modes was the same every time.
+- `--game-load` also prints how long until the generated frames are ready with the GPU full: median 7.8, 7.1, 6.4, 3.1 (P99 12.0, 12.5, 11.6, 4.7).
+- **Polling lied.** Asking the driver in a loop whether the work was done always answered 15.5 ms, which is one tick of the Windows clock. A fence that wakes the thread gives 5-8.
+- **GPU priority does not help.** Raising the thread priority to 7 or the process class to high was accepted but changed nothing: ready after 4.9 and 5.2 at normal, 5.0 and 5.2 at high. The next level needs administrator rights.
+- **`test_diagnostics_and_viewport` was still flaky on the desktop.** The WM_QUIT fix was a real but separate bug. The driver-reset part had a 2.6 s limit, of which 1.78 s are gone before the rebuild starts, so a small hiccup failed it: 3 of 9 full runs. With 4 s, 2 of 35.
+- The 2 left are a different problem: too few captured frames, once none in 4 s. The window draws 201-206 frames every time while Windows hands over 112-145, also when the test runs on its own (33 runs, no failure, same gaps). The display was asleep, which might explain it. **Open: repeat with the display on.**
+- Sessions ending on their time limit sometimes counted one pause too many. Fixed.

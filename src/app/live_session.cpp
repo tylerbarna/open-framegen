@@ -648,7 +648,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
 
         if (should_active != capture_active.load()) {
             pause_epoch.fetch_add(1);
-            if (!should_active) ++stats.pauses;
+            if (!should_active && !stop_requested.load()) ++stats.pauses;  // ending is not a pause
             capture_active.store(should_active);
             overlay.set_visible(should_active);
             if (controller) controller->overlay_paused.store(!should_active);

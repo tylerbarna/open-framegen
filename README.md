@@ -128,14 +128,15 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.84 ms` | `0.28 ms` | `2.74 ms` (`3.89 ms`) | `3.8 ms` | `2.0 ms` |
-| `HLSL` (`Quality`) | `0.72 ms` | `0.37 ms` | `1.83 ms` (`2.21 ms`) | `2.1 ms` | `3.3 ms` |
-| `HLSL` (`Balanced`) | `0.43 ms` | `0.43 ms` | `1.65 ms` (`2.09 ms`) | `1.8 ms` | `3.0 ms` |
-| `HLSL` (`Performance`) | `0.17 ms` | `0.17 ms` | `0.79 ms` (`0.99 ms`) | `0.9 ms` | `1.5 ms` |
+| `NVOFA` (`Quality`) | `1.84 ms` | `0.28 ms` | `2.74 ms` (`3.89 ms`) | `3.8 ms` | `2.3 ms` |
+| `HLSL` (`Quality`) | `0.72 ms` | `0.37 ms` | `1.83 ms` (`2.21 ms`) | `2.1 ms` | `3.6 ms` |
+| `HLSL` (`Balanced`) | `0.43 ms` | `0.43 ms` | `1.65 ms` (`2.09 ms`) | `1.8 ms` | `3.2 ms` |
+| `HLSL` (`Performance`) | `0.17 ms` | `0.17 ms` | `0.79 ms` (`0.99 ms`) | `0.9 ms` | `1.4 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).
-- **Cost to the game** is how much longer each game frame takes when the GPU is the limit, in the same scenes (`ofg-bench --game-load`, +/- 0.1 ms). With `NVOFA` it is lower than the cycle time, because the flow runs on a separate unit while the game keeps rendering.
+- **Cost to the game** is how much longer each game frame takes when the GPU is the limit, in the same scenes (`ofg-bench --game-load`; repeats differ by up to about 0.8 ms). With `NVOFA` it is lower than the cycle time, because the flow runs on a separate unit while the game keeps rendering.
+- With the GPU full, the generated frames are ready about 8, 7, 6 and 3 ms after a game frame arrives (same order as the table), because they share the GPU with the game.
 
 Measured with other GPU work queued between cycles, as in a game, so the GPU runs at full clocks. The tables below were taken without it, so they may read high.
 
