@@ -219,7 +219,11 @@ void main() {
         // Only where the two warped frames disagree: if they agree the motion was right, however messy its neighbours.
         float unreliable = 1.0 - clamp(mix(1.0, flow_rel, ambig) * coh_rel, 0.0, 1.0);
         float disagree = (in0 && in1) ? clamp((max_cd - 0.06) / 0.12, 0.0, 1.0) : 1.0;
-        float fade = unreliable * disagree;
+        // Background uncovered behind an object shows in one frame only, so there the frames disagree for a good reason.
+        // Fade such one-sided areas only if the motion check failed outright.
+        float one_sided = clamp(abs(conf.x - conf.y) / 0.30, 0.0, 1.0);
+        float failed = clamp(1.0 - 20.0 * min(coh_rel, flow_rel), 0.0, 1.0);
+        float fade = mix(unreliable, failed, one_sided) * disagree;
         if (fade > 0.005)
             warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
     }

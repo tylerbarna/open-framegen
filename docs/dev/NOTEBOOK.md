@@ -115,7 +115,9 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - This revises "fallback to a plain blend: removed" above. Without the disagreement test it hurts; with it, it helps.
 - Sharpness (gradient relative to the real frame) was 1.055 before the fade and 1.013 after: the extra 5% was false edges from tearing. The fade's cost is a double exposure in those areas.
 - Mixing both frames under see-through HUD: HUD +0.29 dB, free.
-- Final, 11 clips: NVOFA 28.61 / HUD 28.34, Balanced 27.22 / HUD 27.72. Synthetic scenes 32.75 / 31.23 / 31.00 / 29.46 dB (NVOFA, Quality, Balanced, Performance).
+- First version, 11 clips: NVOFA 28.61 / HUD 28.34, Balanced 27.22 / HUD 27.72. **It had a regression:** background just uncovered behind an object lost 4 dB (Quality) to 9 dB (Balanced, Performance), because it exists in one frame only and the frames rightly disagree. CI caught it: its Mac picks a lower preset, the local tests only ran Auto. `test_disocclusion` now runs all three presets.
+- Fix: in one-sided areas fade only if the motion check failed outright. Uncovered background back to 27.8 / 27.9 / 30.2 dB. Tried first: suppressing by one-sidedness alone (loses the combat gain), averaging it over neighbours, counting neighbours with the same motion, weighting the mix by visibility. None separated the two cases.
+- Final, 11 clips: NVOFA 28.49 / HUD 28.22, Balanced 27.15 / HUD 27.58. NVOFA synthetic scenes 32.77 dB.
 - **Timing was measured on an idling GPU until now.** At 4K the RTX 2080 sat at 400-800 MHz and a cycle read 13-20 ms; with work queued between cycles it is 4-6 ms. Always check clocks before trusting a pass time.
 - **Benchmark hang:** seen three times at 4K. The new time limit reported the cause on the third: a timestamp query result that never arrives. Why the driver loses it is unknown.
 - A leftover benchmark run shared the GPU with one round of timings. Give every remote run a time limit.
