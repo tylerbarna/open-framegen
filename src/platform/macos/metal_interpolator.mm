@@ -285,8 +285,8 @@ struct MetalFrameInterpolator::Impl {
     id<MTLTexture> occ_conf = nil;
     id<MTLTexture> flow_final_8 = nil;
     id<MTLTexture> occ_conf_8 = nil;
-    id<MTLTexture> motion_cells = nil;    // one value per 16x16 px: how bad the motion is
-    id<MTLTexture> motion_regions = nil;  // the same, averaged over 5x5 cells: 1 = mix both frames instead of moving them
+    id<MTLTexture> motion_cells = nil;    // per 16x16 px: the motion and how bad it is
+    id<MTLTexture> motion_regions = nil;  // where to mix both frames, and the motion around such areas
     id<MTLTexture> hud_seed = nil;
     id<MTLTexture> hud_mask = nil;
     id<MTLTexture> hud_edges = nil;  // running average of luma gradients, packed into 32 bits
@@ -451,8 +451,8 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         impl_->occ_conf = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_final_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->motion_cells = impl_->make_tex((width + 15u) / 16u, (height + 15u) / 16u, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->motion_regions = impl_->make_tex((width + 15u) / 16u, (height + 15u) / 16u, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->motion_cells = impl_->make_tex((width + 15u) / 16u, (height + 15u) / 16u, MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->motion_regions = impl_->make_tex((width + 15u) / 16u, (height + 15u) / 16u, MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_seed = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_edges = impl_->make_tex(width, height, MTLPixelFormatR32Uint, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_mask = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
@@ -640,8 +640,8 @@ void MetalFrameInterpolator::push_frame(void* input_mtl_texture) {
             [enc setTexture:impl_->motion_cells atIndex:3];
             [enc setBytes:&cb_cells length:sizeof(cb_cells) atIndex:0];
             dispatch_2d(enc, impl_->pso_motion_cells, cw, ch);
-            [enc setTexture:impl_->motion_cells atIndex:0];
-            [enc setTexture:impl_->motion_regions atIndex:1];
+            [enc setTexture:impl_->motion_cells atIndex:2];
+            [enc setTexture:impl_->motion_regions atIndex:3];
             dispatch_2d(enc, impl_->pso_motion_regions, cw, ch);
             [enc endEncoding];
         };

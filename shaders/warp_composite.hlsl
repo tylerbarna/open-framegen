@@ -6,7 +6,7 @@ Texture2D<float2> FlowTex    : register(t2);
 Texture2D<float4> OccTex     : register(t3);
 Texture2D<float>  HudMaskTex : register(t4);
 StructuredBuffer<uint> CutFlag : register(t5);
-Texture2D<float>  RegionTex  : register(t6);  // 1 where the motion of a whole area is noise
+Texture2D<float4> RegionTex  : register(t6);  // xy / w = motion around a failing area, z = 1 where its own motion is noise, w = trust in xy
 
 RWTexture2D<unorm float4> OutTex : register(u0);
 
@@ -118,7 +118,8 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     float2 conf = occ.xy;
     float flow_rel = occ.z;
     float coh_rel = occ.w;
-    float region_bad = RegionTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float4 region = RegionTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float region_bad = region.z;
     bool mix_only = region_bad > 0.99f;
 
     float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
@@ -167,9 +168,39 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     bool in0 = (p0.x >= 0.5f && p0.y >= 0.5f && p0.x <= fsize.x - 0.5f && p0.y <= fsize.y - 0.5f);
     bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
 
+    // What a failing area shows: both frames mixed, moved along with its surroundings where that lines them up better.
+    float4 calm = 0.0f;
+    [branch]
+    if (region_bad > 0.005f)
+    {
+        calm = lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha);
+        [branch]
+        if (region.w > 0.005f)
+        {
+            float2 rv = region.xy / region.w;
+            float2 r0 = pos - alpha * rv;
+            float2 r1 = pos + (1.0f - alpha) * rv;
+            float rw0 = (all(r0 >= 0.0f) && all(r0 <= fsize)) ? (1.0f - alpha) : 0.0f;
+            float rw1 = (all(r1 >= 0.0f) && all(r1 <= fsize)) ? alpha : 0.0f;
+            // Keep HUD pixels out of the scenery.
+            rw0 *= max(1.0f - HudMaskTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f), 0.02f);
+            rw1 *= max(1.0f - HudMaskTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f), 0.02f);
+            float4 moved = (rw0 * PrevTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f)
+                          + rw1 * CurrTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f)) / max(rw0 + rw1, 1e-5f);
+            // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
+            float3 pd = abs(PrevTex.Load(int3(px, 0)).rgb - CurrTex.Load(int3(px, 0)).rgb);
+            float changed = saturate((max(pd.r, max(pd.g, pd.b)) - 0.02f) / 0.04f);
+            calm = lerp(calm, moved, (rw0 + rw1 > 0.0f) ? region.w * changed : 0.0f);
+        }
+    }
+
     float4 warped;
     [branch]
-    if (mix_only || (!in0 && !in1))
+    if (mix_only)
+    {
+        warped = calm;
+    }
+    else if (!in0 && !in1)
     {
         warped = lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha);
     }
@@ -254,9 +285,9 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
             float still = max(still_d.r, max(still_d.g, still_d.b));
             fade *= saturate((max_cd / max(still, 0.001f) - 0.40f) / 0.40f);
         }
-        fade = max(fade, region_bad);
         if (fade > 0.005f)
             warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), fade);
+        warped = lerp(warped, calm, region_bad);
     }
 
     if (hud > 0.001f)

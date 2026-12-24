@@ -487,8 +487,8 @@ struct VulkanFrameInterpolator::Impl {
     TextureHandle occ_conf;
     TextureHandle flow_final_8;
     TextureHandle occ_conf_8;
-    TextureHandle motion_cells;    // one value per 16x16 px: how bad the motion is
-    TextureHandle motion_regions;  // the same, averaged over 5x5 cells: 1 = mix both frames instead of moving them
+    TextureHandle motion_cells;    // per 16x16 px: the motion and how bad it is
+    TextureHandle motion_regions;  // where to mix both frames, and the motion around such areas
     TextureHandle hud_seed;
     TextureHandle hud_mask;
     TextureHandle hud_edges;  // running average of luma gradients, packed into 32 bits
@@ -850,7 +850,7 @@ VulkanFrameInterpolator::VulkanFrameInterpolator(
     impl_->pipe_flow_median = impl_->build_pipe(shader_dir, "flow_median.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_disocclusion = impl_->build_pipe(shader_dir, "disocclusion.spv", {S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_motion_cells = impl_->build_pipe(shader_dir, "motion_cells.spv", {S, S, S, I}, sizeof(FrameParamsCB));
-    impl_->pipe_motion_regions = impl_->build_pipe(shader_dir, "motion_regions.spv", {S, I}, sizeof(FrameParamsCB));
+    impl_->pipe_motion_regions = impl_->build_pipe(shader_dir, "motion_regions.spv", {S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_hud_mask = impl_->build_pipe(shader_dir, "hud_mask.spv", {S, S, S, S, I, I}, sizeof(FrameParamsCB));
     impl_->pipe_hud_dilate = impl_->build_pipe(shader_dir, "hud_dilate.spv", {S, S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_warp_composite = impl_->build_pipe(shader_dir, "warp_composite.spv", {S, S, S, S, S, B, I, S}, sizeof(FrameParamsCB));
@@ -912,8 +912,8 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     impl_->occ_conf = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->flow_final_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     impl_->occ_conf_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    impl_->motion_cells = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    impl_->motion_regions = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->motion_cells = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->motion_regions = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_seed = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_edges = impl_->create_tex(width, height, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
     impl_->hud_mask = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -1094,7 +1094,9 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
         impl_->transition(cmd, impl_->motion_cells, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl_->transition(cmd, impl_->motion_regions, VK_IMAGE_LAYOUT_GENERAL);
         impl_->bind_and_dispatch(cmd, impl_->pipe_motion_regions,
-            {{false, impl_->motion_cells, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+            {{false, impl_->luma_pyr[0][luma_occ_lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, impl_->luma_pyr[1][luma_occ_lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, impl_->motion_cells, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, impl_->motion_regions, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
             &cb_cells, sizeof(cb_cells), (cw + 7u) / 8u, (ch + 7u) / 8u);
         impl_->transition(cmd, impl_->motion_regions, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

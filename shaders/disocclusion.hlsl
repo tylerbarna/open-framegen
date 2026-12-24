@@ -5,10 +5,10 @@ Texture2D<float>  CurrLumaQtr : register(t1);
 Texture2D<float2> FlowQtr     : register(t2);
 Texture2D<float4> PriorOccTex : register(t3);
 
-Texture2D<float>  CellTex     : register(t0);
+Texture2D<float4> CellTex     : register(t3);
 
 RWTexture2D<unorm float4> OutConfTex : register(u0);
-RWTexture2D<unorm float>  OutCellTex : register(u0);
+RWTexture2D<float4>       OutCellTex : register(u0);
 
 [numthreads(16, 16, 1)]
 void CSDisocclusion(uint3 dtid : SV_DispatchThreadID)
@@ -204,6 +204,7 @@ void CSMotionCells(uint3 dtid : SV_DispatchThreadID)
     float2 to_flow = float2(src_level_size) * inv_full;
     int reach = max(1, int(8.0f * to_flow.x + 0.5f));  // 8 px
     float bad = 0.0f;
+    float2 v_sum = 0.0f;
 
     [unroll]
     for (int k = 0; k < 4; ++k)
@@ -233,9 +234,12 @@ void CSMotionCells(uint3 dtid : SV_DispatchThreadID)
             min(length(l - r), length(u - d)),
             min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
 
-        bad += max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+        float b = max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+        bad += b;
+        v_sum += v * (1.0f - b);
     }
-    OutCellTex[dtid.xy] = 0.25f * bad;
+    // Sum of the trusted vectors, how bad the cell is, and how many vectors were trusted
+    OutCellTex[dtid.xy] = float4(v_sum, 0.25f * bad, 4.0f - bad);
 }
 
 // Pass 2: average over 5x5 cells (80x80 px), so that thin wakes and single edges don't count.
@@ -251,7 +255,52 @@ void CSMotionRegions(uint3 dtid : SV_DispatchThreadID)
     {
         [unroll]
         for (int x = -2; x <= 2; ++x)
-            sum += CellTex.Load(int3(ClampCoord(int2(dtid.xy) + int2(x, y), dst_level_size), 0));
+            sum += CellTex.Load(int3(ClampCoord(int2(dtid.xy) + int2(x, y), dst_level_size), 0)).z;
     }
-    OutCellTex[dtid.xy] = saturate((sum / 25.0f - 0.15f) / 0.20f);
+    float region = saturate((sum / 25.0f - 0.15f) / 0.20f);
+    if (region <= 0.0f)
+    {
+        OutCellTex[dtid.xy] = 0.0f;
+        return;
+    }
+
+    // The motion around the area, about 400 px wide: a mean of the trusted vectors that drops outliers step by step.
+    float2 v = 0.0f;
+    float limit = 1e6f;
+    [loop]
+    for (int it = 0; it < 4; ++it)
+    {
+        float3 acc = 0.0f;
+        [loop]
+        for (int j = -6; j <= 6; ++j)
+        {
+            [loop]
+            for (int i = -6; i <= 6; ++i)
+            {
+                float4 c = CellTex.Load(int3(ClampCoord(int2(dtid.xy) + int2(i, j) * 2, dst_level_size), 0));
+                float2 d = c.xy / max(c.w, 0.01f) - v;
+                acc += float3(c.xy, c.w) / (1.0f + dot(d, d) / limit);
+            }
+        }
+        v = acc.xy / max(acc.z, 0.01f);
+        limit = (it == 0) ? 1600.0f : 100.0f;
+    }
+
+    // Use it only where it lines the two frames up better than leaving them in place.
+    float2 inv_full = 1.0f / float2(full_size);
+    float moved = 0.0f;
+    float still = 0.0f;
+    [loop]
+    for (uint n = 0u; n < 49u; ++n)
+    {
+        float2 pos = (float2(dtid.xy) + 0.5f + (float2(n % 7u, n / 7u) - 3.0f) * 0.7f) * 16.0f;
+        float2 p0 = (pos - 0.5f * v) * inv_full;
+        float2 p1 = (pos + 0.5f * v) * inv_full;
+        moved += abs(PrevLumaQtr.SampleLevel(LinearClamp, p0, 0.0f) - CurrLumaQtr.SampleLevel(LinearClamp, p1, 0.0f));
+        still += abs(PrevLumaQtr.SampleLevel(LinearClamp, pos * inv_full, 0.0f)
+                   - CurrLumaQtr.SampleLevel(LinearClamp, pos * inv_full, 0.0f));
+    }
+    float use_v = saturate((1.05f - moved / max(still, 0.05f)) / 0.20f);
+    // Weighted by trust, so that neighbours without a usable motion don't shorten it when the warp interpolates.
+    OutCellTex[dtid.xy] = float4(v * use_v, region, use_v);
 }

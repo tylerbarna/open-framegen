@@ -194,8 +194,8 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     nvof_occ_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_final_8_ = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     occ_conf_8_   = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-    motion_cells_   = create_tex2d((width + 15u) / 16u, (height + 15u) / 16u, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-    motion_regions_ = create_tex2d(motion_cells_.w, motion_cells_.h, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    motion_cells_   = create_tex2d((width + 15u) / 16u, (height + 15u) / 16u, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    motion_regions_ = create_tex2d(motion_cells_.w, motion_cells_.h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_edges_  = create_tex2d(width, height, DXGI_FORMAT_R32_UINT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
@@ -577,9 +577,14 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         dispatch_2d(cs_motion_cells_.Get(), motion_cells_.w, motion_cells_.h, 8u);
         clear_cs_bindings();
 
-        ID3D11ShaderResourceView* srvs_r[] = {motion_cells_.srv.Get()};
+        ID3D11ShaderResourceView* srvs_r[] = {
+            luma_pyr_[0][luma_occ_lvl].srv.Get(),
+            luma_pyr_[1][luma_occ_lvl].srv.Get(),
+            nullptr,
+            motion_cells_.srv.Get()
+        };
         ID3D11UnorderedAccessView* uavs_r[] = {motion_regions_.uav.Get()};
-        context_->CSSetShaderResources(0, 1, srvs_r);
+        context_->CSSetShaderResources(0, 4, srvs_r);
         context_->CSSetUnorderedAccessViews(0, 1, uavs_r, nullptr);
         dispatch_2d(cs_motion_regions_.Get(), motion_regions_.w, motion_regions_.h, 8u);
         clear_cs_bindings();

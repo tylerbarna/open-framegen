@@ -16,7 +16,9 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Recognise faint HUD over busy scenery | Done with an edge average over about 12 frames. The faintest labels still break up, and scrolling menus lose a little |
 | Better hardware flow level at 1440p | Done |
 | Fade instead of shredding where motion can't be matched | Done, now for whole areas: a third to a half fewer torn blocks. They become soft double images, not correct ones |
-| Find the right motion in fast fights | Open, and now the largest visible fault. Double images are calmer than shards but still wrong |
+| Keep the background steady behind fast effects | Done: failing areas move along with their surroundings, so only the effect itself is doubled |
+| Find the right motion in fast fights | Not possible by searching: even the best match over the whole neighbourhood is worse than a plain mix. This needs the network in part 3 |
+| Close the gap between shader flow and NVIDIA flow | Open. Shader flow fails on twice as much of the screen, so part of that motion can be found |
 | Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |

@@ -163,8 +163,8 @@ private:
     TexView nvof_occ_;    // 1/4 forward-backward NVOFA occlusion prior
     TexView flow_final_8_; // 1/8 median-filtered (Performance preset)
     TexView occ_conf_8_;   // 1/8 (c_prev, c_curr) (Performance preset)
-    TexView motion_cells_;   // one value per 16x16 px: how bad the motion is
-    TexView motion_regions_; // the same, averaged over 5x5 cells: 1 = mix both frames instead of moving them
+    TexView motion_cells_;   // per 16x16 px: the motion and how bad it is
+    TexView motion_regions_; // where to mix both frames, and the motion around such areas
     TexView hud_seed_;    // full res
     TexView hud_mask_;    // full res dilated
     TexView hud_edges_;   // full res running average of luma gradients, packed into 32 bits

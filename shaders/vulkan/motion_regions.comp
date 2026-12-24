@@ -17,8 +17,10 @@ layout(push_constant) uniform FrameParams {
     float _pad2;
 } params;
 
-layout(binding = 0) uniform sampler2D CellTex;
-layout(binding = 1, r8) uniform writeonly image2D OutCellTex;
+layout(binding = 0) uniform sampler2D PrevLumaQtr;
+layout(binding = 1) uniform sampler2D CurrLumaQtr;
+layout(binding = 2) uniform sampler2D CellTex;
+layout(binding = 3, rgba16f) uniform writeonly image2D OutCellTex;
 
 ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
@@ -33,7 +35,43 @@ void main() {
     float sum = 0.0;
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x)
-            sum += texelFetch(CellTex, ClampCoord(ivec2(dtid) + ivec2(x, y), params.dst_level_size), 0).r;
+            sum += texelFetch(CellTex, ClampCoord(ivec2(dtid) + ivec2(x, y), params.dst_level_size), 0).z;
     }
-    imageStore(OutCellTex, ivec2(dtid), vec4(clamp((sum / 25.0 - 0.15) / 0.20, 0.0, 1.0)));
+    float region = clamp((sum / 25.0 - 0.15) / 0.20, 0.0, 1.0);
+    if (region <= 0.0) {
+        imageStore(OutCellTex, ivec2(dtid), vec4(0.0));
+        return;
+    }
+
+    // The motion around the area, about 400 px wide: a mean of the trusted vectors that drops outliers step by step.
+    vec2 v = vec2(0.0);
+    float limit = 1e6;
+    for (int it = 0; it < 4; ++it) {
+        vec3 acc = vec3(0.0);
+        for (int j = -6; j <= 6; ++j) {
+            for (int i = -6; i <= 6; ++i) {
+                vec4 c = texelFetch(CellTex, ClampCoord(ivec2(dtid) + ivec2(i, j) * 2, params.dst_level_size), 0);
+                vec2 d = c.xy / max(c.w, 0.01) - v;
+                acc += vec3(c.xy, c.w) / (1.0 + dot(d, d) / limit);
+            }
+        }
+        v = acc.xy / max(acc.z, 0.01);
+        limit = (it == 0) ? 1600.0 : 100.0;
+    }
+
+    // Use it only where it lines the two frames up better than leaving them in place.
+    vec2 inv_full = 1.0 / vec2(params.full_size);
+    float moved = 0.0;
+    float still = 0.0;
+    for (uint n = 0u; n < 49u; ++n) {
+        vec2 pos = (vec2(dtid) + 0.5 + (vec2(float(n % 7u), float(n / 7u)) - 3.0) * 0.7) * 16.0;
+        vec2 p0 = (pos - 0.5 * v) * inv_full;
+        vec2 p1 = (pos + 0.5 * v) * inv_full;
+        moved += abs(textureLod(PrevLumaQtr, p0, 0.0).r - textureLod(CurrLumaQtr, p1, 0.0).r);
+        still += abs(textureLod(PrevLumaQtr, pos * inv_full, 0.0).r
+                   - textureLod(CurrLumaQtr, pos * inv_full, 0.0).r);
+    }
+    float use_v = clamp((1.05 - moved / max(still, 0.05)) / 0.20, 0.0, 1.0);
+    // Weighted by trust, so that neighbours without a usable motion don't shorten it when the warp interpolates.
+    imageStore(OutCellTex, ivec2(dtid), vec4(v * use_v, region, use_v));
 }
