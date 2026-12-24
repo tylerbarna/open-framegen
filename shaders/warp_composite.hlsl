@@ -211,6 +211,15 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         float w0 = in0 ? ((1.0f - alpha) * max(conf.x, 0.05f)) : 0.0f;
         float w1 = in1 ? (alpha * max(conf.y, 0.05f)) : 0.0f;
 
+        // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
+        float clear0 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f);
+        float clear1 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f);
+        if (in0 && in1 && max(clear0, clear1) > 0.05f)
+        {
+            w0 *= max(clear0, 0.02f);
+            w1 *= max(clear1, 0.02f);
+        }
+
         float3 cd = abs(c0.rgb - c1.rgb);
         float max_cd = max(cd.r, max(cd.g, cd.b));
         float ambig = saturate((min(conf.x, conf.y) - 0.25f) / 0.50f);

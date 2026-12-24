@@ -110,6 +110,26 @@ bool compute_hud_roi_psnr_rgb(
     return true;
 }
 
+// Edges that survive averaging a whole clip belong to things that never move, i.e. the HUD, including see-through
+// parts whose colour changes with the scene behind them. Independent of the shader's own HUD mask.
+std::vector<uint8_t> build_static_edge_mask(const std::vector<float>& mean_luma, uint32_t w, uint32_t h) {
+    constexpr float kEdge = 10.0f;
+    std::vector<uint8_t> mask(mean_luma.size(), 0u);
+    for (uint32_t y = 1; y + 1 < h; ++y) {
+        for (uint32_t x = 1; x + 1 < w; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + x;
+            const float c = mean_luma[p];
+            const float d = std::max({std::abs(c - mean_luma[p - 1]), std::abs(c - mean_luma[p + 1]),
+                                      std::abs(c - mean_luma[p - w]), std::abs(c - mean_luma[p + w])});
+            if (d < kEdge) continue;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) mask[p + static_cast<ptrdiff_t>(oy) * w + ox] = 255u;
+            }
+        }
+    }
+    return mask;
+}
+
 double compute_luma_ssim(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
     if (a.size() != b.size() || w < 8 || h < 8) return 0.0;
     auto luma_at = [&](const std::vector<uint8_t>& buf, uint32_t x, uint32_t y) -> double {
@@ -664,13 +684,26 @@ int wmain(int argc, wchar_t** argv) {
             // Recorded gameplay is rarely evenly spaced, so the held-out frame may not be the true midpoint. The CSV
             // also scores phases 1/3 and 2/3: rows where one of those beats 1/2 should be left out of comparisons.
             std::ofstream csv;
+            std::vector<uint8_t> ui_mask;
+            std::vector<uint8_t> csv_prev = eval_csv.empty() ? std::vector<uint8_t>{} : first_img.rgba;
             if (!eval_csv.empty()) {
+                std::vector<float> mean_luma(static_cast<size_t>(width) * height, 0.0f);
+                const size_t samples = (files.size() + 2) / 3;
+                for (size_t k = 0; k < files.size(); k += 3) {
+                    const auto img = load_image_rgba_wic(wic.Get(), files[k]);
+                    if (img.rgba.size() != mean_luma.size() * 4u) continue;
+                    for (size_t p = 0; p < mean_luma.size(); ++p) {
+                        mean_luma[p] += (0.2126f * img.rgba[p * 4u] + 0.7152f * img.rgba[p * 4u + 1u] +
+                                         0.0722f * img.rgba[p * 4u + 2u]) / static_cast<float>(samples);
+                    }
+                }
+                ui_mask = build_static_edge_mask(mean_luma, width, height);
                 csv.open(eval_csv, std::ios::trunc);
                 if (!csv) {
                     std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
                     return 1;
                 }
-                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds\n";
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr\n";
             }
 
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
@@ -714,6 +747,9 @@ int wmain(int argc, wchar_t** argv) {
                 build_diag_maps(pred, gt_odd.rgba, flow, fw, fh, hud_mask, width, height, grid, p99_err, bad_pct);
 
                 const size_t odd_num = idx - 1;
+                double ui_psnr = 0.0;
+                const bool has_ui = !ui_mask.empty() && compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, ui_mask, ui_psnr);
+                const std::vector<uint8_t> csv_curr = csv.is_open() ? curr_even.rgba : std::vector<uint8_t>{};
                 const std::vector<uint8_t> csv_gt = csv.is_open() ? gt_odd.rgba : std::vector<uint8_t>{};
                 if (!out_dir.empty()) {
                     if (save_frames) {
@@ -754,7 +790,11 @@ int wmain(int argc, wchar_t** argv) {
                     csv << wide_to_utf8(files[odd_num].filename().wstring()) << ',' << (is_cut ? 1 : 0) << ','
                         << psnr << ',' << ssim << ',' << bad_pct << ',';
                     if (has_hud) csv << hud_psnr;
-                    csv << ',' << third << ',' << two_thirds << '\n';
+                    csv << ',' << third << ',' << two_thirds << ',';
+                    if (has_ui) csv << ui_psnr;
+                    // Very high when the recording stored the same frame twice: nothing to interpolate, so skip those rows.
+                    csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << '\n';
+                    csv_prev = csv_curr;
                 }
             }
 

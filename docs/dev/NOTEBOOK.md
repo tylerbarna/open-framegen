@@ -23,6 +23,7 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 | Occlusion hypothesis test in the warp pass (use one frame where the other is covered) | Wrong diagnosis: 0.7-2.6 dB worse on scenes, up to 1 ms slower. Never shipped. |
 | Locking output slots to DWM's refresh clock | No fewer skips on hardware, more delay. Removed. |
 | Dropping NVOFA hints when the cut flag is late | Fails `test_nvof_backend` every time. Reverted. |
+| Filling in the scenery's flow under and next to the HUD | HUD area 1-3 dB worse at every margin tried: HUD parts the mask misses get dragged along. Three passes, removed. |
 
 ## Log
 
@@ -91,3 +92,14 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Side effect to look into: about 3% fewer game frames captured in uneven scenes (489 vs 504 per run). Probably a frame superseded while the loop still presents the previous window.
 - `test_pacer_math` now replays five seconds of real gaps; the old pacer fails it (3.0 hitches/s, new 0.8).
 - Next: look at the worst action frames (fast pan, spell effects at 19-21 dB).
+- The ~3% fewer captured frames with the cushion are expected: when two game frames land close together the first is replaced before it is used. The simulator shows the same (0.9% -> 2.5%). Accepted.
+
+### 2026-12-24: HUD in recorded gameplay
+
+- The existing HUD score only looked at pixels the mask had already found (40+ dB). New `ui_psnr` in `--eval-csv`: edges that survive averaging the whole clip, independent of the mask. It read 24-26 dB in action. Caveat: it includes the player character, who stays mid-screen.
+- `repeat_psnr` flags rows where the recording stored the same frame twice; leave out rows above 45.
+- Causes: see-through HUD never passes a constant-colour test, and the warp fetched HUD pixels into the scenery (ghost letters).
+- Fix: accept pixels whose luma gradient is the same (within 35%) for three frames while the surroundings move over 2 px; weight down warp samples that land on the mask. NVOFA, 11 clips: ui 27.17 -> 27.64 dB, whole frame 27.89 -> 27.93. HLSL Balanced: ui 26.33 -> 26.93. Best clips +1.8 (underwater) and +1.4 (dark combat); map, scrolling and glider menus lose up to 0.3. Synthetic scenes within 0.09 dB.
+- Ablation: tolerance 0.2 / 0.35 / 0.5 much the same. Holding HUD cells still, a margin around them, and a "nothing changed" shortcut each added under 0.06 dB. Dropped.
+- `test_hud_mask` now has a half-transparent outline: 0% kept with the old shader, 97% with the new (Metal).
+- Still open: labels over fast detailed scenery break up; scenery tears next to HUD (a plain crossfade scores higher there); one garbled frame when the whole HUD disappears.
