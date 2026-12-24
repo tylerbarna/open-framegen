@@ -6,6 +6,7 @@ Texture2D<float2> FlowTex    : register(t2);
 Texture2D<float4> OccTex     : register(t3);
 Texture2D<float>  HudMaskTex : register(t4);
 StructuredBuffer<uint> CutFlag : register(t5);
+Texture2D<float>  RegionTex  : register(t6);  // 1 where the motion of a whole area is noise
 
 RWTexture2D<unorm float4> OutTex : register(u0);
 
@@ -117,10 +118,12 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     float2 conf = occ.xy;
     float flow_rel = occ.z;
     float coh_rel = occ.w;
+    float region_bad = RegionTex.SampleLevel(LinearClamp, uv, 0.0f);
+    bool mix_only = region_bad > 0.99f;
 
     float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
     [branch]
-    if (quality_mode < 2u && flow_rel > 0.60f && coh_rel > 0.60f)
+    if (quality_mode < 2u && !mix_only && flow_rel > 0.60f && coh_rel > 0.60f)
     {
         // Fetch 2x2 neighboring flow vectors via 2 Gather ops instead of 4 Loads + GetDimensions
         float4 gx = FlowTex.GatherRed(LinearClamp, uv);
@@ -165,7 +168,8 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
 
     float4 warped;
-    if (!in0 && !in1)
+    [branch]
+    if (mix_only || (!in0 && !in1))
     {
         warped = lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha);
     }
@@ -250,6 +254,7 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
             float still = max(still_d.r, max(still_d.g, still_d.b));
             fade *= saturate((max_cd / max(still, 0.001f) - 0.40f) / 0.40f);
         }
+        fade = max(fade, region_bad);
         if (fade > 0.005f)
             warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), fade);
     }

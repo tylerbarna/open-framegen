@@ -62,6 +62,8 @@ FrameInterpolator::FrameInterpolator(
     cs_flow_level_balanced_= compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowLevelBalanced");
     cs_flow_median_        = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowMedian");
     cs_disocclusion_       = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSDisocclusion");
+    cs_motion_cells_       = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSMotionCells");
+    cs_motion_regions_     = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSMotionRegions");
     cs_hud_mask_           = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudMask");
     cs_hud_dilate_         = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudDilate");
     cs_warp_composite_     = compile_compute_shader(device_, (base / L"warp_composite.hlsl").wstring(), "CSWarpComposite");
@@ -192,6 +194,8 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     nvof_occ_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_final_8_ = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     occ_conf_8_   = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    motion_cells_   = create_tex2d((width + 15u) / 16u, (height + 15u) / 16u, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    motion_regions_ = create_tex2d(motion_cells_.w, motion_cells_.h, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_edges_  = create_tex2d(width, height, DXGI_FORMAT_R32_UINT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
@@ -291,9 +295,9 @@ void FrameInterpolator::dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_
 }
 
 void FrameInterpolator::clear_cs_bindings() {
-    ID3D11ShaderResourceView* null_srvs[6] = {};
+    ID3D11ShaderResourceView* null_srvs[7] = {};
     ID3D11UnorderedAccessView* null_uavs[2] = {};
-    context_->CSSetShaderResources(0, 6, null_srvs);
+    context_->CSSetShaderResources(0, 7, null_srvs);
     context_->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
 }
 
@@ -558,6 +562,28 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         dispatch_2d(cs_disocclusion_.Get(), active_occ_out.w, active_occ_out.h);
         clear_cs_bindings();
     }
+
+    // Areas where the motion as a whole is noise
+    {
+        update_cb(active_flow_out.w, active_flow_out.h, motion_cells_.w, motion_cells_.h, 0u, 0.5f);
+        ID3D11ShaderResourceView* srvs[] = {
+            luma_pyr_[0][luma_occ_lvl].srv.Get(),
+            luma_pyr_[1][luma_occ_lvl].srv.Get(),
+            active_flow_out.srv.Get()
+        };
+        ID3D11UnorderedAccessView* uavs[] = {motion_cells_.uav.Get()};
+        context_->CSSetShaderResources(0, 3, srvs);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        dispatch_2d(cs_motion_cells_.Get(), motion_cells_.w, motion_cells_.h, 8u);
+        clear_cs_bindings();
+
+        ID3D11ShaderResourceView* srvs_r[] = {motion_cells_.srv.Get()};
+        ID3D11UnorderedAccessView* uavs_r[] = {motion_regions_.uav.Get()};
+        context_->CSSetShaderResources(0, 1, srvs_r);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs_r, nullptr);
+        dispatch_2d(cs_motion_regions_.Get(), motion_regions_.w, motion_regions_.h, 8u);
+        clear_cs_bindings();
+    }
     stamp_analysis(qslot, 4);
 
     // Pass 3: 3-frame static HUD mask + shared-memory dilation (dilation reads only hud_seed_)
@@ -619,10 +645,11 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
             active_flow.srv.Get(),
             active_occ.srv.Get(),
             hud_mask_.srv.Get(),
-            cut_flag_srv_.Get()
+            cut_flag_srv_.Get(),
+            motion_regions_.srv.Get()
         };
         ID3D11UnorderedAccessView* uavs[] = {out_uav};
-        context_->CSSetShaderResources(0, 6, srvs);
+        context_->CSSetShaderResources(0, 7, srvs);
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
         clear_cs_bindings();
@@ -650,10 +677,11 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         active_flow.srv.Get(),
         active_occ.srv.Get(),
         hud_mask_.srv.Get(),
-        cut_flag_srv_.Get()
+        cut_flag_srv_.Get(),
+        motion_regions_.srv.Get()
     };
     ID3D11UnorderedAccessView* uavs[] = {out_uav};
-    context_->CSSetShaderResources(0, 6, srvs);
+    context_->CSSetShaderResources(0, 7, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
     clear_cs_bindings();

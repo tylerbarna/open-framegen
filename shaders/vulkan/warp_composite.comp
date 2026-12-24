@@ -26,6 +26,7 @@ layout(std430, binding = 5) readonly buffer CutFlagBuffer {
     uint CutFlag[];
 };
 layout(binding = 6, rgba8) uniform writeonly image2D OutTex;
+layout(binding = 7) uniform sampler2D RegionTex;  // 1 where the motion of a whole area is noise
 
 vec4 SampleCatmullRom5Tap(sampler2D tex, vec2 pos_px, vec2 inv_size) {
     vec2 tc = floor(pos_px - 0.5) + 0.5;
@@ -118,9 +119,11 @@ void main() {
     vec2 conf = occ.xy;
     float flow_rel = occ.z;
     float coh_rel = occ.w;
+    float region_bad = textureLod(RegionTex, uv, 0.0).r;
+    bool mix_only = region_bad > 0.99;
 
     vec2 v = textureLod(FlowTex, uv, 0.0).xy;
-    if (params.quality_mode < 2u && flow_rel > 0.60 && coh_rel > 0.60) {
+    if (params.quality_mode < 2u && !mix_only && flow_rel > 0.60 && coh_rel > 0.60) {
         vec4 gx = textureGather(FlowTex, uv, 0);
         vec4 gy = textureGather(FlowTex, uv, 1);
         vec2 v00 = vec2(gx.w, gy.w);
@@ -159,7 +162,7 @@ void main() {
     bool in1 = (p1.x >= 0.5 && p1.y >= 0.5 && p1.x <= fsize.x - 0.5 && p1.y <= fsize.y - 0.5);
 
     vec4 warped;
-    if (!in0 && !in1) {
+    if (mix_only || (!in0 && !in1)) {
         warped = mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha);
     } else {
         vec4 c0 = vec4(0.0, 0.0, 0.0, 1.0);
@@ -220,6 +223,7 @@ void main() {
             float still = max(still_d.r, max(still_d.g, still_d.b));
             fade *= clamp((max_cd / max(still, 0.001) - 0.40) / 0.40, 0.0, 1.0);
         }
+        fade = max(fade, region_bad);
         if (fade > 0.005)
             warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
     }

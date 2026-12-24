@@ -154,6 +154,44 @@ double compute_sharpness_ratio(const std::vector<uint8_t>& a, const std::vector<
     return detail(a) / std::max(detail(b), 1e-9);
 }
 
+// Share of 8x8 blocks (%) with far more edges than the real frame has anywhere within 16 px. Torn motion adds edges that
+// exist in no real frame. PSNR hardly notices them, the eye does. Edges that are only a little out of place don't count.
+double compute_torn_pct(const std::vector<uint8_t>& pred, const std::vector<uint8_t>& real, uint32_t w, uint32_t h) {
+    const int bw = static_cast<int>(w / 8u);
+    const int bh = static_cast<int>(h / 8u);
+    if (pred.size() != real.size() || bw < 1 || bh < 1) return 0.0;
+    auto block_detail = [&](const std::vector<uint8_t>& img) {
+        auto luma = [&img](size_t p) {
+            return 0.2126f * img[p * 4u] + 0.7152f * img[p * 4u + 1u] + 0.0722f * img[p * 4u + 2u];
+        };
+        std::vector<float> out(static_cast<size_t>(bw) * bh, 0.0f);
+        for (int y = 0; y < bh * 8 - 1; ++y) {
+            for (int x = 0; x < bw * 8 - 1; ++x) {
+                const size_t p = static_cast<size_t>(y) * w + x;
+                const float l = luma(p);
+                out[static_cast<size_t>(y / 8) * bw + x / 8] +=
+                    (std::abs(luma(p + 1) - l) + std::abs(luma(p + w) - l)) / 64.0f;
+            }
+        }
+        return out;
+    };
+    const auto dp = block_detail(pred);
+    const auto dr = block_detail(real);
+    uint64_t torn = 0;
+    for (int y = 0; y < bh; ++y) {
+        for (int x = 0; x < bw; ++x) {
+            float near_real = 0.0f;
+            for (int j = std::max(0, y - 2); j <= std::min(bh - 1, y + 2); ++j) {
+                for (int i = std::max(0, x - 2); i <= std::min(bw - 1, x + 2); ++i) {
+                    near_real = std::max(near_real, dr[static_cast<size_t>(j) * bw + i]);
+                }
+            }
+            if (dp[static_cast<size_t>(y) * bw + x] > 1.4f * near_real + 3.0f) ++torn;
+        }
+    }
+    return 100.0 * static_cast<double>(torn) / (static_cast<double>(bw) * bh);
+}
+
 double compute_luma_ssim(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
     if (a.size() != b.size() || w < 8 || h < 8) return 0.0;
     auto luma_at = [&](const std::vector<uint8_t>& buf, uint32_t x, uint32_t y) -> double {
@@ -811,7 +849,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
                     return 1;
                 }
-                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness\n";
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct\n";
             }
 
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
@@ -863,6 +901,7 @@ int wmain(int argc, wchar_t** argv) {
                     double ui_psnr = 0.0;
                     const bool has_ui = !ui_mask.empty() && compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, ui_mask, ui_psnr);
                     const double sharpness = csv.is_open() ? compute_sharpness_ratio(pred, gt_odd.rgba, width, height) : 0.0;
+                    const double torn_pct = csv.is_open() ? compute_torn_pct(pred, gt_odd.rgba, width, height) : 0.0;
                     const std::vector<uint8_t> csv_curr = csv.is_open() ? curr_even.rgba : std::vector<uint8_t>{};
                     const std::vector<uint8_t> csv_gt = csv.is_open() ? gt_odd.rgba : std::vector<uint8_t>{};
                     if (!out_dir.empty()) {
@@ -907,7 +946,7 @@ int wmain(int argc, wchar_t** argv) {
                         csv << ',' << third << ',' << two_thirds << ',';
                         if (has_ui) csv << ui_psnr;
                         // Very high when the recording stored the same frame twice: nothing to interpolate, so skip those rows.
-                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << '\n';
+                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << ',' << torn_pct << '\n';
                     }
                 }
                 if (csv.is_open()) csv_prev = std::move(curr_even.rgba);

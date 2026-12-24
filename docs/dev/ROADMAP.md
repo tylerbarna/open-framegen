@@ -15,7 +15,8 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Recognise see-through HUD | Done |
 | Recognise faint HUD over busy scenery | Done with an edge average over about 12 frames. The faintest labels still break up, and scrolling menus lose a little |
 | Better hardware flow level at 1440p | Done |
-| Fade instead of shredding where motion can't be matched | Done. Hardware flow hides some bad motion from the check, so it fades less than it should |
+| Fade instead of shredding where motion can't be matched | Done, now for whole areas: a third to a half fewer torn blocks. They become soft double images, not correct ones |
+| Find the right motion in fast fights | Open, and now the largest visible fault. Double images are calmer than shards but still wrong |
 | Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |

@@ -471,6 +471,8 @@ struct VulkanFrameInterpolator::Impl {
     PipelineObj pipe_flow_level_balanced;
     PipelineObj pipe_flow_median;
     PipelineObj pipe_disocclusion;
+    PipelineObj pipe_motion_cells;
+    PipelineObj pipe_motion_regions;
     PipelineObj pipe_hud_mask;
     PipelineObj pipe_hud_dilate;
     PipelineObj pipe_warp_composite;
@@ -485,6 +487,8 @@ struct VulkanFrameInterpolator::Impl {
     TextureHandle occ_conf;
     TextureHandle flow_final_8;
     TextureHandle occ_conf_8;
+    TextureHandle motion_cells;    // one value per 16x16 px: how bad the motion is
+    TextureHandle motion_regions;  // the same, averaged over 5x5 cells: 1 = mix both frames instead of moving them
     TextureHandle hud_seed;
     TextureHandle hud_mask;
     TextureHandle hud_edges;  // running average of luma gradients, packed into 32 bits
@@ -510,6 +514,8 @@ struct VulkanFrameInterpolator::Impl {
             destroy_pipe(pipe_flow_level_balanced);
             destroy_pipe(pipe_flow_median);
             destroy_pipe(pipe_disocclusion);
+            destroy_pipe(pipe_motion_cells);
+            destroy_pipe(pipe_motion_regions);
             destroy_pipe(pipe_hud_mask);
             destroy_pipe(pipe_hud_dilate);
             destroy_pipe(pipe_warp_composite);
@@ -843,9 +849,11 @@ VulkanFrameInterpolator::VulkanFrameInterpolator(
     impl_->pipe_flow_level_balanced = impl_->build_pipe(shader_dir, "flow_level_balanced.spv", {S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_flow_median = impl_->build_pipe(shader_dir, "flow_median.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_disocclusion = impl_->build_pipe(shader_dir, "disocclusion.spv", {S, S, S, I}, sizeof(FrameParamsCB));
+    impl_->pipe_motion_cells = impl_->build_pipe(shader_dir, "motion_cells.spv", {S, S, S, I}, sizeof(FrameParamsCB));
+    impl_->pipe_motion_regions = impl_->build_pipe(shader_dir, "motion_regions.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_hud_mask = impl_->build_pipe(shader_dir, "hud_mask.spv", {S, S, S, S, I, I}, sizeof(FrameParamsCB));
     impl_->pipe_hud_dilate = impl_->build_pipe(shader_dir, "hud_dilate.spv", {S, S, S, S, I}, sizeof(FrameParamsCB));
-    impl_->pipe_warp_composite = impl_->build_pipe(shader_dir, "warp_composite.spv", {S, S, S, S, S, B, I}, sizeof(FrameParamsCB));
+    impl_->pipe_warp_composite = impl_->build_pipe(shader_dir, "warp_composite.spv", {S, S, S, S, S, B, I, S}, sizeof(FrameParamsCB));
     impl_->pipe_fps_overlay = impl_->build_pipe(shader_dir, "fps_overlay.spv", {I}, sizeof(FpsOverlayCB));
 
     VkBufferCreateInfo bci{};
@@ -904,6 +912,8 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     impl_->occ_conf = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->flow_final_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     impl_->occ_conf_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->motion_cells = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->motion_regions = impl_->create_tex((width + 15u) / 16u, (height + 15u) / 16u, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_seed = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_edges = impl_->create_tex(width, height, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
     impl_->hud_mask = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -1069,6 +1079,25 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
              {false, active_occ_out, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
             &cb, sizeof(cb), (active_occ_out.impl->width + 15u) / 16u, (active_occ_out.impl->height + 15u) / 16u);
         impl_->transition(cmd, active_occ_out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        // Areas where the motion as a whole is noise
+        const uint32_t cw = impl_->motion_cells.impl->width;
+        const uint32_t ch = impl_->motion_cells.impl->height;
+        auto cb_cells = impl_->make_cb(width_, height_, active_flow_out.impl->width, active_flow_out.impl->height, cw, ch, 0u, 0.5f, cfg_, active_quality_);
+        impl_->transition(cmd, impl_->motion_cells, VK_IMAGE_LAYOUT_GENERAL);
+        impl_->bind_and_dispatch(cmd, impl_->pipe_motion_cells,
+            {{false, impl_->luma_pyr[0][luma_occ_lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, impl_->luma_pyr[1][luma_occ_lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, active_flow_out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, impl_->motion_cells, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
+            &cb_cells, sizeof(cb_cells), (cw + 7u) / 8u, (ch + 7u) / 8u);
+        impl_->transition(cmd, impl_->motion_cells, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        impl_->transition(cmd, impl_->motion_regions, VK_IMAGE_LAYOUT_GENERAL);
+        impl_->bind_and_dispatch(cmd, impl_->pipe_motion_regions,
+            {{false, impl_->motion_cells, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
+             {false, impl_->motion_regions, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
+            &cb_cells, sizeof(cb_cells), (cw + 7u) / 8u, (ch + 7u) / 8u);
+        impl_->transition(cmd, impl_->motion_regions, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     if (do_ts) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, impl_->ts_pool, 4);
 
@@ -1143,6 +1172,7 @@ void VulkanFrameInterpolator::render_phase(float alpha, const TextureHandle& out
     impl_->transition(cmd, impl_->ring[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     impl_->transition(cmd, active_flow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     impl_->transition(cmd, active_occ, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    impl_->transition(cmd, impl_->motion_regions, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     impl_->transition(cmd, impl_->hud_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     impl_->transition(cmd, out_tex, VK_IMAGE_LAYOUT_GENERAL);
 
@@ -1154,7 +1184,8 @@ void VulkanFrameInterpolator::render_phase(float alpha, const TextureHandle& out
          {false, active_occ, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
          {false, impl_->hud_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
          {true, {}, VK_IMAGE_LAYOUT_UNDEFINED, impl_->cut_flag_buf, sizeof(uint32_t)},
-         {false, out_tex, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
+         {false, out_tex, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0},
+         {false, impl_->motion_regions, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0}},
         &cb, sizeof(cb), (width_ + 15u) / 16u, (height_ + 15u) / 16u);
 
     if (do_ts) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, impl_->ts_pool, 6);

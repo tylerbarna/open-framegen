@@ -1,0 +1,72 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D PrevLumaQtr;
+layout(binding = 1) uniform sampler2D CurrLumaQtr;
+layout(binding = 2) uniform sampler2D FlowQtr;
+layout(binding = 3, r8) uniform writeonly image2D OutCellTex;
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+// The disocclusion flags judge single texels. In fast fights the motion of a whole area can be noise, and deciding pixel by
+// pixel then leaves shards. This pass and motion_regions.comp find such areas, and the warp mixes both frames there instead.
+
+// How bad the motion is in each 16x16 px cell, from 4 points.
+// src_level_size is the size of the flow texture, dst_level_size the number of cells.
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    vec2 fsize = vec2(params.full_size);
+    vec2 inv_full = 1.0 / fsize;
+    vec2 to_flow = vec2(params.src_level_size) * inv_full;
+    int reach = max(1, int(8.0 * to_flow.x + 0.5));  // 8 px
+    float bad = 0.0;
+
+    for (int k = 0; k < 4; ++k) {
+        vec2 pos = vec2(dtid) * 16.0 + vec2((k & 1) != 0 ? 12.0 : 4.0, (k & 2) != 0 ? 12.0 : 4.0);
+        ivec2 p = ClampCoord(ivec2(pos * to_flow), params.src_level_size);
+        vec2 v = texelFetch(FlowQtr, p, 0).xy;
+
+        // The frames still differ after moving, and moving did not clearly help.
+        vec2 p0 = pos - 0.5 * v;
+        vec2 p1 = pos + 0.5 * v;
+        float moved = abs(textureLod(PrevLumaQtr, p0 * inv_full, 0.0).r - textureLod(CurrLumaQtr, p1 * inv_full, 0.0).r);
+        float still = abs(textureLod(PrevLumaQtr, pos * inv_full, 0.0).r - textureLod(CurrLumaQtr, pos * inv_full, 0.0).r);
+        bool inside = all(greaterThanEqual(min(p0, p1), vec2(0.0))) && all(lessThanEqual(max(p0, p1), fsize));
+        float mismatch = inside
+            ? clamp((moved - 0.05) / 0.05, 0.0, 1.0) * clamp((moved / max(still, 0.001) - 0.30) / 0.40, 0.0, 1.0)
+            : 0.0;
+
+        // Three or more motions around one point. A clean edge between two objects has only two.
+        vec2 l = texelFetch(FlowQtr, ClampCoord(p + ivec2(-reach, 0), params.src_level_size), 0).xy;
+        vec2 r = texelFetch(FlowQtr, ClampCoord(p + ivec2( reach, 0), params.src_level_size), 0).xy;
+        vec2 u = texelFetch(FlowQtr, ClampCoord(p + ivec2(0, -reach), params.src_level_size), 0).xy;
+        vec2 d = texelFetch(FlowQtr, ClampCoord(p + ivec2(0,  reach), params.src_level_size), 0).xy;
+        float chaos = min(
+            min(length(l - r), length(u - d)),
+            min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
+
+        bad += max(mismatch, clamp((chaos - 8.0) / 12.0, 0.0, 1.0));
+    }
+    imageStore(OutCellTex, ivec2(dtid), vec4(0.25 * bad));
+}

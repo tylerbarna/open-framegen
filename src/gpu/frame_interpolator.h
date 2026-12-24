@@ -143,6 +143,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_balanced_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_median_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_disocclusion_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_motion_cells_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_motion_regions_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
@@ -161,6 +163,8 @@ private:
     TexView nvof_occ_;    // 1/4 forward-backward NVOFA occlusion prior
     TexView flow_final_8_; // 1/8 median-filtered (Performance preset)
     TexView occ_conf_8_;   // 1/8 (c_prev, c_curr) (Performance preset)
+    TexView motion_cells_;   // one value per 16x16 px: how bad the motion is
+    TexView motion_regions_; // the same, averaged over 5x5 cells: 1 = mix both frames instead of moving them
     TexView hud_seed_;    // full res
     TexView hud_mask_;    // full res dilated
     TexView hud_edges_;   // full res running average of luma gradients, packed into 32 bits

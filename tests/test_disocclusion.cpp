@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     const double chaos_psnr = roi_psnr(
         chaos_px, chaos_mix, W, kPatchX + 12u, kPatchY + 12u, kPatchX + kPatchSize - 12u, kPatchY + kPatchSize - 12u);
     std::cout << "Unmatchable patch vs plain mix: " << chaos_psnr << " dB\n";
-    if (chaos_psnr < 12.0) {  // 12.9 with the fade, 10.5 without
+    if (chaos_psnr < 25.0) {  // 41 when the area is mixed as a whole, 13 when each pixel decides on its own
         std::cerr << "FAIL: Area without matching motion was torn into fragments instead of fading\n";
         return 1;
     }
