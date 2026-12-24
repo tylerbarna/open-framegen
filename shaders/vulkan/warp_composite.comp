@@ -85,6 +85,15 @@ bool SameCornerFlow(vec2 a, vec2 b) {
     return dot(d, d) < 0.0625;
 }
 
+// Solid HUD takes the nearer frame; see-through HUD mixes both, since the scene shows through it.
+vec4 CompositeStationaryHud(vec4 p_px, vec4 c_px) {
+    vec3 d = abs(p_px.rgb - c_px.rgb);
+    float ui_diff = max(d.r, max(d.g, d.b));
+    vec4 ui_near = (params.alpha < 0.5) ? p_px : c_px;
+    float trans_t = clamp((ui_diff - params.hud_diff_thresh) / max(params.hud_diff_thresh * 1.5, 0.01), 0.0, 1.0);
+    return mix(ui_near, mix(p_px, c_px, params.alpha), trans_t);
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
@@ -102,7 +111,7 @@ void main() {
 
     float hud = texelFetch(HudMaskTex, px, 0).r;
     if (hud >= 0.995) {
-        imageStore(OutTex, px, (params.alpha < 0.5) ? texelFetch(PrevTex, px, 0) : texelFetch(CurrTex, px, 0));
+        imageStore(OutTex, px, CompositeStationaryHud(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0)));
         return;
     }
 
@@ -205,10 +214,26 @@ void main() {
         }
 
         warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5);
+
+        // Where no motion fits, warping tears the picture into fragments and a plain mix of both frames looks calmer.
+        // Only where the two warped frames disagree: if they agree the motion was right, however messy its neighbours.
+        float unreliable = 1.0 - clamp(mix(1.0, flow_rel, ambig) * coh_rel, 0.0, 1.0);
+        float disagree = (in0 && in1) ? clamp((max_cd - 0.06) / 0.12, 0.0, 1.0) : 1.0;
+        float fade = unreliable * disagree;
+        if (fade > 0.005 && in0 && in1) {
+            // Next to moving objects the flags above are often wrong. If moving the frames made them agree much better
+            // than leaving them in place, the motion does explain this pixel, and a plain mix would blend object and
+            // background.
+            vec3 still_d = abs(texelFetch(PrevTex, px, 0).rgb - texelFetch(CurrTex, px, 0).rgb);
+            float still = max(still_d.r, max(still_d.g, still_d.b));
+            fade *= clamp((max_cd / max(still, 0.001) - 0.40) / 0.40, 0.0, 1.0);
+        }
+        if (fade > 0.005)
+            warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
     }
 
     if (hud > 0.001) {
-        vec4 ui_src = (params.alpha < 0.5) ? texelFetch(PrevTex, px, 0) : texelFetch(CurrTex, px, 0);
+        vec4 ui_src = CompositeStationaryHud(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0));
         imageStore(OutTex, px, mix(warped, ui_src, hud));
     } else {
         imageStore(OutTex, px, warped);

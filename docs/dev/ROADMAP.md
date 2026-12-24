@@ -1,0 +1,43 @@
+# Long-term plan
+
+Where the project is going and why. Results behind each point are in [NOTEBOOK.md](NOTEBOOK.md).
+
+**Goal:** generated frames that hold up in fast games, for under 3 ms of GPU time per cycle at 1440p on an RTX 2080. Windows comes first; Linux and macOS follow with the same shaders.
+
+**How changes are judged:** recorded gameplay, with every second frame hidden and rebuilt, plus the synthetic scenes. No single score decides: whole-frame PSNR rewards blur, so sharpness, SSIM, the HUD score and the images themselves count too.
+
+## 1. Better classical interpolation
+
+| Step | State |
+| :--- | :--- |
+| Move motion vectors to the in-between moment (splatting) | Done |
+| Snap motion edges to object edges | Done. A much longer version was tested and added nothing |
+| Recognise see-through HUD | Done. Labels over fast, detailed scenery still break up |
+| Better hardware flow level at 1440p | Done |
+| Fade instead of shredding where motion can't be matched | Done. Hardware flow hides some bad motion from the check, so it fades less than it should |
+| Scenery tearing beside HUD elements | Open |
+| One garbled frame when the whole HUD disappears | Open |
+| HUD detection in the Performance preset | Open |
+
+## 2. Lower cost
+
+| Step | State |
+| :--- | :--- |
+| Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
+| Shader flow, the largest pass without NVIDIA hardware | Open |
+| Static-HUD pass, about 0.2 ms at 1440p | Open |
+
+## 3. A small neural network (research)
+
+Optical flow can only move pixels that exist. Spinning characters, flames and newly revealed background need something that can fill in.
+
+- A full network (RIFE 4.25-lite) looked much smoother in combat but took 30-39 ms per 1440p frame on an RTX 2080, over ten times the budget. It also blurred the HUD, which our mask can fix.
+- The realistic version is small: run at a quarter of the resolution or less, only correct the flow and the blend weights, and leave the pixels and HUD to the existing shaders.
+- It has to run as ordinary compute shaders with weights in readable files, because the project ships no binaries.
+- Go or no-go: under 1.5 ms extra at 1440p on an RTX 2080, and clearly better on the combat clips. Prototype and measure outside the app first.
+
+## 4. Proof on real systems
+
+- A live session on a real game, compared side by side with the overlay off.
+- Any AMD desktop card, Intel Arc, and more displays.
+- A live Linux session.

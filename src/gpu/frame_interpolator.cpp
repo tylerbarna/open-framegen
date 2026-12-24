@@ -4,8 +4,11 @@
 #include "gpu/shader_compiler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
+#include <thread>
 
 namespace ofg {
 
@@ -13,6 +16,21 @@ namespace {
 
 uint32_t div_ceil_2(uint32_t v) {
     return std::max(1u, (v + 1u) / 2u);
+}
+
+// Waits for a GPU query, but not forever: a result that never arrives would otherwise spin one CPU core for good.
+HRESULT wait_query(ID3D11DeviceContext* context, ID3D11Query* query, void* data, UINT size) {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    HRESULT hr = context->GetData(query, data, size, 0u);
+    while (hr == S_FALSE) {
+        if (std::chrono::steady_clock::now() > give_up) {
+            std::cerr << "GPU timer result did not arrive within 2 s; skipping it\n";
+            return DXGI_ERROR_WAIT_TIMEOUT;
+        }
+        std::this_thread::yield();
+        hr = context->GetData(query, data, size, 0u);
+    }
+    return hr;
 }
 
 } // namespace
@@ -282,30 +300,21 @@ void FrameInterpolator::stamp_analysis(int slot, int idx) {
 bool FrameInterpolator::try_read_analysis_slot(int slot, bool blocking) {
     auto& aq = analysis_queries_[slot];
     if (!aq.pending) return false;
-    const UINT flags = blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    auto read = [&](ID3D11Query* query, void* data, UINT size) {
+        return blocking ? wait_query(context_, query, data, size)
+                        : context_->GetData(query, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    };
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
-    HRESULT hr = context_->GetData(aq.disjoint.Get(), &disj, sizeof(disj), flags);
-    if (blocking) {
-        while (hr == S_FALSE) {
-            hr = context_->GetData(aq.disjoint.Get(), &disj, sizeof(disj), 0u);
-        }
-    } else if (hr == S_FALSE) {
-        return false;
-    }
+    const HRESULT hr = read(aq.disjoint.Get(), &disj, sizeof(disj));
+    if (hr == S_FALSE) return false;
     if (hr != S_OK) {
         aq.pending = false;
         return false;
     }
     uint64_t t[6]{};
     for (int i = 0; i < 6; ++i) {
-        HRESULT thr = context_->GetData(aq.ts[i].Get(), &t[i], sizeof(t[i]), flags);
-        if (blocking) {
-            while (thr == S_FALSE) {
-                thr = context_->GetData(aq.ts[i].Get(), &t[i], sizeof(t[i]), 0u);
-            }
-        } else if (thr == S_FALSE) {
-            return false;
-        }
+        const HRESULT thr = read(aq.ts[i].Get(), &t[i], sizeof(t[i]));
+        if (thr == S_FALSE) return false;
         if (thr != S_OK) {
             aq.pending = false;
             return false;
@@ -329,34 +338,23 @@ bool FrameInterpolator::try_read_analysis_slot(int slot, bool blocking) {
 bool FrameInterpolator::try_read_warp_slot(int slot, bool blocking) {
     auto& wq = warp_queries_[slot];
     if (!wq.pending) return false;
-    const UINT flags = blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    auto read = [&](ID3D11Query* query, void* data, UINT size) {
+        return blocking ? wait_query(context_, query, data, size)
+                        : context_->GetData(query, data, size, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    };
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
-    HRESULT hr = context_->GetData(wq.disjoint.Get(), &disj, sizeof(disj), flags);
-    if (blocking) {
-        while (hr == S_FALSE) {
-            hr = context_->GetData(wq.disjoint.Get(), &disj, sizeof(disj), 0u);
-        }
-    } else if (hr == S_FALSE) {
-        return false;
-    }
+    const HRESULT hr = read(wq.disjoint.Get(), &disj, sizeof(disj));
+    if (hr == S_FALSE) return false;
     if (hr != S_OK) {
         wq.pending = false;
         return false;
     }
     uint64_t t0 = 0;
     uint64_t t1 = 0;
-    HRESULT h0 = context_->GetData(wq.ts[0].Get(), &t0, sizeof(t0), flags);
-    if (blocking) {
-        while (h0 == S_FALSE) h0 = context_->GetData(wq.ts[0].Get(), &t0, sizeof(t0), 0u);
-    } else if (h0 == S_FALSE) {
-        return false;
-    }
-    HRESULT h1 = context_->GetData(wq.ts[1].Get(), &t1, sizeof(t1), flags);
-    if (blocking) {
-        while (h1 == S_FALSE) h1 = context_->GetData(wq.ts[1].Get(), &t1, sizeof(t1), 0u);
-    } else if (h1 == S_FALSE) {
-        return false;
-    }
+    const HRESULT h0 = read(wq.ts[0].Get(), &t0, sizeof(t0));
+    if (h0 == S_FALSE) return false;
+    const HRESULT h1 = read(wq.ts[1].Get(), &t1, sizeof(t1));
+    if (h1 == S_FALSE) return false;
     wq.pending = false;
     if (h0 == S_OK && h1 == S_OK && !disj.Disjoint && disj.Frequency > 0 && t1 > t0) {
         last_timings_.pass4_warp_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(disj.Frequency);
