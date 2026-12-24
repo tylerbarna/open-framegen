@@ -9,7 +9,7 @@ Texture2D<float>  PrevLumaQtr   : register(t4);
 Texture2D<float>  CurrLumaQtr   : register(t5);
 
 RWTexture2D<unorm float>  OutLumaR8   : register(u0);
-RWTexture2D<float>        OutLumaHalf : register(u1);
+RWTexture2D<float2>       OutLumaHalf : register(u1);
 RWTexture2D<float2>       OutFlowTex  : register(u0);
 RWTexture2D<uint>         SplatFwdOut : register(u0);
 RWTexture2D<uint>         SplatBwdOut : register(u1);
@@ -30,13 +30,17 @@ void CSPackLumaR8(uint3 dtid : SV_DispatchThreadID)
     int2 p01 = ClampCoord(base + int2(0, 1), full_size);
     int2 p11 = ClampCoord(base + int2(1, 1), full_size);
 
-    float y00 = Rec709Luma(SrcColorTex.Load(int3(p00, 0)).rgb);
-    float y10 = Rec709Luma(SrcColorTex.Load(int3(p10, 0)).rgb);
-    float y01 = Rec709Luma(SrcColorTex.Load(int3(p01, 0)).rgb);
-    float y11 = Rec709Luma(SrcColorTex.Load(int3(p11, 0)).rgb);
+    float3 c00 = SrcColorTex.Load(int3(p00, 0)).rgb;
+    float3 c10 = SrcColorTex.Load(int3(p10, 0)).rgb;
+    float3 c01 = SrcColorTex.Load(int3(p01, 0)).rgb;
+    float3 c11 = SrcColorTex.Load(int3(p11, 0)).rgb;
+    float y00 = Rec709Luma(c00);
+    float y10 = Rec709Luma(c10);
+    float y01 = Rec709Luma(c01);
+    float y11 = Rec709Luma(c11);
     float y_avg = 0.25f * (y00 + y10 + y01 + y11);
 
-    OutLumaHalf[dtid.xy] = y_avg;
+    OutLumaHalf[dtid.xy] = LumaChroma(0.25f * (c00 + c10 + c01 + c11));
 
     if (_pad2 > 1.5f)
     {

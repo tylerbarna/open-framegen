@@ -431,8 +431,8 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         uint32_t lw = div_ceil_2(width);
         uint32_t lh = div_ceil_2(height);
         for (int lvl = 0; lvl < 4; ++lvl) {
-            impl_->luma_pyr[0][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-            impl_->luma_pyr[1][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            impl_->luma_pyr[0][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            impl_->luma_pyr[1][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
             lw = div_ceil_2(lw);
             lh = div_ceil_2(lh);
         }

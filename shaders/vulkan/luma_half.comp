@@ -18,10 +18,16 @@ layout(push_constant) uniform FrameParams {
 } params;
 
 layout(binding = 0) uniform sampler2D SrcColorTex;
-layout(binding = 1, r16f) uniform writeonly image2D OutLumaTex;
+layout(binding = 1, rg16f) uniform writeonly image2D OutLumaTex;
 
 float Rec709Luma(vec3 rgb) {
     return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Matching features: brightness plus a red-blue difference, so surfaces of equal brightness but
+// different hue stay distinguishable.
+vec2 LumaChroma(vec3 rgb) {
+    return vec2(Rec709Luma(rgb), 0.5 * (rgb.r - rgb.b));
 }
 
 ivec2 ClampCoord(ivec2 p, uvec2 size) {
@@ -39,6 +45,5 @@ void main() {
     vec3 c01 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(0, 1), params.src_level_size), 0).rgb;
     vec3 c11 = texelFetch(SrcColorTex, ClampCoord(base + ivec2(1, 1), params.src_level_size), 0).rgb;
 
-    float y = 0.25 * (Rec709Luma(c00) + Rec709Luma(c10) + Rec709Luma(c01) + Rec709Luma(c11));
-    imageStore(OutLumaTex, ivec2(dtid), vec4(y, 0.0, 0.0, 1.0));
+    imageStore(OutLumaTex, ivec2(dtid), vec4(LumaChroma(0.25 * (c00 + c10 + c01 + c11)), 0.0, 1.0));
 }

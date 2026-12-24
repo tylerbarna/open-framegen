@@ -1,11 +1,18 @@
 #include "common.hlsli"
 
-Texture2D<float>  PrevLumaTex   : register(t0);
-Texture2D<float>  CurrLumaTex   : register(t1);
+Texture2D<float2> PrevLumaTex   : register(t0);
+Texture2D<float2> CurrLumaTex   : register(t1);
 Texture2D<float2> CoarseFlowTex : register(t2);
 Texture2D<float2> FlowInTex     : register(t0);
 
 RWTexture2D<float2> OutFlowTex  : register(u0);
+
+// Difference of LumaChroma features.
+float FeatureDiff(float2 a, float2 b)
+{
+    float2 d = abs(a - b);
+    return d.x + d.y;
+}
 
 bool SameFlowCand(float2 a, float2 b)
 {
@@ -25,9 +32,9 @@ float EvalPatchSAD3x3(float2 pos_lvl, float2 v_lvl, float2 inv_size)
             float2 p = pos_lvl + float2(float(ox), float(oy));
             float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
             float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
-            float l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
-            cost += abs(l0 - l1);
+            float2 l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
+            float2 l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
+            cost += FeatureDiff(l0, l1);
         }
     }
     return cost;
@@ -50,9 +57,9 @@ float EvalPatchSAD17(float2 pos_lvl, float2 v_lvl, float2 inv_size)
         float2 p = pos_lvl + kOuter[i];
         float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
         float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-        float l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
-        float l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
-        cost += abs(l0 - l1);
+        float2 l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
+        float2 l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
+        cost += FeatureDiff(l0, l1);
     }
     return cost;
 }
@@ -77,9 +84,9 @@ float EvalPatchSADFine(float2 pos_lvl, float2 v_lvl, float2 inv_size)
             float2 p = pos_lvl + kMid[i];
             float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
             float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
-            float l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
-            cost += abs(l0 - l1);
+            float2 l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
+            float2 l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
+            cost += FeatureDiff(l0, l1);
         }
     }
     return cost;

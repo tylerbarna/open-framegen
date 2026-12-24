@@ -19,6 +19,7 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 | Occlusion trigger on flow discontinuity alone | Cost 5-9 dB on plain motion, neutral on scenes. Removed. |
 | 0.2.3 flow search with the new median | Best on synthetic tests, 18 dB on the repeating grid. Rejected. |
 | 0.2.3 flow search at one or two levels only | Each mix trades one weakness for another. Rejected. |
+| Occlusion hypothesis test in the warp pass (use one frame where the other is covered) | Wrong diagnosis: 0.7-2.6 dB worse on scenes, up to 1 ms slower. Never shipped. |
 | Locking output slots to DWM's refresh clock | No fewer skips on hardware, more delay. Removed. |
 | Dropping NVOFA hints when the cut flag is late | Fails `test_nvof_backend` every time. Reverted. |
 
@@ -34,7 +35,6 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 ## Open questions
 
 - [ ] Linux (low priority, Windows comes first): shaders compile, C++ not compiled, nothing run. CI will build it on push.
-- [ ] Leading edges with shader flow: 17 dB vs 33 dB in 0.2.3 (`test_disocclusion`).
 - [ ] No real game tested. (5-minute soak: no leak.)
 - [ ] Lifecycle untested: a real driver reset (only simulated) and a display mode change on one monitor.
 - [ ] `Install.ps1` and the Inno Setup installer not run.
@@ -60,3 +60,12 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Focus loss, minimize and hide with the foreground gate on: 6 pauses in 23 s, resumed each time, clean exit.
 - `achieved_output_fps` now only counts presents whose interval was measured. It still reads high (152-154 vs 144) if the window is being drag-resized: each new size yields an extra captured frame. Undisturbed stretches hold 144.
 - Release zip (`package_release.ps1`) extracted with `Expand-Archive` and run with the build's shader folders hidden: `--check` PASS, bundled profile found, GUI self-test exit 0. The zip has backslash paths when made with Windows PowerShell 5.1 (non-Windows unzip tools misread it); CI uses `pwsh`.
+
+### 2026-12-24: leading edges with shader flow (fixed)
+
+- Cause: **the flow search matched luma only.** In `test_disocclusion` the box has luma 0.50-0.56 and the background just ahead of it 0.44-0.62, so the object's front 8 px got random motion (-6 to -15 instead of +12). Found by dumping the flow at each pyramid level; two rounds of reasoning from the final image pointed at the wrong stage. 0.2.3's 33 dB was at least partly luck.
+- Fix: the pyramid stores luma and 0.5 * (R - B) (RG16F); cost = |d luma| + |d chroma|. Weight 0 reproduces the old numbers exactly.
+- Leading edge 17.0 -> 31.9 dB, wake 30.2 -> 27.8 dB. Scenes at 540p: Quality 30.70 -> 31.03, Balanced 30.81 -> 30.79, Performance 28.59 -> 29.33. Mean over 3 resolutions x Quality/Balanced: 30.66 -> 30.75, i.e. nearly neutral. 720p is mixed (Balanced 30.91 -> 30.67).
+- Weights 0.25 / 0.5 / 1 / 2 tried; 1 was best overall, 2 lost 2 dB on one scene at 640x360.
+- Flow pass at 1440p on the 2080: 1.50 ms vs 1.56-1.91 before (alternating, 3 rounds). First timing run was 3.5x off because the GPU had dropped to idle clocks: alternate and repeat.
+- `test_diagnostics_and_viewport` judged one moment of the repeating grid and missed its 2.0 dB limit by 0.04. Now averages 8 moments with a 3.0 dB limit (old shader 3.32, new 3.42).

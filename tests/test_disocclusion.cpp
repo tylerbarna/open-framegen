@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
     const double wake_psnr_ofg = roi_psnr(out_px, gt_mid, W, wake_x0, wake_y0, wake_x1, wake_y1);
     const double wake_psnr_naive = roi_psnr(naive_px, gt_mid, W, wake_x0, wake_y0, wake_x1, wake_y1);
 
+    // Object and background have nearly equal luma here, so this also needs colour-aware matching.
     // Leading occlusion zone: where f2 has foreground [184..190) and gt_mid/f1 have background
     const uint32_t occ_x0 = static_cast<uint32_t>(kFgStartX + 1.5f * kVx + 64.0f);
     const uint32_t occ_x1 = static_cast<uint32_t>(kFgStartX + 2.0f * kVx + 64.0f);
@@ -146,8 +147,8 @@ int main(int argc, char** argv) {
         std::cerr << "FAIL: Disocclusion wake PSNR did not beat naive 50/50 blend by >= 10 dB\n";
         return 1;
     }
-    if (occ_psnr_ofg < occ_psnr_naive + 3.0) {
-        std::cerr << "FAIL: Leading occlusion PSNR did not beat naive 50/50 blend by >= 3 dB\n";
+    if (occ_psnr_ofg < occ_psnr_naive + 10.0) {
+        std::cerr << "FAIL: Leading occlusion PSNR did not beat naive 50/50 blend by >= 10 dB\n";
         return 1;
     }
 

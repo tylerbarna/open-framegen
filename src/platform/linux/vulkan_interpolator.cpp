@@ -890,8 +890,8 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     uint32_t lw = div_ceil_2(width);
     uint32_t lh = div_ceil_2(height);
     for (int lvl = 0; lvl < 4; ++lvl) {
-        impl_->luma_pyr[0][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        impl_->luma_pyr[1][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        impl_->luma_pyr[0][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        impl_->luma_pyr[1][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         lw = div_ceil_2(lw);
         lh = div_ceil_2(lh);
     }

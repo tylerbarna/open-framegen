@@ -155,8 +155,8 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     uint32_t lw = div_ceil_2(width);
     uint32_t lh = div_ceil_2(height);
     for (int lvl = 0; lvl < 4; ++lvl) {
-        luma_pyr_[0][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-        luma_pyr_[1][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        luma_pyr_[0][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        luma_pyr_[1][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
         lw = div_ceil_2(lw);
         lh = div_ceil_2(lh);
     }

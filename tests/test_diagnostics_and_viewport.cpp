@@ -181,37 +181,43 @@ int main(int argc, char** argv) {
             };
 
             for (const auto sc : {ofg::TestSceneKind::Parallax2D, ofg::TestSceneKind::Orbital3D, ofg::TestSceneKind::MotionGrid2D}) {
+                // Average the gain over several moments: a single frame of the repeating grid moves by
+                // half a dB for reasons unrelated to quality.
                 constexpr float kDt = 1.0f / 48.0f;
-                auto sf0 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, 1.20f, force_warp);
-                auto sf1 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, 1.20f + kDt, force_warp);
-                auto sf2 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, 1.20f + 2.0f * kDt, force_warp);
-                auto sgt = bgra_to_rgba(ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, 1.20f + 1.5f * kDt, force_warp));
-                auto sf1_rgba = bgra_to_rgba(sf1);
-                auto sf2_rgba = bgra_to_rgba(sf2);
+                constexpr int kMoments = 8;
+                double gain_sum = 0.0;
+                for (int m = 0; m < kMoments; ++m) {
+                    const float t0 = 1.20f + 0.37f * static_cast<float>(m);
+                    auto sf0 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0, force_warp);
+                    auto sf1 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + kDt, force_warp);
+                    auto sf2 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + 2.0f * kDt, force_warp);
+                    auto sgt = bgra_to_rgba(ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + 1.5f * kDt, force_warp));
+                    auto sf1_rgba = bgra_to_rgba(sf1);
+                    auto sf2_rgba = bgra_to_rgba(sf2);
 
-                interp.reset_temporal_state();
-                interp.upload_rgba8(eval_in.Get(), sf0, kEvalW, kEvalH);
-                interp.push_frame(eval_in.Get());
-                interp.upload_rgba8(eval_in.Get(), sf1, kEvalW, kEvalH);
-                interp.push_frame(eval_in.Get());
-                interp.upload_rgba8(eval_in.Get(), sf2, kEvalW, kEvalH);
-                interp.push_frame(eval_in.Get());
-                interp.render_phase(0.5f, eval_out.Get());
-                auto spred = interp.download_rgba8(eval_out.Get(), kEvalW, kEvalH);
+                    interp.reset_temporal_state();
+                    interp.upload_rgba8(eval_in.Get(), sf0, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.upload_rgba8(eval_in.Get(), sf1, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.upload_rgba8(eval_in.Get(), sf2, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.render_phase(0.5f, eval_out.Get());
+                    auto spred = interp.download_rgba8(eval_out.Get(), kEvalW, kEvalH);
 
-                std::vector<uint8_t> snaive(sf1_rgba.size(), 255);
-                for (size_t i = 0; i < sf1_rgba.size(); i += 4) {
-                    for (int c = 0; c < 3; ++c) {
-                        snaive[i + c] = static_cast<uint8_t>((static_cast<int>(sf1_rgba[i + c]) + static_cast<int>(sf2_rgba[i + c])) / 2);
+                    std::vector<uint8_t> snaive(sf1_rgba.size(), 255);
+                    for (size_t i = 0; i < sf1_rgba.size(); i += 4) {
+                        for (int c = 0; c < 3; ++c) {
+                            snaive[i + c] = static_cast<uint8_t>((static_cast<int>(sf1_rgba[i + c]) + static_cast<int>(sf2_rgba[i + c])) / 2);
+                        }
                     }
+                    const double p_ofg = psnr_rgb(spred, sgt);
+                    const double p_naive = psnr_rgb(snaive, sgt);
+                    gain_sum += p_ofg - p_naive;
                 }
-                const double p_ofg = psnr_rgb(spred, sgt);
-                const double p_naive = psnr_rgb(snaive, sgt);
-                if (!(p_ofg > p_naive + 2.0)) {
-                    std::cerr << "  [diag] scene=" << static_cast<int>(sc)
-                              << " p_ofg=" << p_ofg << " dB, p_naive=" << p_naive << " dB\n";
-                }
-                ASSERT_TRUE(p_ofg > p_naive + 2.0, "TestViewport interpolation beats naive 50/50 blend vs ground truth");
+                const double gain = gain_sum / kMoments;
+                std::cout << "Scene " << static_cast<int>(sc) << ": " << gain << " dB better than a 50/50 blend\n";
+                ASSERT_TRUE(gain > 3.0, "TestViewport interpolation beats naive 50/50 blend vs ground truth");
             }
         }
     }

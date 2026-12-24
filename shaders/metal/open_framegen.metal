@@ -32,6 +32,17 @@ inline float Rec709Luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
+// Matching features: brightness plus a red-blue difference, so surfaces of equal brightness but
+// different hue stay distinguishable.
+inline float2 LumaChroma(float3 rgb) {
+    return float2(Rec709Luma(rgb), 0.5f * (rgb.r - rgb.b));
+}
+
+inline float FeatureDiff(float2 a, float2 b) {
+    float2 d = abs(a - b);
+    return d.x + d.y;
+}
+
 inline uint2 ClampCoord(int2 p, uint2 size) {
     int2 clamped = clamp(p, int2(0, 0), int2(int(size.x) - 1, int(size.y) - 1));
     return uint2(clamped);
@@ -52,8 +63,7 @@ kernel void CSLumaHalf(
     float3 c01 = SrcColorTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).rgb;
     float3 c11 = SrcColorTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).rgb;
 
-    float y = 0.25f * (Rec709Luma(c00) + Rec709Luma(c10) + Rec709Luma(c01) + Rec709Luma(c11));
-    OutLumaTex.write(float4(y, 0.0f, 0.0f, 1.0f), dtid);
+    OutLumaTex.write(float4(LumaChroma(0.25f * (c00 + c10 + c01 + c11)), 0.0f, 1.0f), dtid);
 }
 
 kernel void CSDownsample2x(
@@ -66,13 +76,12 @@ kernel void CSDownsample2x(
         return;
 
     int2 base = int2(dtid) * 2;
-    float y00 = SrcLumaTex.read(ClampCoord(base + int2(0, 0), params.src_level_size)).r;
-    float y10 = SrcLumaTex.read(ClampCoord(base + int2(1, 0), params.src_level_size)).r;
-    float y01 = SrcLumaTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).r;
-    float y11 = SrcLumaTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).r;
+    float2 y00 = SrcLumaTex.read(ClampCoord(base + int2(0, 0), params.src_level_size)).rg;
+    float2 y10 = SrcLumaTex.read(ClampCoord(base + int2(1, 0), params.src_level_size)).rg;
+    float2 y01 = SrcLumaTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).rg;
+    float2 y11 = SrcLumaTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).rg;
 
-    float y = 0.25f * (y00 + y10 + y01 + y11);
-    OutLumaTex.write(float4(y, 0.0f, 0.0f, 1.0f), dtid);
+    OutLumaTex.write(float4(0.25f * (y00 + y10 + y01 + y11), 0.0f, 1.0f), dtid);
 }
 
 kernel void CSSceneCut(
@@ -177,9 +186,9 @@ inline float EvalPatchSAD3x3(
             float2 p = pos_lvl + float2(float(ox), float(oy));
             float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
             float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).r;
-            float l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).r;
-            cost += abs(l0 - l1);
+            float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+            float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+            cost += FeatureDiff(l0, l1);
         }
     }
     return cost;
@@ -203,9 +212,9 @@ inline float EvalPatchSAD17(
         float2 p = pos_lvl + kOuter[i];
         float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
         float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-        float l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).r;
-        float l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).r;
-        cost += abs(l0 - l1);
+        float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+        float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+        cost += FeatureDiff(l0, l1);
     }
     return cost;
 }
@@ -228,9 +237,9 @@ inline float EvalPatchSAD25(
         float2 p = pos_lvl + kMid[i];
         float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
         float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-        float l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).r;
-        float l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).r;
-        cost += abs(l0 - l1);
+        float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+        float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+        cost += FeatureDiff(l0, l1);
     }
     return cost;
 }

@@ -18,7 +18,7 @@ layout(push_constant) uniform FrameParams {
 } params;
 
 layout(binding = 0) uniform sampler2D SrcLumaTex;
-layout(binding = 1, r16f) uniform writeonly image2D OutLumaTex;
+layout(binding = 1, rg16f) uniform writeonly image2D OutLumaTex;
 
 ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
@@ -30,10 +30,10 @@ void main() {
         return;
 
     ivec2 base = ivec2(dtid) * 2;
-    float y00 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 0), params.src_level_size), 0).r;
-    float y10 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 0), params.src_level_size), 0).r;
-    float y01 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 1), params.src_level_size), 0).r;
-    float y11 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 1), params.src_level_size), 0).r;
+    vec2 y00 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 0), params.src_level_size), 0).rg;
+    vec2 y10 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 0), params.src_level_size), 0).rg;
+    vec2 y01 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(0, 1), params.src_level_size), 0).rg;
+    vec2 y11 = texelFetch(SrcLumaTex, ClampCoord(base + ivec2(1, 1), params.src_level_size), 0).rg;
 
-    imageStore(OutLumaTex, ivec2(dtid), vec4(0.25 * (y00 + y10 + y01 + y11), 0.0, 0.0, 1.0));
+    imageStore(OutLumaTex, ivec2(dtid), vec4(0.25 * (y00 + y10 + y01 + y11), 0.0, 1.0));
 }

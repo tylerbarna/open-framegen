@@ -31,6 +31,12 @@ bool SameFlowCand(vec2 a, vec2 b) {
     return dot(d, d) < 0.0625;
 }
 
+// Difference of LumaChroma features.
+float FeatureDiff(vec2 a, vec2 b) {
+    vec2 d = abs(a - b);
+    return d.x + d.y;
+}
+
 float EvalPatchSAD3x3(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
     float cost = 0.0;
     for (int oy = -1; oy <= 1; ++oy) {
@@ -38,9 +44,9 @@ float EvalPatchSAD3x3(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
             vec2 p = pos_lvl + vec2(float(ox), float(oy));
             vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
             vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
-            float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
-            float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
-            cost += abs(l0 - l1);
+            vec2 l0 = textureLod(PrevLumaTex, uv_prev, 0.0).rg;
+            vec2 l1 = textureLod(CurrLumaTex, uv_curr, 0.0).rg;
+            cost += FeatureDiff(l0, l1);
         }
     }
     return cost;
@@ -58,9 +64,9 @@ float EvalPatchSAD17(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
         vec2 p = pos_lvl + kOuter[i];
         vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
         vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
-        float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
-        float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
-        cost += abs(l0 - l1);
+        vec2 l0 = textureLod(PrevLumaTex, uv_prev, 0.0).rg;
+        vec2 l1 = textureLod(CurrLumaTex, uv_curr, 0.0).rg;
+        cost += FeatureDiff(l0, l1);
     }
     return cost;
 }
@@ -77,9 +83,9 @@ float EvalPatchSAD25(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
         vec2 p = pos_lvl + kMid[i];
         vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
         vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
-        float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
-        float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
-        cost += abs(l0 - l1);
+        vec2 l0 = textureLod(PrevLumaTex, uv_prev, 0.0).rg;
+        vec2 l1 = textureLod(CurrLumaTex, uv_curr, 0.0).rg;
+        cost += FeatureDiff(l0, l1);
     }
     return cost;
 }

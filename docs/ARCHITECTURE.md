@@ -63,7 +63,7 @@ On Linux (`shaders/vulkan/*.comp`, `src/platform/linux/`) and macOS (`shaders/me
 
 All passes share texture contracts so `NVOFA` and the three `HLSL` quality presets are hot-swappable:
 
-- **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level Rec.709 luma pyramid (`1/2`, `1/4`, `1/8`, `1/16`) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
+- **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level feature pyramid (`1/2`, `1/4`, `1/8`, `1/16`; Rec.709 luma in red, `0.5 * (R - B)` in green so the flow search can separate equally bright surfaces) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
 - **Pass 1A (`shaders/flow_pyramid.hlsl`):**
   - `Quality`: Coarse-to-fine `1/16 -> 1/8 -> 1/4` block matching (`5x5` dense patch, `5x5` search window, 8-neighbor half-texel + parabolic sub-pixel refinement) + `3x3` vector median filter.
   - `Balanced` (default for UMA/iGPUs such as AMD Radeon 780M & Intel Iris Xe): Full `5x5` search at `1/16` and `1/8`, followed by `CSFlowLevelBalanced` at `1/4` using a `13`-tap checkerboard `5x5` patch and `3x3` local search (~3-4x lower texture bandwidth at level 1 while preserving large-motion tracking).
