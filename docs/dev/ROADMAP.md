@@ -16,7 +16,6 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Recognise faint HUD over busy scenery | Done with an edge average over about 12 frames. The faintest labels still break up, and scrolling menus lose a little |
 | Better hardware flow level at 1440p | Done |
 | Fade instead of shredding where motion can't be matched | Done. Hardware flow hides some bad motion from the check, so it fades less than it should |
-| Front edge of moving objects in Balanced | Open. The fade costs 6 dB there in `test_disocclusion` (33.0 -> 26.6) |
 | Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |

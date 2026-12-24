@@ -188,8 +188,10 @@ int main(int argc, char** argv) {
         const double wake = roi_psnr(px, gt_mid, W, wake_x0, wake_y0, wake_x1, wake_y1);
         const double lead = roi_psnr(px, gt_mid, W, occ_x0, wake_y0, occ_x1, wake_y1);
         std::cout << "Shader preset " << static_cast<int>(quality) << ": wake " << wake << " dB, leading " << lead << " dB\n";
-        if (wake < wake_psnr_naive + 10.0 || lead < occ_psnr_naive + 10.0) {
-            std::cerr << "FAIL: Preset did not beat naive 50/50 blend by >= 10 dB next to the moving object\n";
+        // Measured gains: wake 15.5 to 20 dB; leading edge 19 to 20 dB, or 12 dB in Performance.
+        const double min_lead_gain = (quality == ofg::QualityPreset::Performance) ? 10.0 : 17.0;
+        if (wake < wake_psnr_naive + 14.0 || lead < occ_psnr_naive + min_lead_gain) {
+            std::cerr << "FAIL: Preset lost accuracy next to the moving object\n";
             return 1;
         }
     }
@@ -223,7 +225,7 @@ int main(int argc, char** argv) {
     const double chaos_psnr = roi_psnr(
         chaos_px, chaos_mix, W, kPatchX + 12u, kPatchY + 12u, kPatchX + kPatchSize - 12u, kPatchY + kPatchSize - 12u);
     std::cout << "Unmatchable patch vs plain mix: " << chaos_psnr << " dB\n";
-    if (chaos_psnr < 11.1) {  // 11.7 with the fade, 10.5 without
+    if (chaos_psnr < 12.0) {  // 12.9 with the fade, 10.5 without
         std::cerr << "FAIL: Area without matching motion was torn into fragments instead of fading\n";
         return 1;
     }

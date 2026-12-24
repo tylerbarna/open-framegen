@@ -117,8 +117,10 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - Sharpness (gradient relative to the real frame) was 1.055 before the fade and 1.013 after: the extra 5% was false edges from tearing. The fade's cost is a double exposure in those areas.
 - Mixing both frames under see-through HUD: HUD +0.29 dB, free.
 - First version, 11 clips: NVOFA 28.61 / HUD 28.34, Balanced 27.22 / HUD 27.72. **It had a regression:** background just uncovered behind an object lost 4 dB (Quality) to 9 dB (Balanced, Performance), because it exists in one frame only and the frames rightly disagree. CI caught it: its Mac picks a lower preset, the local tests only ran Auto. `test_disocclusion` now runs all three presets.
-- Fix: in one-sided areas fade only if the motion check failed outright. Uncovered background back to 27.8 / 27.9 / 30.2 dB. Tried first: suppressing by one-sidedness alone (loses the combat gain), averaging it over neighbours, counting neighbours with the same motion, weighting the mix by visibility. None separated the two cases.
-- Final, 11 clips: NVOFA 28.49 / HUD 28.22, Balanced 27.15 / HUD 27.58. NVOFA synthetic scenes 32.77 dB.
+- First fix: in one-sided areas fade only if the motion check failed outright. Repaired the uncovered background, but the front edge in Balanced stayed 6 dB down and the combat gain shrank.
+- **Better fix:** printing the values at that edge showed correct motion that the reliability flags had wrongly condemned. Now compare how much the frames disagree after moving with how much they disagree in place. If moving helped a lot, the motion explains the pixel: no fade. This replaces the one-sided rule. Object edges are back to their accuracy without the fade in all presets (Balanced 30.0 behind, 33.0 in front), the no-match patch fades better (12.9 vs 11.7 dB) and it costs 0.015 ms per generated frame. Ratios from 0.3-0.6 to 0.5-0.9 score within 0.02 dB.
+- Did not separate the two cases: averaging one-sidedness over neighbours, counting neighbours with the same motion, weighting the mix by visibility, thresholds on the flags.
+- Final, 11 clips: NVOFA 28.60 / HUD 28.30, Balanced 27.16 / HUD 27.61. NVOFA synthetic scenes 32.79 dB.
 - **Timing was measured on an idling GPU until now.** At 4K the RTX 2080 sat at 400-800 MHz and a cycle read 13-20 ms; with work queued between cycles it is 4-6 ms. Always check clocks before trusting a pass time.
 - **Benchmark hang:** seen three times at 4K. The new time limit reported the cause on the third: a timestamp query result that never arrives. Why the driver loses it is unknown.
 - A leftover benchmark run shared the GPU with one round of timings. Give every remote run a time limit.
@@ -128,7 +130,7 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - Looking at frames showed that broken labels were not a warp problem: the mask had never recognised them.
 - Idea: average the luma gradient per pixel over ~12 frames, like stacking exposures. First version, fixed threshold: whole frame -0.34 dB, because strong scenery edges leave a large random remainder. Dividing by the average edge strength (1 = fixed, ~0.2 = clutter) and asking for 0.9 fixed most of it.
 - Remaining false hits were straight scenery edges sliding along themselves (railings, paving). A pixel found only by the memory must now be explained better by standing still than by moving with the local flow. Margins 0 to 0.06 score the same.
-- 11 clips, with the corrected fade: HUD 28.22 -> 28.39 dB NVOFA, 27.58 -> 27.80 Balanced; whole frame -0.01. Ten clips gain on the HUD. The scrolling menu loses 0.19 / 0.27 dB whole frame.
+- 11 clips, with the corrected fade: HUD 28.30 -> 28.45 dB NVOFA, 27.61 -> 27.81 Balanced; whole frame -0.01. Ten clips gain on the HUD. The scrolling menu loses 0.19 / 0.27 dB whole frame.
 - Packed into one R32_UINT texture updated in place: same scores as RGBA16F, 15 MB instead of 59 MB at 1440p, HUD pass 0.279 -> 0.242 ms (0.203 without memory).
 - `--eval-scenes` pushes too few frames for the memory to switch on, so it says nothing about it. `test_hud_mask` has a 16-frame case: 75% of the outline masked with memory, 41% without, 4% left one frame after the HUD is gone.
 - An earlier prototype's HUD memory (an average of the finished mask) gained only 0.09 dB: it can't remember what was never detected.
