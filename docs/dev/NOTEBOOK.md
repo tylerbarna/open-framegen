@@ -157,3 +157,13 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - **The background load is this same shader**, so making it faster lightened the load, and Performance read 7% slower than before. With 6 or 8 rounds it reads faster. Default raised from 4 to 6.
 - On the smooth pattern the Quality warp went from 0.32 to 0.37 ms because the flow differs there. No such change on game frames.
 - `test_diagnostics_and_viewport` failed in about 1 of 5 runs, before this change too. A session can leave a WM_QUIT behind, which ended the next session on the same thread with 0 frames. The app uses a new thread per session, so users never saw it. Now cleared after every session: 16 of 16 passed.
+
+### 2026-12-24: what NVIDIA flow costs the game
+
+- On game frames 95% of the NVOFA pass is the flow unit; the midpoint resolve takes about 0.15 ms.
+- Settings on 11 clips (whole frame / HUD dB, cycle time): medium with temporal hints, as now, 28.59 / 28.45, 3.7-4.1 ms; no hints 28.25 / 28.31, 3.2-3.4; fast level 28.37 / 28.31, 2.7-2.9; forward only 28.05 / 28.32, 2.6-2.8. Every saving costs quality.
+- **Cycle time was the wrong yardstick.** The flow unit is separate from the shader cores. New `--game-load`: a second device runs a heavy shader flat out, and the tool compares its frame rate with and without frame generation, in alternating 1 s windows.
+- Cost per game frame at 1440p, 60 to 144 FPS, three scenes (ms, +/- 0.1): NVOFA Quality 1.48 / 2.18 / 2.20, shader Quality 3.25 / 3.34 / 3.19, Balanced 2.89 / 2.95 / 3.24, Performance 1.51 / 1.48 / 1.45. NVOFA Balanced (fast level) 1.94 / 2.27: no cheaper than Quality for the game. **Settings left as they are.**
+- Shader modes cost the game about 1.2 ms more than their pass times add up to (Performance 0.6). Cause unknown.
+- It is a stand-in, not a game. The stand-in has to keep the GPU at 100%: with 3 short frames queued it left gaps and "costs" came out negative; with 10 the load read 97-100%.
+- `--timing-frames` now plays up to 12 consecutive frames. With 3, every third step jumped back, which made NVOFA read 4.1 instead of 3.8 ms and shader Quality 2.25 instead of 2.1.

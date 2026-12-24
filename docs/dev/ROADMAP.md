@@ -2,7 +2,7 @@
 
 Where the project is going and why. Results behind each point are in [NOTEBOOK.md](NOTEBOOK.md).
 
-**Goal:** generated frames that hold up in fast games, for under 3 ms of GPU time per cycle at 1440p on an RTX 2080. Windows comes first; Linux and macOS follow with the same shaders.
+**Goal:** generated frames that hold up in fast games, while costing the game under 3 ms per frame at 1440p on an RTX 2080 (`ofg-bench --game-load`, 60 to 144 FPS). Windows comes first; Linux and macOS follow with the same shaders.
 
 **How changes are judged:** recorded gameplay, with every second frame hidden and rebuilt, plus the synthetic scenes. No single score decides: whole-frame PSNR rewards blur, so sharpness, SSIM, the HUD score and the images themselves count too.
 
@@ -26,7 +26,8 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | :--- | :--- |
 | Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
 | Shader flow, the largest pass without NVIDIA hardware | `Quality` 40% faster with the same clip scores. `Balanced` and `Performance` open |
-| NVIDIA flow on game frames | Open. 2.4-3.4 ms at 1440p, so a cycle takes about 4.1 ms, over the 3 ms goal. The test pattern had hidden this |
+| NVIDIA flow | Meets the goal: 2.0 ms. Its long pass time is the flow unit working while the game renders |
+| Shader flow, `Quality` and `Balanced` | Open: 3.3 and 3.0 ms, about 1.2 ms more than their own pass times. Find out where that goes |
 | Static-HUD pass at 1440p | Done: 0.242 -> 0.215 ms, and 0.225 -> 0.150 ms in Performance, with identical output |
 
 ## 3. A small neural network (research)
