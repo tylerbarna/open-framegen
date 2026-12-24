@@ -128,15 +128,15 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.85 ms` | `0.27 ms` | `2.72 ms` (`4.14 ms`) | `3.7 ms` | `2.4 ms` |
-| `HLSL` (`Quality`) | `0.74 ms` | `0.31 ms` | `1.72 ms` (`3.39 ms`) | `1.9 ms` | `3.6 ms` |
-| `HLSL` (`Balanced`) | `0.43 ms` | `0.33 ms` | `1.46 ms` (`2.04 ms`) | `1.6 ms` | `3.0 ms` |
-| `HLSL` (`Performance`) | `0.17 ms` | `0.16 ms` | `0.78 ms` (`1.34 ms`) | `0.9 ms` | `1.4 ms` |
+| `NVOFA` (`Quality`) | `1.80 ms` | `0.27 ms` | `2.77 ms` (`4.07 ms`) | `3.6 ms` | `2.4 ms` |
+| `HLSL` (`Quality`) | `0.53 ms` | `0.31 ms` | `1.51 ms` (`2.11 ms`) | `1.6 ms` | `3.0 ms` |
+| `HLSL` (`Balanced`) | `0.36 ms` | `0.33 ms` | `1.37 ms` (`1.96 ms`) | `1.5 ms` | `2.8 ms` |
+| `HLSL` (`Performance`) | `0.16 ms` | `0.16 ms` | `0.79 ms` (`1.32 ms`) | `0.8 ms` | `1.4 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).
 - **Cost to the game** is how much longer each game frame takes when the GPU is the limit, in the same scenes (`ofg-bench --game-load`; repeats differ by up to about 0.8 ms). With `NVOFA` it is lower than the cycle time, because the flow runs on a separate unit while the game keeps rendering.
-- With the GPU full, the generated frames are ready about 8, 7, 6 and 3 ms after a game frame arrives (same order as the table), because they share the GPU with the game.
+- With the GPU full, the generated frames are ready about 8, 6, 5 and 3 ms after a game frame arrives (same order as the table), because they share the GPU with the game.
 
 Measured with other GPU work queued between cycles, as in a game, so the GPU runs at full clocks. The tables below were taken without it, so they may read high.
 

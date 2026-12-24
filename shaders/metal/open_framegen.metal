@@ -339,10 +339,17 @@ kernel void CSFlowLevel(
         }
     }
 
+    // A near-perfect match can't be improved: open sky, or a scene that stands still. 0.08 is the sum over all 17 points.
+    if (params.pyramid_level == 1u && best_sad < 0.08f) {
+        OutFlowTex.write(float4(best_v * level_scale, 0.0f, 1.0f), dtid);
+        return;
+    }
+
     float2 search_center = best_v;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0)
+            // The finest level skips the diagonals: the steps below make up for nearly all of it.
+            if ((dx == 0 && dy == 0) || (params.pyramid_level == 1u && dx != 0 && dy != 0))
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
             float sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
@@ -373,21 +380,7 @@ kernel void CSFlowLevel(
     }
 
     if (params.pyramid_level == 1u) {
-        float2 qtr_center = best_v;
-        const float2 kQtrDiamond[4] = {
-            float2( 0.25f,  0.0f), float2(-0.25f,  0.0f),
-            float2( 0.0f,  0.25f), float2( 0.0f, -0.25f)
-        };
-        for (int q = 0; q < 4; ++q) {
-            float2 cand = qtr_center + kQtrDiamond[q];
-            float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
-            if (c < best_sad) {
-                best_sad = c;
-                best_v = cand;
-            }
-        }
-
-        const float h = 0.125f;
+        const float h = 0.25f;
         float cx_m = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size);
         float cx_p = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size);
         float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
@@ -461,7 +454,7 @@ kernel void CSFlowLevelBalanced(
     float2 search_center = best_v;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0)
+            if ((dx == 0) == (dy == 0))  // 4 directions: the half-texel step makes up for the diagonals
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
             float sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);

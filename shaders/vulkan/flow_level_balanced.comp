@@ -103,7 +103,7 @@ void main() {
     vec2 search_center = best_v;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0)
+            if ((dx == 0) == (dy == 0))  // 4 directions: the half-texel step makes up for the diagonals
                 continue;
             vec2 cand = search_center + vec2(float(dx), float(dy));
             float sad = EvalPatchSAD3x3(pos_lvl, cand, inv_size);

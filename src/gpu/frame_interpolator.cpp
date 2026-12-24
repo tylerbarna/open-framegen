@@ -33,9 +33,10 @@ HRESULT wait_query(ID3D11DeviceContext* context, ID3D11Query* query, void* data,
     return hr;
 }
 
-// Must match numthreads in warp_composite.hlsl. Pixels there take very different paths, and a group waits for its
-// slowest pixel, so small groups finish sooner.
+// Must match numthreads in warp_composite.hlsl and flow_pyramid.hlsl. Pixels there take very different paths, and a
+// group waits for its slowest pixel, so small groups finish sooner.
 constexpr uint32_t kWarpGroup = 8u;
+constexpr uint32_t kFlowGroup = 8u;
 
 } // namespace
 
@@ -512,7 +513,7 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
             ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
             context_->CSSetShaderResources(0, 3, srvs);
             context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-            dispatch_2d(shader, out_flow.w, out_flow.h);
+            dispatch_2d(shader, out_flow.w, out_flow.h, kFlowGroup);
             clear_cs_bindings();
         };
         run_flow_lvl(3, nullptr, flow_l3_, cs_flow_level_.Get());

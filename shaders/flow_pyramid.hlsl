@@ -64,7 +64,8 @@ float EvalPatchSAD17(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
-[numthreads(16, 16, 1)]
+// Group size must match kFlowGroup in frame_interpolator.cpp.
+[numthreads(8, 8, 1)]
 void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 {
     if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
@@ -211,6 +212,13 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
+    // A near-perfect match can't be improved: open sky, or a scene that stands still. 0.08 is the sum over all 17 points.
+    if (pyramid_level == 1u && best_sad < 0.08f)
+    {
+        OutFlowTex[dtid.xy] = best_v * level_scale;
+        return;
+    }
+
     // Integer 3x3 local search around winning candidate
     float2 search_center = best_v;
     [loop]
@@ -219,7 +227,8 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         [loop]
         for (int dx = -1; dx <= 1; ++dx)
         {
-            if (dx == 0 && dy == 0)
+            // The finest level skips the diagonals: the steps below make up for nearly all of it.
+            if ((dx == 0 && dy == 0) || (pyramid_level == 1u && dx != 0 && dy != 0))
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
             float sad = EvalPatchSAD17(pos_lvl, cand, inv_size);
@@ -235,8 +244,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // Unbiased half-texel refinement around integer winner. The finest level skips the diagonals, which gained nothing
-    // measurable there: the quarter-texel step follows.
+    // Unbiased half-texel refinement around integer winner. The finest level skips the diagonals here too.
     float2 half_center = best_v;
     [loop]
     for (int hy = -1; hy <= 1; ++hy)
@@ -256,27 +264,10 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // Quarter-texel diamond + sub-texel parabolic fit at finest level (0.5 px step precision)
+    // Sub-texel parabolic fit at finest level
     if (pyramid_level == 1u)
     {
-        float2 qtr_center = best_v;
-        static const float2 kQtrDiamond[4] = {
-            float2( 0.25f,  0.0f), float2(-0.25f,  0.0f),
-            float2( 0.0f,  0.25f), float2( 0.0f, -0.25f)
-        };
-        [loop]
-        for (int q = 0; q < 4; ++q)
-        {
-            float2 cand = qtr_center + kQtrDiamond[q];
-            float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
-            if (c < best_sad)
-            {
-                best_sad = c;
-                best_v = cand;
-            }
-        }
-
-        const float h = 0.125f;
+        const float h = 0.25f;
         float cx_m = EvalPatchSAD17(pos_lvl, best_v - float2(h, 0.0f), inv_size);
         float cx_p = EvalPatchSAD17(pos_lvl, best_v + float2(h, 0.0f), inv_size);
         float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
@@ -293,7 +284,8 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     OutFlowTex[dtid.xy] = best_v * level_scale;
 }
 
-[numthreads(16, 16, 1)]
+// Group size must match kFlowGroup in frame_interpolator.cpp.
+[numthreads(8, 8, 1)]
 void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
 {
     if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
@@ -357,7 +349,7 @@ void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
         [unroll]
         for (int dx = -1; dx <= 1; ++dx)
         {
-            if (dx == 0 && dy == 0)
+            if ((dx == 0) == (dy == 0))  // 4 directions: the half-texel step makes up for the diagonals
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
             float sad = EvalPatchSAD3x3(pos_lvl, cand, inv_size);
