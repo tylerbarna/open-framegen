@@ -64,6 +64,13 @@ jobs:
           ./scripts/generate_release_notes.ps1 -TagName "v0.2.0" -DistDir "$PWD\dist" -OutFile "$PWD\dist\preview_notes.md"
           Get-Content "$PWD\dist\preview_notes.md"
 
+      - name: Test installing and uninstalling the package
+        shell: pwsh
+        run: |
+          $zip = (Get-ChildItem "$PWD\dist\open-framegen-*-win64.zip").FullName
+          Expand-Archive -LiteralPath $zip -DestinationPath "$PWD\dist\installer-test"
+          ./tests/test_installer.ps1 -PackageDir "$PWD\dist\installer-test"
+
   linux-build-and-test:
     name: Linux (Vulkan / X11)
     runs-on: ubuntu-22.04

@@ -9,6 +9,9 @@ StructuredBuffer<uint> CutFlag : register(t5);
 
 RWTexture2D<unorm float4> OutTex : register(u0);
 
+// Texture-heavy paths below use [branch] and if/else on purpose: HLSL evaluates both sides of ?: and may
+// flatten a plain if, which would pay for every path on every pixel.
+
 // 5-tap Catmull-Rom bicubic sampling using bilinear hardware taps
 float4 SampleCatmullRom5Tap(Texture2D<float4> tex, float2 pos_px, float2 inv_size)
 {
@@ -112,6 +115,7 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     float coh_rel = occ.w;
 
     float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
+    [branch]
     if (quality_mode < 2u && flow_rel > 0.60f && coh_rel > 0.60f)
     {
         // Fetch 2x2 neighboring flow vectors via 2 Gather ops instead of 4 Loads + GetDimensions
@@ -127,25 +131,34 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         float2 d2 = v00 - v01;
         float2 d3 = v10 - v11;
         float spread_sq = max(max(dot(d0, d0), dot(d1, d1)), max(dot(d2, d2), dot(d3, d3)));
+        [branch]
         if (spread_sq > 1.0f)
         {
             float best_err = EvalFlowCandErr(pos, v, inv_full, fsize) - 0.045f;
-            float e00 = EvalFlowCandErr(pos, v00, inv_full, fsize);
-            if (e00 < best_err) { best_err = e00; v = v00; }
-            if (!SameCornerFlow(v10, v00))
+            // Candidate errors are never negative, so nothing can win once this is at or below zero.
+            [branch]
+            if (best_err > 0.0f)
             {
-                float e10 = EvalFlowCandErr(pos, v10, inv_full, fsize);
-                if (e10 < best_err) { best_err = e10; v = v10; }
-            }
-            if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10))
-            {
-                float e01 = EvalFlowCandErr(pos, v01, inv_full, fsize);
-                if (e01 < best_err) { best_err = e01; v = v01; }
-            }
-            if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01))
-            {
-                float e11 = EvalFlowCandErr(pos, v11, inv_full, fsize);
-                if (e11 < best_err) { best_err = e11; v = v11; }
+                float e00 = EvalFlowCandErr(pos, v00, inv_full, fsize);
+                if (e00 < best_err) { best_err = e00; v = v00; }
+                [branch]
+                if (!SameCornerFlow(v10, v00))
+                {
+                    float e10 = EvalFlowCandErr(pos, v10, inv_full, fsize);
+                    if (e10 < best_err) { best_err = e10; v = v10; }
+                }
+                [branch]
+                if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10))
+                {
+                    float e01 = EvalFlowCandErr(pos, v01, inv_full, fsize);
+                    if (e01 < best_err) { best_err = e01; v = v01; }
+                }
+                [branch]
+                if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01))
+                {
+                    float e11 = EvalFlowCandErr(pos, v11, inv_full, fsize);
+                    if (e11 < best_err) { best_err = e11; v = v11; }
+                }
             }
         }
     }
@@ -164,6 +177,7 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
     {
         float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
         float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        [branch]
         if (dot(v, v) < 0.0025f)
         {
             c0 = PrevTex.Load(int3(px, 0));
@@ -177,11 +191,21 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         else
         {
             if (in0)
-                c0 = (conf.x <= 0.06f) ? PrevTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f)
-                                       : SampleCatmullRom5Tap(PrevTex, p0, inv_full);
+            {
+                [branch]
+                if (conf.x <= 0.06f)
+                    c0 = PrevTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f);
+                else
+                    c0 = SampleCatmullRom5Tap(PrevTex, p0, inv_full);
+            }
             if (in1)
-                c1 = (conf.y <= 0.06f) ? CurrTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f)
-                                       : SampleCatmullRom5Tap(CurrTex, p1, inv_full);
+            {
+                [branch]
+                if (conf.y <= 0.06f)
+                    c1 = CurrTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f);
+                else
+                    c1 = SampleCatmullRom5Tap(CurrTex, p1, inv_full);
+            }
         }
 
         float w0 = in0 ? ((1.0f - alpha) * max(conf.x, 0.05f)) : 0.0f;

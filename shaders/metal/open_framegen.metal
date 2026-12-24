@@ -1071,19 +1071,22 @@ kernel void CSWarpComposite(
         float spread_sq = max(max(dot(d0, d0), dot(d1, d1)), max(dot(d2, d2), dot(d3, d3)));
         if (spread_sq > 1.0f) {
             float best_err = EvalFlowCandErr(PrevTex, CurrTex, pos, v, inv_full, fsize, params.alpha) - 0.045f;
-            float e00 = EvalFlowCandErr(PrevTex, CurrTex, pos, v00, inv_full, fsize, params.alpha);
-            if (e00 < best_err) { best_err = e00; v = v00; }
-            if (!SameCornerFlow(v10, v00)) {
-                float e10 = EvalFlowCandErr(PrevTex, CurrTex, pos, v10, inv_full, fsize, params.alpha);
-                if (e10 < best_err) { best_err = e10; v = v10; }
-            }
-            if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10)) {
-                float e01 = EvalFlowCandErr(PrevTex, CurrTex, pos, v01, inv_full, fsize, params.alpha);
-                if (e01 < best_err) { best_err = e01; v = v01; }
-            }
-            if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01)) {
-                float e11 = EvalFlowCandErr(PrevTex, CurrTex, pos, v11, inv_full, fsize, params.alpha);
-                if (e11 < best_err) { best_err = e11; v = v11; }
+            // Candidate errors are never negative, so nothing can win once this is at or below zero.
+            if (best_err > 0.0f) {
+                float e00 = EvalFlowCandErr(PrevTex, CurrTex, pos, v00, inv_full, fsize, params.alpha);
+                if (e00 < best_err) { best_err = e00; v = v00; }
+                if (!SameCornerFlow(v10, v00)) {
+                    float e10 = EvalFlowCandErr(PrevTex, CurrTex, pos, v10, inv_full, fsize, params.alpha);
+                    if (e10 < best_err) { best_err = e10; v = v10; }
+                }
+                if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10)) {
+                    float e01 = EvalFlowCandErr(PrevTex, CurrTex, pos, v01, inv_full, fsize, params.alpha);
+                    if (e01 < best_err) { best_err = e01; v = v01; }
+                }
+                if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01)) {
+                    float e11 = EvalFlowCandErr(PrevTex, CurrTex, pos, v11, inv_full, fsize, params.alpha);
+                    if (e11 < best_err) { best_err = e11; v = v11; }
+                }
             }
         }
     }

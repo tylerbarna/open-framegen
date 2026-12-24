@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **`Uninstall.ps1` deleted everything in its folder:** It removed the whole install folder, including files that were not OpenFrameGen's. Running it from a ZIP extracted straight into, say, Downloads would have emptied Downloads. It now removes only files OpenFrameGen ships, and folders only when they end up empty. **Affects 0.2.3 and earlier.**
 - **Lost game frames on Windows 11 24H2+ (`src/capture/wgc_capture.cpp`):** Windows Graphics Capture limits updates to one per ~16.7 ms by default, which rounds up to whole refreshes. On a 144 Hz display every game above 48 FPS was captured at 48 FPS. The session now requests a 1 ms minimum interval, so a 60 FPS game is captured at 60 FPS and a 90 FPS game at 90 FPS.
 - **Uneven output with refresh-rounded input (`src/pacing/frame_pacer.cpp`):**
   - Outputs dropped because the next frame arrived early left a gap in the schedule; `40 -> 120 Hz` on a 144 Hz display hitched about 8 times a second. The slots are now handed back to the pacer.
@@ -22,11 +23,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Interpolation quality (HLSL, Vulkan, Metal):** Bidirectional NVOFA with midpoint resolve, wider candidate search in the shader flow, edge-aware flow selection in the warp, and a stricter static-HUD test. Mean PSNR over the four `ofg-bench --eval-scenes` scenes on an RTX 2080 went from `28.6` to `32.6 dB` (`NVOFA`) and from `28.2` to `31.0 dB` (`HLSL`). `NVOFA` costs about `1.4 ms` more per cycle at `1440p`.
 - **Colour-aware motion search (HLSL, Vulkan, Metal):** Shader flow now matches brightness plus a red-blue difference instead of brightness alone, so it no longer loses an object whose brightness matches the background. In `test_disocclusion` the leading edge of a fast object went from `17` to `32 dB`; the evaluation scenes stay level or improve slightly, with no measurable cost on an RTX 2080. `NVOFA` is unaffected.
 
+- The warp pass skips flow candidates that cannot win, with identical output. On Intel Iris Xe at `1080p` `Balanced`, the pass went from `1.78` to `1.32 ms` and the full cycle from `5.89` to `4.97 ms` (0.2.3: `5.13 ms`).
 - `CSFlowLevel` compiles in about 2 seconds with `fxc` instead of 43, with identical output on the evaluation scenes. This speeds up builds and start-up when a precompiled shader is missing.
 - The GUI explains in plain words why a session stopped and shows the average output FPS.
 - CTest tests time out after 120 seconds.
 
 ### Added
+- `tests/test_installer.ps1`, run in CI: installs and uninstalls the release package and checks that other files survive.
 - `ofg-test-target --lifecycle`, which moves (to a second monitor if there is one), resizes, minimizes, hides, freezes and unfocuses the test window.
 - Session statistics for achieved output FPS, pauses, display rate, driver-reset recoveries, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
 - `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.

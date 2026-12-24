@@ -37,7 +37,8 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - [ ] Linux (low priority, Windows comes first): shaders compile, C++ not compiled, nothing run. CI will build it on push.
 - [ ] No real game tested. (5-minute soak: no leak.)
 - [ ] Lifecycle untested: a real driver reset (only simulated) and a display mode change on one monitor.
-- [ ] `Install.ps1` and the Inno Setup installer not run.
+- [ ] Inno Setup installer not run (no compiler on the test PCs; CI builds it).
+- [ ] Live session on the 3050 Ti laptop (was locked), and any run on real AMD hardware.
 
 ### 2026-12-23: production pass, part 1
 
@@ -69,3 +70,12 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Weights 0.25 / 0.5 / 1 / 2 tried; 1 was best overall, 2 lost 2 dB on one scene at 640x360.
 - Flow pass at 1440p on the 2080: 1.50 ms vs 1.56-1.91 before (alternating, 3 rounds). First timing run was 3.5x off because the GPU had dropped to idle clocks: alternate and repeat.
 - `test_diagnostics_and_viewport` judged one moment of the repeating grid and missed its 2.0 dB limit by 0.04. Now averages 8 moments with a 3.0 dB limit (old shader 3.32, new 3.42).
+
+### 2026-12-24: installer, 3050 Ti, Intel
+
+- **Uninstall.ps1 wiped its whole folder** (data loss if the ZIP was extracted into a shared folder, or with a custom `-InstallDir`). In 0.2.3 and earlier too. Now deletes a fixed list of shipped files. When a new kind of file is shipped, add it to `$OwnFiles`. `tests/test_installer.ps1` covers both cases; passes on the RTX 2080 PC.
+- Intel Iris Xe is the best timing instrument available: repeats within ~1%. Both NVIDIA cards change clocks between runs (3050 Ti at 510 MHz, 3-5x swings), so its timings were discarded.
+- Iris Xe, 1080p, ms (0.2.3 -> now): Balanced flow 2.57 -> 1.39, warp 0.74 -> 1.32, cycle 5.13 -> 4.97. Quality flow 5.35 -> 3.63, warp 0.75 -> 1.08, cycle 8.14 -> 6.8. The warp runs once per output frame, so its cost counts most at high ratios.
+- Warp: explicit `[branch]` gave 1-2%; skipping candidates when the current error is under the 0.045 margin gave 26% (Balanced). Output identical.
+- Iris Xe scene PSNR matches the 2080's shader path within 0.1 dB, so colour matching works on real Intel hardware.
+- 3050 Ti hardware flow is not generally weaker (corrects an earlier impression): at 1080p it averages 32.9 vs 33.4 dB. Below 1080p it loses 6-11 dB on the repeating grid only. Not worth tuning for.
