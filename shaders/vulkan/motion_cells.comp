@@ -20,7 +20,7 @@ layout(push_constant) uniform FrameParams {
 layout(binding = 0) uniform sampler2D PrevLumaQtr;
 layout(binding = 1) uniform sampler2D CurrLumaQtr;
 layout(binding = 2) uniform sampler2D FlowQtr;
-layout(binding = 3, r8) uniform writeonly image2D OutCellTex;
+layout(binding = 3, rgba16f) uniform writeonly image2D OutCellTex;
 
 ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
@@ -41,6 +41,7 @@ void main() {
     vec2 to_flow = vec2(params.src_level_size) * inv_full;
     int reach = max(1, int(8.0 * to_flow.x + 0.5));  // 8 px
     float bad = 0.0;
+    vec2 v_sum = vec2(0.0);
 
     for (int k = 0; k < 4; ++k) {
         vec2 pos = vec2(dtid) * 16.0 + vec2((k & 1) != 0 ? 12.0 : 4.0, (k & 2) != 0 ? 12.0 : 4.0);
@@ -66,7 +67,10 @@ void main() {
             min(length(l - r), length(u - d)),
             min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
 
-        bad += max(mismatch, clamp((chaos - 8.0) / 12.0, 0.0, 1.0));
+        float b = max(mismatch, clamp((chaos - 8.0) / 12.0, 0.0, 1.0));
+        bad += b;
+        v_sum += v * (1.0 - b);
     }
-    imageStore(OutCellTex, ivec2(dtid), vec4(0.25 * bad));
+    // Sum of the trusted vectors, how bad the cell is, and how many vectors were trusted
+    imageStore(OutCellTex, ivec2(dtid), vec4(v_sum, 0.25 * bad, 4.0 - bad));
 }

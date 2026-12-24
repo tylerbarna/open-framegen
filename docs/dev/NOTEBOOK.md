@@ -231,3 +231,36 @@ The most visible fault in fast fights: where the motion of a whole area is noise
 - By eye, on the worst frames: heads, wings, map labels and effects are recognisable again, as soft double images. **It hides the failure, it does not find the right motion.**
 - The price: some lines that were moved correctly inside a failing area are now doubled. Frames more than 0.2 dB better / worse, of 221: NVOFA 34 / 15, Quality 84 / 9. With shader flow, torn blocks rose in up to 3 of 11 clips (at most +0.18, the dark combat clip).
 - Tried on the way (NVOFA, 7 clips, torn 0.559 before): mismatch alone 0.37-0.42; a lower mismatch limit 0.300, but the whole frame loses 0.14 dB; counting several motions from 4 px instead of 8, 0.287 and also 0.15 dB lost. Per-pixel sampling of the neighbourhood left dot patterns, the cells don't.
+
+### 2026-12-24: moving the mix along with its surroundings
+
+**Can a better search fix the failing areas? No.** 30 frame triplets from 5 action clips, quarter size, every shift up to +-384 px tried for blocks of 64 px, 2897 blocks where our output is below 22 dB:
+
+| | dB in the failing blocks |
+| :--- | :--- |
+| Our output | 17.40 |
+| Both frames mixed in place | 17.07 |
+| Best match between the two outer frames | 15.85 |
+| Best shift chosen by looking at the hidden frame | 20.96 |
+
+The best match is a lookalike, not the same thing. The last row is an upper limit nobody can reach without the answer.
+
+**The test exaggerates the fault.** It hides every second frame, so motion is twice what a player sees. Share of the screen that counts as failing, 11 clips: NVOFA 12.4% in the test, 5.7% at the real distance; shader Quality 25.4% and 11.9%. Spell effects stay at 13-23% with NVOFA. Shader flow fails twice as often as NVOFA, so part of its failures do have a findable motion.
+
+**What does help:** in a failing area, mix the frames after moving both along with the surroundings (a mean of the trusted vectors within about 200 px that drops outliers), where that lines them up better than leaving them in place. The camera's motion is then right and only the object itself is doubled.
+
+11 clips, before (whole-area mix in place) -> after:
+
+| Mode | Torn blocks % | Whole frame dB | HUD dB | SSIM | Bad pixels % | Sharpness |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| NVOFA | 0.305 -> 0.265 | 28.610 -> 28.720 | 28.611 -> 28.604 | 0.839 -> 0.840 | 10.9 -> 10.6 | 0.98 -> 0.97 |
+| Quality | 0.334 -> 0.248 | 27.331 -> 27.508 | 28.188 -> 28.222 | 0.829 -> 0.834 | 12.5 -> 12.0 | 0.93 -> 0.92 |
+| Balanced | 0.344 -> 0.253 | 27.272 -> 27.449 | 28.141 -> 28.175 | 0.829 -> 0.833 | 12.6 -> 12.0 | 0.93 -> 0.91 |
+| Performance | 0.298 -> 0.234 | 26.886 -> 26.996 | 26.298 -> 26.323 | 0.825 -> 0.828 | 12.4 -> 12.1 | 0.89 -> 0.88 |
+
+- Frames more than 0.2 dB better / worse, of 221: NVOFA 25 / 2, Quality 51 / 2. Best single frame +3 dB (a map being dragged).
+- By eye: map labels, floor lines and circles that were doubled are single again. The worst loss by score also looks cleaner, it is only offset in time.
+- Object edges and synthetic scenes unchanged.
+- Limit for "lines them up better", moved / still difference: 0.85, 0.95, 1.05, 1.2, 1.5 tried. Whole frame flat from 1.05 on, HUD falls beyond it (NVOFA 26.68, 26.59, 26.38 on 7 clips). 1.05 taken. A lower limit for what counts as failing was no better.
+- **HUD the mask misses** was dragged along at first (a broken health bar, green flecks). A pixel that is the same in both frames now stays put, which gives back 0.03 dB of HUD score. A few flecks next to the bar remain. Also ignoring such pixels where the mix samples from added nothing.
+- Pass time per real frame +0.03-0.04 ms, each generated frame +0.01-0.02. Cost to the game, 3 pairs with changing order on one combat scene, measured just before the last HUD change: NVOFA +0.05, +0.25, +0.16, Quality +0.10, -0.08, +0.42, so about 0.15 in both.

@@ -723,6 +723,7 @@ kernel void CSMotionCells(
     float2 to_flow = float2(params.src_level_size) * inv_full;
     int reach = max(1, int(8.0f * to_flow.x + 0.5f));  // 8 px
     float bad = 0.0f;
+    float2 v_sum = float2(0.0f);
 
     for (int k = 0; k < 4; ++k) {
         float2 pos = float2(dtid) * 16.0f + float2((k & 1) ? 12.0f : 4.0f, (k & 2) ? 12.0f : 4.0f);
@@ -750,15 +751,20 @@ kernel void CSMotionCells(
             min(length(l - r), length(u - d)),
             min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
 
-        bad += max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+        float b = max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+        bad += b;
+        v_sum += v * (1.0f - b);
     }
-    OutCellTex.write(float4(0.25f * bad), dtid);
+    // Sum of the trusted vectors, how bad the cell is, and how many vectors were trusted
+    OutCellTex.write(float4(v_sum, 0.25f * bad, 4.0f - bad), dtid);
 }
 
 // Pass 2: average over 5x5 cells (80x80 px), so that thin wakes and single edges don't count.
 kernel void CSMotionRegions(
-    texture2d<float, access::read> CellTex [[texture(0)]],
-    texture2d<float, access::write> OutCellTex [[texture(1)]],
+    texture2d<float, access::sample> PrevLumaQtr [[texture(0)]],
+    texture2d<float, access::sample> CurrLumaQtr [[texture(1)]],
+    texture2d<float, access::read> CellTex [[texture(2)]],
+    texture2d<float, access::write> OutCellTex [[texture(3)]],
     constant FrameParams& params [[buffer(0)]],
     uint2 dtid [[thread_position_in_grid]])
 {
@@ -768,9 +774,45 @@ kernel void CSMotionRegions(
     float sum = 0.0f;
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x)
-            sum += CellTex.read(ClampCoord(int2(dtid) + int2(x, y), params.dst_level_size)).r;
+            sum += CellTex.read(ClampCoord(int2(dtid) + int2(x, y), params.dst_level_size)).z;
     }
-    OutCellTex.write(float4(saturate((sum / 25.0f - 0.15f) / 0.20f)), dtid);
+    float region = saturate((sum / 25.0f - 0.15f) / 0.20f);
+    if (region <= 0.0f) {
+        OutCellTex.write(float4(0.0f), dtid);
+        return;
+    }
+
+    // The motion around the area, about 400 px wide: a mean of the trusted vectors that drops outliers step by step.
+    float2 v = float2(0.0f);
+    float limit = 1e6f;
+    for (int it = 0; it < 4; ++it) {
+        float3 acc = float3(0.0f);
+        for (int j = -6; j <= 6; ++j) {
+            for (int i = -6; i <= 6; ++i) {
+                float4 c = CellTex.read(ClampCoord(int2(dtid) + int2(i, j) * 2, params.dst_level_size));
+                float2 d = c.xy / max(c.w, 0.01f) - v;
+                acc += float3(c.xy, c.w) / (1.0f + dot(d, d) / limit);
+            }
+        }
+        v = acc.xy / max(acc.z, 0.01f);
+        limit = (it == 0) ? 1600.0f : 100.0f;
+    }
+
+    // Use it only where it lines the two frames up better than leaving them in place.
+    float2 inv_full = 1.0f / float2(params.full_size);
+    float moved = 0.0f;
+    float still = 0.0f;
+    for (uint n = 0u; n < 49u; ++n) {
+        float2 pos = (float2(dtid) + 0.5f + (float2(float(n % 7u), float(n / 7u)) - 3.0f) * 0.7f) * 16.0f;
+        float2 p0 = (pos - 0.5f * v) * inv_full;
+        float2 p1 = (pos + 0.5f * v) * inv_full;
+        moved += abs(PrevLumaQtr.sample(kLinearClamp, p0, level(0.0f)).r - CurrLumaQtr.sample(kLinearClamp, p1, level(0.0f)).r);
+        still += abs(PrevLumaQtr.sample(kLinearClamp, pos * inv_full, level(0.0f)).r
+                   - CurrLumaQtr.sample(kLinearClamp, pos * inv_full, level(0.0f)).r);
+    }
+    float use_v = saturate((1.05f - moved / max(still, 0.05f)) / 0.20f);
+    // Weighted by trust, so that neighbours without a usable motion don't shorten it when the warp interpolates.
+    OutCellTex.write(float4(v * use_v, region, use_v), dtid);
 }
 
 inline float MaxChannelDiff(float3 a, float3 b) {
@@ -1144,7 +1186,7 @@ kernel void CSWarpComposite(
     texture2d<float, access::sample> OccTex [[texture(3)]],
     texture2d<float, access::sample> HudMaskTex [[texture(4)]],
     texture2d<float, access::write> OutTex [[texture(5)]],
-    texture2d<float, access::sample> RegionTex [[texture(6)]],  // 1 where the motion of a whole area is noise
+    texture2d<float, access::sample> RegionTex [[texture(6)]],  // xy / w = motion around a failing area, z = 1 where its own motion is noise, w = trust in xy
     device const uint* CutFlag [[buffer(0)]],
     constant FrameParams& params [[buffer(1)]],
     uint2 dtid [[thread_position_in_grid]])
@@ -1177,7 +1219,8 @@ kernel void CSWarpComposite(
     float2 conf = occ.xy;
     float flow_rel = occ.z;
     float coh_rel = occ.w;
-    float region_bad = RegionTex.sample(kLinearClamp, uv, level(0.0f)).r;
+    float4 region = RegionTex.sample(kLinearClamp, uv, level(0.0f));
+    float region_bad = region.z;
     bool mix_only = region_bad > 0.99f;
 
     float2 v = FlowTex.sample(kLinearClamp, uv, level(0.0f)).xy;
@@ -1224,8 +1267,32 @@ kernel void CSWarpComposite(
     bool in0 = (p0.x >= 0.5f && p0.y >= 0.5f && p0.x <= fsize.x - 0.5f && p0.y <= fsize.y - 0.5f);
     bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
 
+    // What a failing area shows: both frames mixed, moved along with its surroundings where that lines them up better.
+    float4 calm = float4(0.0f);
+    if (region_bad > 0.005f) {
+        calm = mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha);
+        if (region.w > 0.005f) {
+            float2 rv = region.xy / region.w;
+            float2 r0 = pos - params.alpha * rv;
+            float2 r1 = pos + (1.0f - params.alpha) * rv;
+            float rw0 = (all(r0 >= 0.0f) && all(r0 <= fsize)) ? (1.0f - params.alpha) : 0.0f;
+            float rw1 = (all(r1 >= 0.0f) && all(r1 <= fsize)) ? params.alpha : 0.0f;
+            // Keep HUD pixels out of the scenery.
+            rw0 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r0 * inv_full, level(0.0f)).r, 0.02f);
+            rw1 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r1 * inv_full, level(0.0f)).r, 0.02f);
+            float4 moved = (rw0 * PrevTex.sample(kLinearClamp, r0 * inv_full, level(0.0f))
+                          + rw1 * CurrTex.sample(kLinearClamp, r1 * inv_full, level(0.0f))) / max(rw0 + rw1, 1e-5f);
+            // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
+            float3 pd = abs(PrevTex.read(dtid).rgb - CurrTex.read(dtid).rgb);
+            float changed = saturate((max(pd.r, max(pd.g, pd.b)) - 0.02f) / 0.04f);
+            calm = mix(calm, moved, (rw0 + rw1 > 0.0f) ? region.w * changed : 0.0f);
+        }
+    }
+
     float4 warped;
-    if (mix_only || (!in0 && !in1)) {
+    if (mix_only) {
+        warped = calm;
+    } else if (!in0 && !in1) {
         warped = mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha);
     } else {
         float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1286,9 +1353,9 @@ kernel void CSWarpComposite(
             float still = max(still_d.r, max(still_d.g, still_d.b));
             fade *= saturate((max_cd / max(still, 0.001f) - 0.40f) / 0.40f);
         }
-        fade = max(fade, region_bad);
         if (fade > 0.005f)
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
+        warped = mix(warped, calm, region_bad);
     }
 
     if (hud > 0.001f) {
