@@ -253,7 +253,11 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         // Only where the two warped frames disagree: if they agree the motion was right, however messy its neighbours.
         float unreliable = 1.0f - saturate(lerp(1.0f, flow_rel, ambig) * coh_rel);
         float disagree = (in0 && in1) ? saturate((max_cd - 0.06f) / 0.12f) : 1.0f;
-        float fade = unreliable * disagree;
+        // Background uncovered behind an object shows in one frame only, so there the frames disagree for a good reason.
+        // Fade such one-sided areas only if the motion check failed outright.
+        float one_sided = saturate(abs(conf.x - conf.y) / 0.30f);
+        float failed = saturate(1.0f - 20.0f * min(coh_rel, flow_rel));
+        float fade = lerp(unreliable, failed, one_sided) * disagree;
         if (fade > 0.005f)
             warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), fade);
     }
