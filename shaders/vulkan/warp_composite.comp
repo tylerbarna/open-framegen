@@ -64,25 +64,19 @@ float EvalFlowCandErr(vec2 pos, vec2 v, vec2 inv_full, vec2 fsize) {
     vec2 p1 = pos + (1.0 - params.alpha) * v;
     bool oob0 = (p0.x < 0.5 || p0.y < 0.5 || p0.x > fsize.x - 0.5 || p0.y > fsize.y - 0.5);
     bool oob1 = (p1.x < 0.5 || p1.y < 0.5 || p1.x > fsize.x - 0.5 || p1.y > fsize.y - 0.5);
-    const vec2 kCross[5] = vec2[5](
-        vec2( 0.0,  0.0),
-        vec2( 1.5,  0.0), vec2(-1.5,  0.0),
-        vec2( 0.0,  1.5), vec2( 0.0, -1.5)
+    const vec2 kCross[3] = vec2[3](
+        vec2( 0.0, -1.25),
+        vec2( 1.25, 0.75), vec2(-1.25, 0.75)
     );
     float err = 0.0;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 3; ++i) {
         vec3 p = textureLod(PrevTex, (p0 + kCross[i]) * inv_full, 0.0).rgb;
         vec3 c = textureLod(CurrTex, (p1 + kCross[i]) * inv_full, 0.0).rgb;
         vec3 d = abs(p - c);
         err += d.r + d.g + d.b;
     }
     float pen = (oob0 ? 0.15 : 0.0) + (oob1 ? 0.15 : 0.0);
-    return err * 0.2 + pen;
-}
-
-bool SameCornerFlow(vec2 a, vec2 b) {
-    vec2 d = a - b;
-    return dot(d, d) < 0.0625;
+    return err / 3.0 + pen;
 }
 
 // Solid HUD takes the nearer frame; see-through HUD mixes both, since the scene shows through it.
@@ -143,20 +137,18 @@ void main() {
             float best_err = EvalFlowCandErr(pos, v, inv_full, fsize) - 0.045;
             // Candidate errors are never negative, so nothing can win once this is at or below zero.
             if (best_err > 0.0) {
-                float e00 = EvalFlowCandErr(pos, v00, inv_full, fsize);
-                if (e00 < best_err) { best_err = e00; v = v00; }
-                if (!SameCornerFlow(v10, v00)) {
-                    float e10 = EvalFlowCandErr(pos, v10, inv_full, fsize);
-                    if (e10 < best_err) { best_err = e10; v = v10; }
-                }
-                if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10)) {
-                    float e01 = EvalFlowCandErr(pos, v01, inv_full, fsize);
-                    if (e01 < best_err) { best_err = e01; v = v01; }
-                }
-                if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01)) {
-                    float e11 = EvalFlowCandErr(pos, v11, inv_full, fsize);
-                    if (e11 < best_err) { best_err = e11; v = v11; }
-                }
+                // An edge has one motion on each side: try the two corners that differ most.
+                vec2 far = v10;
+                vec2 dd = v10 - v00;
+                float far_sq = dot(dd, dd);
+                dd = v01 - v00;
+                if (dot(dd, dd) > far_sq) { far_sq = dot(dd, dd); far = v01; }
+                dd = v11 - v00;
+                if (dot(dd, dd) > far_sq) { far_sq = dot(dd, dd); far = v11; }
+                float e_near = EvalFlowCandErr(pos, v00, inv_full, fsize);
+                float e_far = EvalFlowCandErr(pos, far, inv_full, fsize);
+                if (e_near < best_err) { best_err = e_near; v = v00; }
+                if (e_far < best_err) { best_err = e_far; v = far; }
             }
         }
     }

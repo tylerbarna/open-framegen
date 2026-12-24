@@ -108,7 +108,7 @@ private:
     TexView create_tex2d(uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bind_flags) const;
     ID3D11UnorderedAccessView* get_or_create_output_uav(ID3D11Texture2D* out_rgba8);
     void update_cb(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t level, float alpha, float pad2 = 0.0f);
-    void dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h);
+    void dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h, uint32_t group = 16u);
     void clear_cs_bindings();
     void stamp_analysis(int slot, int idx);
     bool try_read_analysis_slot(int slot, bool blocking);

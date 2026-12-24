@@ -184,3 +184,16 @@ Shader Quality at 1440p on the RTX 2080, in ms.
 - **`test_diagnostics_and_viewport` was still flaky on the desktop.** The WM_QUIT fix was a real but separate bug. The driver-reset part had a 2.6 s limit, of which 1.78 s are gone before the rebuild starts, so a small hiccup failed it: 3 of 9 full runs. With 4 s, 2 of 35.
 - The 2 left are a different problem: too few captured frames, once none in 4 s. The window draws 201-206 frames every time while Windows hands over 112-145, also when the test runs on its own (33 runs, no failure, same gaps). The display was asleep, which might explain it. **Open: repeat with the display on.**
 - Sessions ending on their time limit sometimes counted one pause too many. Fixed.
+
+### 2026-12-24: cheaper warp
+
+Warp pass at 1440p, three game scenes, RTX 2080, ms per generated frame.
+
+- What each part costs in shader Quality (0.41 in all): choosing between neighbouring motion vectors 0.126, five-read sharp sampling 0.08, fade 0.03, HUD checks 0.01.
+- **Two changes.** The choice compares only the two most different corner vectors, at 3 points instead of 5. And the work groups are 8x8 pixels instead of 16x16 (Windows only, same picture).
+- Quality 0.408 -> 0.321, Balanced 0.442 -> 0.333, NVOFA 0.361 -> 0.301, Performance unchanged at 0.168. The groups give 0.015-0.03 of that. Full cycle: Quality 2.08 -> 1.90, Balanced 1.82 -> 1.59, NVOFA 3.84 -> 3.68.
+- Scores, 11 clips (whole frame / HUD dB): Quality 27.187 / 27.844 -> 27.184 / 27.838, Balanced 27.146 / 27.814 -> 27.139 / 27.802, NVOFA 28.589 / 28.448 -> 28.584 / 28.442. Scenes within 0.03 dB, object edges within 0.07.
+- **Cost to the game, old and new alternating, 3 pairs on one scene:** Quality 3.63 -> 3.21, Balanced 3.29 -> 2.82, NVOFA 2.55 -> 2.35. All 9 pairs improved. Compare only alternating runs: figures drift up by 0.5 or more as the GPU warms, so today's 3-scene means (Quality 3.59, Balanced 2.98, NVOFA 2.44) hardly differ from the last entry.
+- Dropping the vector choice altogether: 0.285, only 0.02 dB on clips, but up to 0.4 dB at object edges. Kept.
+- **`--eval-step N`** keeps every Nth recorded frame and rebuilds all between. The usual test only sees the exact midpoint; step 3 sees 1/3 and 2/3.
+- It caught one thing at once. Sharp sampling only for the frame with at least 35% weight saves 0.03, looks identical at the midpoint, and gains 0.007 dB at 1/3 and 2/3, but sharpness falls from 0.989 to 0.974. Not taken.

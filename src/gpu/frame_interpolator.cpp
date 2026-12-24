@@ -33,6 +33,10 @@ HRESULT wait_query(ID3D11DeviceContext* context, ID3D11Query* query, void* data,
     return hr;
 }
 
+// Must match numthreads in warp_composite.hlsl. Pixels there take very different paths, and a group waits for its
+// slowest pixel, so small groups finish sooner.
+constexpr uint32_t kWarpGroup = 8u;
+
 } // namespace
 
 FrameInterpolator::FrameInterpolator(
@@ -276,13 +280,13 @@ void FrameInterpolator::update_cb(
     context_->Unmap(cbuffer_.Get(), 0);
 }
 
-void FrameInterpolator::dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h) {
+void FrameInterpolator::dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_t h, uint32_t group) {
     context_->CSSetShader(cs, nullptr, 0);
     ID3D11Buffer* cbs[] = {cbuffer_.Get()};
     context_->CSSetConstantBuffers(0, 1, cbs);
     ID3D11SamplerState* samps[] = {linear_clamp_.Get()};
     context_->CSSetSamplers(0, 1, samps);
-    context_->Dispatch((w + 15u) / 16u, (h + 15u) / 16u, 1u);
+    context_->Dispatch((w + group - 1u) / group, (h + group - 1u) / group, 1u);
 }
 
 void FrameInterpolator::clear_cs_bindings() {
@@ -619,7 +623,7 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         ID3D11UnorderedAccessView* uavs[] = {out_uav};
         context_->CSSetShaderResources(0, 6, srvs);
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        dispatch_2d(cs_warp_composite_.Get(), width_, height_);
+        dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
         clear_cs_bindings();
         return;
     }
@@ -650,7 +654,7 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
     ID3D11UnorderedAccessView* uavs[] = {out_uav};
     context_->CSSetShaderResources(0, 6, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    dispatch_2d(cs_warp_composite_.Get(), width_, height_);
+    dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
     clear_cs_bindings();
 
     if (wslot >= 0) {

@@ -26,8 +26,9 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | :--- | :--- |
 | Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
 | Shader flow, the largest pass without NVIDIA hardware | `Quality` 40% faster with the same clip scores. `Balanced` and `Performance` open |
-| NVIDIA flow | Meets the goal: 2.3 ms. Its long pass time is the flow unit working while the game renders |
-| Shader flow, `Quality` and `Balanced` | Open: 3.6 and 3.2 ms. Our own timer is right; each generated frame costs the game about twice its pass time, so the warp is the next thing to make cheaper |
+| NVIDIA flow | Meets the goal: 2.4 ms. Its long pass time is the flow unit working while the game renders |
+| Shader flow, `Quality` and `Balanced` | `Balanced` just meets the goal at 3.0 ms, `Quality` is at 3.6. Our own timer is right; each generated frame costs the game about twice its pass time |
+| Warp, once per generated frame | 17-25% faster, except `Performance`, with practically the same scores |
 | Higher GPU priority, to have frames ready sooner | Tried: no gain without administrator rights |
 | Static-HUD pass at 1440p | Done: 0.242 -> 0.215 ms, and 0.225 -> 0.150 ms in Performance, with identical output |
 
