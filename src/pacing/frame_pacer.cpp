@@ -33,6 +33,21 @@ void FramePacer::reset() {
     overload_strikes_ = 0;
     recent_dt_us_.clear();
     anchor_valid_ = false;
+    recent_late_us_.clear();
+    cushion_us_ = 0.0;
+}
+
+void FramePacer::update_cushion(double late_us, bool exact_2x) {
+    recent_late_us_.push_back(std::max(late_us, 0.0));
+    if (recent_late_us_.size() > kPeriodWindow) {
+        recent_late_us_.pop_front();
+    }
+    std::vector<double> late(recent_late_us_.begin(), recent_late_us_.end());
+    const auto nth = late.begin() + static_cast<std::ptrdiff_t>(kCushionQuantile * static_cast<double>(late.size() - 1));
+    std::nth_element(late.begin(), nth, late.end());
+    // Exact 2x stays locked to raw arrivals and has half an input period to spare.
+    const double wanted = exact_2x ? 0.0 : std::clamp(*nth - kCushionIgnore * t_in_us_, 0.0, kCushionMax * t_in_us_);
+    cushion_us_ += kCushionGain * (wanted - cushion_us_);
 }
 
 void FramePacer::set_display_max_hz(double hz) {
@@ -172,8 +187,11 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     }
     anchor_us_ = anchor_us;
     anchor_valid_ = true;
+    const double prev_cushion_us = cushion_us_;
+    update_cushion(arr_d - anchor_us, exact_2x);
     const double content_span_us =
-        exact_2x ? t_in_us_ : std::max(anchor_us - prev_anchor_us, 0.25 * t_in_us_);
+        exact_2x ? t_in_us_
+                 : std::max((anchor_us + cushion_us_) - (prev_anchor_us + prev_cushion_us), 0.25 * t_in_us_);
 
     if (!clock_initialized_) {
         if (exact_2x && !prev_exact_2x && was_initialized) {
@@ -194,13 +212,13 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
             next_present_us_ = arr_d;
         }
         // Re-anchor if presentation clock drifted ahead of current input window
-        if (next_present_us_ > arr_d + holdback_us + t_out_us) {
+        if (next_present_us_ > arr_d + holdback_us + cushion_us_ + t_out_us) {
             next_present_us_ = arr_d + (exact_2x ? 0.0 : t_out_us);
         }
     }
 
     // Exact 2x alternates untouched real frames with midpoints, so it stays locked to raw arrivals.
-    const double window_end_us = (exact_2x ? arr_d : anchor_us) + holdback_us;
+    const double window_end_us = (exact_2x ? arr_d : anchor_us + cushion_us_) + holdback_us;
     const double window_start_us = window_end_us - content_span_us;
 
     while (next_present_us_ <= window_end_us + 0.05 * t_out_us) {

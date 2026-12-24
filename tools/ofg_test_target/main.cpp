@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -141,6 +143,7 @@ int main(int argc, char** argv) {
     double seconds = 3.5;
     double fps = 60.0;
     double jitter_pct = 0.0;
+    std::vector<uint64_t> frame_times_us;
     int gpu_load = 0;
     bool lifecycle = false;
     int width = 320;
@@ -151,7 +154,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--jitter-pct N] [--gpu-load COPIES] [--lifecycle] [--width PX] [--height PX] [--x PX] [--y PX]\n";
+                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--jitter-pct N] [--frame-times FILE] [--gpu-load COPIES] [--lifecycle] [--width PX] [--height PX] [--x PX] [--y PX]\n";
                 return 0;
             } else if (arg == "--seconds" && i + 1 < argc) {
                 seconds = std::max(0.1, std::stod(argv[++i]));
@@ -159,6 +162,16 @@ int main(int argc, char** argv) {
                 fps = std::max(1.0, std::stod(argv[++i]));
             } else if (arg == "--jitter-pct" && i + 1 < argc) {
                 jitter_pct = std::clamp(std::stod(argv[++i]), 0.0, 90.0);
+            } else if (arg == "--frame-times" && i + 1 < argc) {
+                // Replays recorded frame times: one duration in milliseconds per line, looped.
+                std::ifstream in(argv[++i]);
+                for (double ms = 0.0; in >> ms;) {
+                    frame_times_us.push_back(static_cast<uint64_t>(std::clamp(ms, 1.0, 1000.0) * 1000.0));
+                }
+                if (frame_times_us.empty()) {
+                    std::cerr << "--frame-times: no frame times read\n";
+                    return 1;
+                }
             } else if (arg == "--lifecycle") {
                 lifecycle = true;
             } else if (arg == "--gpu-load" && i + 1 < argc) {
@@ -341,6 +354,9 @@ int main(int argc, char** argv) {
             const double u = static_cast<double>(jitter_rng) / 4294967295.0 * 2.0 - 1.0;
             this_period_us = static_cast<uint64_t>(
                 static_cast<double>(frame_period_us) * (1.0 + u * jitter_pct / 100.0));
+        }
+        if (!frame_times_us.empty()) {
+            this_period_us = frame_times_us[static_cast<size_t>(frame) % frame_times_us.size()];
         }
         next_frame_us += this_period_us;
         const uint64_t after_us = qpc_now_us(qpc_freq);

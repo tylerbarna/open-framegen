@@ -50,10 +50,18 @@ private:
     std::deque<double> recent_dt_us_;
     double anchor_us_ = 0.0;  // smoothed arrival time of the newest input frame
     bool anchor_valid_ = false;
+    // Extra holdback while the source is uneven, so a slightly late frame does not leave a gap.
+    void update_cushion(double late_us, bool exact_2x);
+    std::deque<double> recent_late_us_;
+    double cushion_us_ = 0.0;
 
     static constexpr size_t kPeriodWindow = 24;
     static constexpr uint32_t kOverloadStrikes = 3;
     static constexpr double kAnchorGain = 0.2;
+    static constexpr double kCushionQuantile = 0.95;
+    static constexpr double kCushionIgnore = 0.10;  // input periods; mostly refresh rounding
+    static constexpr double kCushionMax = 0.40;     // input periods
+    static constexpr double kCushionGain = 0.1;
 };
 
 } // namespace ofg

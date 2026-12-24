@@ -30,28 +30,9 @@ struct PacerSimResult {
     double synthesized_ratio = 0.0;
 };
 
-inline PacerSimResult simulate_pacer(const PacerSimCase& c) {
-    const double vsync_us = 1e6 / c.display_hz;
-    const double period_us = 1e6 / c.source_fps;
-    uint32_t rng = 0x9E3779B9u;
-    std::vector<double> arrivals;
-    std::vector<double> sources;
-    double t = 1e6;
-    double last_vsync = -1.0;
-    while (t < 1e6 + c.seconds * 1e6) {
-        const double vs = std::ceil(t / vsync_us) * vsync_us;
-        if (vs > last_vsync) {
-            arrivals.push_back(vs);
-            sources.push_back(t);
-            last_vsync = vs;
-        } else {
-            sources.back() = t;  // a newer frame replaced this one before the refresh
-        }
-        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-        const double u = static_cast<double>(rng) / 4294967295.0 * 2.0 - 1.0;
-        t += period_us * (1.0 + u * c.jitter_pct / 100.0);
-    }
-
+// Runs the present loop over given arrival times; sources holds the moment each frame shows (both in microseconds).
+inline PacerSimResult replay_pacer(
+    const PacerSimCase& c, const std::vector<double>& arrivals, const std::vector<double>& sources) {
     ofg::TargetRateConfig cfg{};
     cfg.target_fps = c.target_fps;
     ofg::FramePacer pacer(cfg);
@@ -111,6 +92,30 @@ inline PacerSimResult simulate_pacer(const PacerSimCase& c) {
         r.synthesized_ratio = static_cast<double>(synth) / static_cast<double>(n);
     }
     return r;
+}
+
+inline PacerSimResult simulate_pacer(const PacerSimCase& c) {
+    const double vsync_us = 1e6 / c.display_hz;
+    const double period_us = 1e6 / c.source_fps;
+    uint32_t rng = 0x9E3779B9u;
+    std::vector<double> arrivals;
+    std::vector<double> sources;
+    double t = 1e6;
+    double last_vsync = -1.0;
+    while (t < 1e6 + c.seconds * 1e6) {
+        const double vs = std::ceil(t / vsync_us) * vsync_us;
+        if (vs > last_vsync) {
+            arrivals.push_back(vs);
+            sources.push_back(t);
+            last_vsync = vs;
+        } else {
+            sources.back() = t;  // a newer frame replaced this one before the refresh
+        }
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const double u = static_cast<double>(rng) / 4294967295.0 * 2.0 - 1.0;
+        t += period_us * (1.0 + u * c.jitter_pct / 100.0);
+    }
+    return replay_pacer(c, arrivals, sources);
 }
 
 } // namespace ofg_test

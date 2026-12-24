@@ -8,6 +8,7 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Repeat live runs and alternate versions before concluding anything. One run is an anecdote.
 - Medians hide stalls. Compare achieved output FPS with the target, and count hitches (gaps over 2.5 output periods).
 - Judge shaders on `ofg-bench --eval-scenes` as well as unit tests. A variant that won every synthetic test scored 18 dB on the repeating grid.
+- Recorded gameplay is unevenly spaced: the held-out middle frame is often not the midpoint. Use `--eval-csv` and score the best of phases 1/3, 1/2, 2/3.
 - Check the instrument: the first pacing simulator scored against rounded arrivals and rewarded copying the rounding error.
 
 ## Tried and rejected
@@ -34,10 +35,10 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 
 ## Open questions
 
-- [ ] Linux (low priority, Windows comes first): shaders compile, C++ not compiled, nothing run. CI will build it on push.
-- [ ] No real game tested. (5-minute soak: no leak.)
+- [ ] Linux (low priority, Windows comes first): CI builds it and its tests pass; no live session has been run.
+- [ ] No live session on a real game. Recorded gameplay is used instead (see 2026-12-24, recorded gameplay). (5-minute soak: no leak.)
 - [ ] Lifecycle untested: a real driver reset (only simulated) and a display mode change on one monitor.
-- [ ] Inno Setup installer not run (no compiler on the test PCs; CI builds it).
+- [ ] Inno Setup installer never run. CI compiles it (6.7.1).
 - [ ] Live session on the 3050 Ti laptop (was locked), and any run on real AMD hardware.
 
 ### 2026-12-23: production pass, part 1
@@ -79,3 +80,14 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Warp: explicit `[branch]` gave 1-2%; skipping candidates when the current error is under the 0.045 margin gave 26% (Balanced). Output identical.
 - Iris Xe scene PSNR matches the 2080's shader path within 0.1 dB, so colour matching works on real Intel hardware.
 - 3050 Ti hardware flow is not generally weaker (corrects an earlier impression): at 1080p it averages 32.9 vs 33.4 dB. Below 1080p it loses 6-11 dB on the repeating grid only. Not worth tuning for.
+
+### 2026-12-24: recorded gameplay
+
+- Source: a 10-minute 1440p recording of a real game (local only, never commit frames: they show a player ID). It was captured through the 48 FPS limit fixed on 2026-12-23 and stored at a constant 60 FPS, so a third of the video frames are repeats. The capture timestamps identify the real ones: offset -13 ms, median packet 11 KB for repeats vs 116 KB for new frames.
+- 11 clips of 61 frames, every second frame held out (so motion is twice what a player would see). Mean of best-phase PSNR on the RTX 2080: NVOFA 28.42, HLSL Quality 27.83, Balanced 27.83, Performance 27.52 dB. Action clips are 24-26 dB, menus 31-43. Balanced equals Quality here, which the synthetic scenes also suggest.
+- **Uneven frame times are the norm in action.** The game averages about 39 FPS with p90 around 34 ms. The game itself is badly late 0.5-1.4 times a second, but the pacer hitched 2-4 times a second, because it held back exactly one mean input period and ran dry on frames 7-10 ms late.
+- Fix: an adaptive cushion, the 95th percentile of recent lateness minus 10% of an input period (refresh rounding), capped at 40%, moved slowly. Simulated over six action scenes at 141 Hz: hitches 3.60 -> 1.56 /s, output 125 -> 132 FPS, delay 27.8 -> 32.9 ms. Steady 30/40/48 FPS: no change; 60 FPS: +0.6 ms.
+- **Confirmed live** (`ofg-test-target --frame-times`, 20 s of real frame times, alternating builds, 8 runs each): hitches per 13 s 50-59 (one run 29) -> 25-33, output 128 -> 135 FPS. Steady 60 FPS unchanged (0-1 hitches). Delay was only simulated, not measured.
+- Side effect to look into: about 3% fewer game frames captured in uneven scenes (489 vs 504 per run). Probably a frame superseded while the loop still presents the previous window.
+- `test_pacer_math` now replays five seconds of real gaps; the old pacer fails it (3.0 hitches/s, new 0.8).
+- Next: look at the worst action frames (fast pan, spell effects at 19-21 dB).

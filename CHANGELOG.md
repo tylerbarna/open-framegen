@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Input rate is averaged without trimming, so 120 FPS on 144 Hz is no longer misread as 144 FPS (which disabled frame generation).
   - Generated phases follow a smoothed source timeline instead of raw arrival times, cutting simulated judder by about 70%.
   - One late cycle no longer pauses frame generation for four input frames; only repeated lateness does.
+  - Games with uneven frame times get a small extra buffer that grows with the unevenness, so a slightly late frame no longer leaves a gap. Replaying frame times recorded from a real game (about 39 FPS) on an RTX 2080 at 144 Hz, hitches per 13-second run went from `50-59` to `25-33` and output from about `128` to `135 FPS`. It adds about `5 ms` of delay in such scenes (simulated), and next to none when the game is steady.
 - **Overlay (`src/overlay/overlay_window.cpp`):** A frame abandoned after waiting for a swapchain slot keeps that slot, so the next wait cannot block for its full 100 ms timeout.
 - **Graphics driver resets (`src/app/live_session.cpp`):** The session rebuilds itself on the same window, up to three times, instead of stopping.
 - **Display changes:** Moving the game to a monitor with another refresh rate, or changing the display mode, now updates the target rate and VRR limit within about a second. Previously the rate was read once at start.
@@ -34,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Session statistics for achieved output FPS, pauses, display rate, driver-reset recoveries, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
 - `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
 - `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.
+- `ofg-test-target --frame-times FILE` replays recorded frame times, and `ofg-bench --eval-csv FILE` writes per-frame scores, for testing against recorded gameplay.
 - Deterministic pacing simulation (`tests/pacer_sim.h`) covering 30-120 FPS sources on 120/144 Hz displays.
 
 ## [0.2.3] - 2026-12-15

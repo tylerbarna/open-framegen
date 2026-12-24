@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -362,6 +363,7 @@ int wmain(int argc, wchar_t** argv) {
     std::filesystem::path frames_dir;
     std::filesystem::path eval_scenes_dir;
     std::filesystem::path eval_frames_dir;
+    std::filesystem::path eval_csv;
     std::filesystem::path out_dir;
     std::string eval_mode = "gt";
     int save_diag_every = 15;
@@ -377,7 +379,7 @@ int wmain(int argc, wchar_t** argv) {
                 << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 0 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
-                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
+                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
             return 0;
         }
         else if (arg == L"--version" || arg == L"-v") {
@@ -401,6 +403,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
         else if (arg == L"--eval-scenes" && i + 1 < argc) eval_scenes_dir = argv[++i];
         else if (arg == L"--eval-frames" && i + 1 < argc) eval_frames_dir = argv[++i];
+        else if (arg == L"--eval-csv" && i + 1 < argc) eval_csv = argv[++i];
         else if (arg == L"--out-dir" && i + 1 < argc) out_dir = argv[++i];
         else if (arg == L"--eval-mode" && i + 1 < argc) eval_mode = wide_to_utf8(argv[++i]);
         else if (arg == L"--save-diag-every" && i + 1 < argc) save_diag_every = std::max(1, std::stoi(argv[++i]));
@@ -658,6 +661,18 @@ int wmain(int argc, wchar_t** argv) {
             size_t worst_idx = 0;
             size_t cut_count = 0;
 
+            // Recorded gameplay is rarely evenly spaced, so the held-out frame may not be the true midpoint. The CSV
+            // also scores phases 1/3 and 2/3: rows where one of those beats 1/2 should be left out of comparisons.
+            std::ofstream csv;
+            if (!eval_csv.empty()) {
+                csv.open(eval_csv, std::ios::trunc);
+                if (!csv) {
+                    std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
+                    return 1;
+                }
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds\n";
+            }
+
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
             interp.push_frame(in_tex.Get());
             first_img.rgba.clear();
@@ -673,7 +688,8 @@ int wmain(int argc, wchar_t** argv) {
 
                 interp.upload_rgba8(in_tex.Get(), curr_even.rgba, width, height);
                 interp.push_frame(in_tex.Get());
-                if (interp.read_cut_flag() != 0u) {
+                const bool is_cut = interp.read_cut_flag() != 0u;
+                if (is_cut) {
                     ++cut_count;
                 }
                 interp.render_phase(0.5f, out_tex.Get());
@@ -685,11 +701,11 @@ int wmain(int argc, wchar_t** argv) {
 
                 const double psnr = compute_psnr_rgb(pred, gt_odd.rgba);
                 const double ssim = compute_luma_ssim(pred, gt_odd.rgba, width, height);
-                if (interp.frame_count() >= 3) {
-                    double hud_psnr = 0.0;
-                    if (compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, hud_mask, hud_psnr)) {
-                        hud_psnrs.push_back(hud_psnr);
-                    }
+                double hud_psnr = 0.0;
+                const bool has_hud = interp.frame_count() >= 3 &&
+                                     compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, hud_mask, hud_psnr);
+                if (has_hud) {
+                    hud_psnrs.push_back(hud_psnr);
                 }
 
                 std::vector<uint8_t> grid;
@@ -698,6 +714,7 @@ int wmain(int argc, wchar_t** argv) {
                 build_diag_maps(pred, gt_odd.rgba, flow, fw, fh, hud_mask, width, height, grid, p99_err, bad_pct);
 
                 const size_t odd_num = idx - 1;
+                const std::vector<uint8_t> csv_gt = csv.is_open() ? gt_odd.rgba : std::vector<uint8_t>{};
                 if (!out_dir.empty()) {
                     if (save_frames) {
                         char gname[48]{}, pname[48]{};
@@ -726,6 +743,19 @@ int wmain(int argc, wchar_t** argv) {
                 bad_pcts.push_back(bad_pct);
                 analysis_ms.push_back(interp.last_timings().analysis_total_ms());
                 warp_ms.push_back(interp.last_timings().pass4_warp_ms);
+
+                if (csv.is_open()) {
+                    auto psnr_at = [&](float phase) {
+                        interp.render_phase(phase, out_tex.Get());
+                        return compute_psnr_rgb(interp.download_rgba8(out_tex.Get(), width, height), csv_gt);
+                    };
+                    const double third = psnr_at(1.0f / 3.0f);
+                    const double two_thirds = psnr_at(2.0f / 3.0f);
+                    csv << wide_to_utf8(files[odd_num].filename().wstring()) << ',' << (is_cut ? 1 : 0) << ','
+                        << psnr << ',' << ssim << ',' << bad_pct << ',';
+                    if (has_hud) csv << hud_psnr;
+                    csv << ',' << third << ',' << two_thirds << '\n';
+                }
             }
 
             if (!out_dir.empty() && !worst_grid.empty()) {

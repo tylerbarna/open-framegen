@@ -298,6 +298,28 @@ int main() {
         }
     }
 
+    // Five seconds of a real GPU-bound game at about 39 FPS, as gaps in 144 Hz refreshes. Uniform jitter does not
+    // reproduce this: frames often arrive one or two refreshes late, which used to leave the pacer with nothing to show.
+    {
+        static constexpr char kGaps[] =
+            "4553334257434424232445253324525254252532453352553254234353534223552223554326335555342425553432352354252555"
+            "2353453232455253323452532235253553352553355555325535535355554343235552554335555234353433555";
+        std::vector<double> arrivals{1e6};
+        for (int pass = 0; pass < 4; ++pass) {
+            for (const char* g = kGaps; *g != '\0'; ++g) {
+                arrivals.push_back(arrivals.back() + (*g - '0') * 1e6 / 144.0);
+            }
+        }
+        ofg_test::PacerSimCase sc{};
+        sc.target_fps = 141.0;
+        const auto r = ofg_test::replay_pacer(sc, arrivals, arrivals);
+        if (r.hitches_per_s > 1.5 || r.mean_latency_ms > 35.0 || r.judder_ms > 3.0 || r.backwards_steps != 0) {
+            std::cerr << "Uneven game replay failed: hitches/s=" << r.hitches_per_s << ", delay=" << r.mean_latency_ms
+                      << " ms, judder=" << r.judder_ms << " ms, backwards=" << r.backwards_steps << "\n";
+            return 1;
+        }
+    }
+
     // Moving to a slower display must change the automatic target within the next input window.
     {
         ofg::TargetRateConfig rate{};
