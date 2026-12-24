@@ -144,3 +144,16 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - No gain: sharing the neighbour reads, a luma tile in shared memory (0.254 / 0.174 ms), dilation with `Gather` (0.258 / 0.131; the best for Performance, worse for Quality).
 - Result: 0.215 ms, 0.221 with shader flow, 0.150 in Performance. Per-frame scores are identical on 3 clips in all 4 modes.
 - The same `&&` pattern in `CSResolveNvOfMidpoint` costs nothing measurable. Left alone.
+
+### 2026-12-24: cheaper shader flow, timing on game frames
+
+- **The benchmark pattern flatters some passes.** `--timing-frames` uses three real frames instead. 1440p full cycle, pattern vs game frames (mean of 3 scenes): NVOFA 2.75 vs 4.1 ms, Quality 1.82 vs 2.25, Balanced 1.64 vs 1.91, Performance 0.79 vs 0.86. NVIDIA's flow alone takes 2.4-3.4 ms there instead of 1.85. Use game frames for cost decisions.
+- HUD pass from the previous entry on game frames: NVOFA 0.38 -> 0.33, 0.39 -> 0.34, 0.49 -> 0.41 ms; Performance 0.27 -> 0.17, 0.28 -> 0.18, 0.33 -> 0.21.
+- Quality search, flow pass on 3 clips: 25 -> 17 points at the finest level 1.24-1.32 -> 0.90-0.95 ms; no second evaluation of the winner -0.03; half-texel diagonals skipped at the finest level -0.09. Final 0.80-0.84 ms.
+- Scores: 11 clips 27.187 -> 27.187 dB, HUD 27.840 -> 27.844. Scenes 31.28 -> 31.15, all of it from the repeating grid (30.83 -> 30.37). Object edges within 0.2 dB. Balanced and Performance identical.
+- Stopping a candidate once its partial sum is worse than the best: identical output, but only 1.5-3% faster. GPU threads run in groups, and the slowest one decides. Left out.
+- Also dropping the quarter-texel step: another 0.1 ms, scenes -0.05 dB. Not taken.
+- On clips, Quality is only 0.04 dB better than Balanced. The finer search mostly helps synthetic scenes.
+- **The background load is this same shader**, so making it faster lightened the load, and Performance read 7% slower than before. With 6 or 8 rounds it reads faster. Default raised from 4 to 6.
+- On the smooth pattern the Quality warp went from 0.32 to 0.37 ms because the flow differs there. No such change on game frames.
+- `test_diagnostics_and_viewport` failed in about 1 of 5 runs, before this change too. A session can leave a WM_QUIT behind, which ended the next session on the same thread with 0 frames. The app uses a new thread per session, so users never saw it. Now cleared after every session: 16 of 16 passed.

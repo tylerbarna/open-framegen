@@ -219,44 +219,6 @@ inline float EvalPatchSAD17(
     return cost;
 }
 
-inline float EvalPatchSAD25(
-    texture2d<float, access::sample> PrevLumaTex,
-    texture2d<float, access::sample> CurrLumaTex,
-    float2 pos_lvl,
-    float2 v_lvl,
-    float2 inv_size)
-{
-    float cost = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size);
-    const float2 kMid[8] = {
-        float2(-2.0f, -1.0f), float2(-2.0f,  1.0f),
-        float2( 2.0f, -1.0f), float2( 2.0f,  1.0f),
-        float2(-1.0f, -2.0f), float2( 1.0f, -2.0f),
-        float2(-1.0f,  2.0f), float2( 1.0f,  2.0f)
-    };
-    for (int i = 0; i < 8; ++i) {
-        float2 p = pos_lvl + kMid[i];
-        float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
-        float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-        float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
-        float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
-        cost += FeatureDiff(l0, l1);
-    }
-    return cost;
-}
-
-inline float EvalPatchSADFine(
-    texture2d<float, access::sample> PrevLumaTex,
-    texture2d<float, access::sample> CurrLumaTex,
-    float2 pos_lvl,
-    float2 v_lvl,
-    float2 inv_size,
-    uint pyramid_level)
-{
-    return (pyramid_level == 1u)
-        ? EvalPatchSAD25(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size)
-        : EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size);
-}
-
 kernel void CSFlowLevel(
     texture2d<float, access::sample> PrevLumaTex [[texture(0)]],
     texture2d<float, access::sample> CurrLumaTex [[texture(1)]],
@@ -339,7 +301,8 @@ kernel void CSFlowLevel(
     const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008f : 0.0002f;
 
     float2 best_v = cands[0];
-    float best_cost = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size, params.pyramid_level) + smooth_reg * length(best_v - pred_center);
+    float best_sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);  // without the penalties
+    float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     for (int i = 1; i < 6; ++i) {
         bool dup = false;
@@ -348,11 +311,13 @@ kernel void CSFlowLevel(
                 dup = true;
         }
         if (!dup) {
-            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size, params.pyramid_level)
+            float sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size);
+            float c = sad
                     + mag_reg * length(cands[i])
                     + smooth_reg * length(cands[i] - pred_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cands[i];
             }
         }
@@ -364,9 +329,11 @@ kernel void CSFlowLevel(
             float2( 0.0f,  1.0f), float2( 0.0f, -1.0f)
         };
         for (int k = 0; k < 4; ++k) {
-            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, kZeroProbe[k], inv_size, params.pyramid_level) + mag_reg * length(kZeroProbe[k]);
+            float sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, kZeroProbe[k], inv_size);
+            float c = sad + mag_reg * length(kZeroProbe[k]);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = kZeroProbe[k];
             }
         }
@@ -378,24 +345,26 @@ kernel void CSFlowLevel(
             if (dx == 0 && dy == 0)
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
-            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level)
+            float sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+            float c = sad
                     + mag_reg * length(cand)
                     + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cand;
             }
         }
     }
 
     float2 half_center = best_v;
-    float best_sad = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size, params.pyramid_level);
     for (int hy = -1; hy <= 1; ++hy) {
         for (int hx = -1; hx <= 1; ++hx) {
-            if (hx == 0 && hy == 0)
+            // The finest level skips the diagonals, which gained nothing measurable there.
+            if ((hx == 0 && hy == 0) || (params.pyramid_level == 1u && hx != 0 && hy != 0))
                 continue;
             float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level);
+            float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
             if (c < best_sad) {
                 best_sad = c;
                 best_v = cand;
@@ -411,7 +380,7 @@ kernel void CSFlowLevel(
         };
         for (int q = 0; q < 4; ++q) {
             float2 cand = qtr_center + kQtrDiamond[q];
-            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level);
+            float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
             if (c < best_sad) {
                 best_sad = c;
                 best_v = cand;
@@ -419,13 +388,13 @@ kernel void CSFlowLevel(
         }
 
         const float h = 0.125f;
-        float cx_m = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size, params.pyramid_level);
-        float cx_p = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size, params.pyramid_level);
+        float cx_m = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size);
+        float cx_p = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size);
         float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
         float dx_sub = (dx_den > 1e-5f) ? clamp((cx_m - cx_p) / dx_den, -1.0f, 1.0f) * h : 0.0f;
 
-        float cy_m = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size, params.pyramid_level);
-        float cy_p = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size, params.pyramid_level);
+        float cy_m = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size);
+        float cy_p = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size);
         float dy_den = 2.0f * (cy_m - 2.0f * best_sad + cy_p);
         float dy_sub = (dy_den > 1e-5f) ? clamp((cy_m - cy_p) / dy_den, -1.0f, 1.0f) * h : 0.0f;
 
@@ -467,7 +436,8 @@ kernel void CSFlowLevelBalanced(
     const float smooth_reg = 0.0010f;
 
     float2 best_v = cands[0];
-    float best_cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+    float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);  // without the penalties
+    float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     for (int i = 1; i < 6; ++i) {
         bool dup = false;
@@ -476,11 +446,13 @@ kernel void CSFlowLevelBalanced(
                 dup = true;
         }
         if (!dup) {
-            float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size)
+            float sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size);
+            float c = sad
                     + mag_reg * length(cands[i])
                     + smooth_reg * length(cands[i] - pred_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cands[i];
             }
         }
@@ -492,18 +464,19 @@ kernel void CSFlowLevelBalanced(
             if (dx == 0 && dy == 0)
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
-            float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size)
+            float sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+            float c = sad
                     + mag_reg * length(cand)
                     + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cand;
             }
         }
     }
 
     float2 half_center = best_v;
-    float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
     const float2 kHalfDiamond[4] = {
         float2( 0.5f,  0.0f), float2(-0.5f,  0.0f),
         float2( 0.0f,  0.5f), float2( 0.0f, -0.5f)

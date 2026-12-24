@@ -16,7 +16,7 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 - **Out-of-process capture and overlay:** No `OpenProcess` calls, memory reads/writes, DLL injection, or kernel drivers. Executable matching reads OS process snapshots (`CreateToolhelp32Snapshot` on Windows).
 - **Multi-vendor GPU support:**
   - Universal HLSL `cs_5_0` compute shaders on Windows for AMD Radeon / APUs, Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
-  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~1.8 ms` bidirectional flow pass at `1440p` on RTX 2080).
+  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (bidirectional flow pass at `1440p` on RTX 2080: `~1.8 ms` on a test pattern, `2.4-3.4 ms` on game frames).
   - Automatic `Quality`, `Balanced`, and `Performance` presets based on GPU architecture and resolution, plus adapter selection for hybrid/Optimus laptops.
 - **Auto-attach and community profiles:** Leave **Title Match** blank with **Auto-attach** enabled to match saved/community profiles, Windows `GameConfigStore` titles, or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
 - **Continuous-phase pacing and VRR:** Supports `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, and arbitrary `1.1x-8.0x` multipliers, with `-3 Hz` VRR Reflex ceiling clamping and `ALLOW_TEARING` FreeSync / G-Sync support.
@@ -126,12 +126,14 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 ### Measured `2560x1440` (`60 -> 144 Hz`) Cycle Timings (`ofg-bench.exe`, NVIDIA RTX 2080)
 
-| Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
-| :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.83 ms` | `0.28 ms` | `2.72 ms` (`4.17 ms`) |
-| `HLSL` (`Quality`) | `1.15 ms` | `0.32 ms` | `2.17 ms` (`2.52 ms`) |
-| `HLSL` (`Balanced`) | `0.45 ms` | `0.43 ms` | `1.68 ms` (`2.13 ms`) |
-| `HLSL` (`Performance`) | `0.18 ms` | `0.17 ms` | `0.81 ms` (`1.00 ms`) |
+| Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames |
+| :--- | :--- | :--- | :--- | :--- |
+| `NVOFA` (`Quality`) | `1.85 ms` | `0.28 ms` | `2.75 ms` (`3.63 ms`) | `4.1 ms` |
+| `HLSL` (`Quality`) | `0.72 ms` | `0.37 ms` | `1.82 ms` (`2.47 ms`) | `2.25 ms` |
+| `HLSL` (`Balanced`) | `0.42 ms` | `0.43 ms` | `1.64 ms` (`2.61 ms`) | `1.91 ms` |
+| `HLSL` (`Performance`) | `0.17 ms` | `0.17 ms` | `0.79 ms` (`0.99 ms`) | `0.86 ms` |
+
+The first columns use a smooth test pattern. The last is the mean over three recorded game scenes (`ofg-bench --timing-frames`), which take longer, most of all in NVIDIA's flow hardware.
 
 Measured with other GPU work queued between cycles, as in a game, so the GPU runs at full clocks. The tables below were taken without it, so they may read high.
 

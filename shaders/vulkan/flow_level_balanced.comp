@@ -78,7 +78,8 @@ void main() {
     const float smooth_reg = 0.0010;
 
     vec2 best_v = cands[0];
-    float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+    float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);  // without the penalties
+    float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     for (int i = 1; i < 6; ++i) {
         bool dup = false;
@@ -87,11 +88,13 @@ void main() {
                 dup = true;
         }
         if (!dup) {
-            float c = EvalPatchSAD3x3(pos_lvl, cands[i], inv_size)
+            float sad = EvalPatchSAD3x3(pos_lvl, cands[i], inv_size);
+            float c = sad
                     + mag_reg * length(cands[i])
                     + smooth_reg * length(cands[i] - pred_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cands[i];
             }
         }
@@ -103,18 +106,19 @@ void main() {
             if (dx == 0 && dy == 0)
                 continue;
             vec2 cand = search_center + vec2(float(dx), float(dy));
-            float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size)
+            float sad = EvalPatchSAD3x3(pos_lvl, cand, inv_size);
+            float c = sad
                     + mag_reg * length(cand)
                     + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cand;
             }
         }
     }
 
     vec2 half_center = best_v;
-    float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
     const vec2 kHalfDiamond[4] = vec2[4](
         vec2( 0.5,  0.0), vec2(-0.5,  0.0),
         vec2( 0.0,  0.5), vec2( 0.0, -0.5)

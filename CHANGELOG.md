@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Better hardware flow at `1440p` and `4K` (NVOFA, `Quality`):** The driver's "medium" level is now chosen by the size the flow runs at (half resolution above `1080p`), not the frame size. It adds about `0.7 ms` at `1440p` and `1.7 ms` at `4K` on an RTX 2080. `Balanced` keeps the faster level.
 - Together, on 11 clips of recorded gameplay: whole frame `27.93 -> 28.60 dB` and HUD area `27.64 -> 28.30 dB` with NVOFA, `26.86 -> 27.16 dB` and `26.93 -> 27.61 dB` with shader flow (`Balanced`). Every clip improves.
 - **HUD over busy scenery (HLSL, Vulkan, Metal; `Quality` and `Balanced`):** The HUD mask now also averages edges over about 12 frames. HUD stays put and adds up, scenery cancels out, so labels and portraits over fast, detailed scenery are recognised where three frames were not enough. A HUD that disappears is released on the next frame. The HUD area gains `0.14 dB` (NVOFA) and `0.20 dB` (`Balanced`) on average over 11 gameplay clips; a scrolling menu loses `0.2-0.3 dB`. Costs `0.04 ms` per game frame at `1440p` on an RTX 2080 and 4 bytes of VRAM per pixel.
+- **Cheaper shader motion search (HLSL, Vulkan, Metal; `Quality`):** It compares 17 points per candidate at the finest level instead of 25 and tries fewer half-pixel steps. On an RTX 2080 at `1440p` with game frames the search went from about `1.34` to `0.81 ms` and the full cycle from `2.74` to `2.25 ms`. Scores on 11 recorded clips are unchanged; a synthetic repeating grid loses about 0.5 dB. `Balanced` is about 4% faster in this pass with identical output.
+- `ofg-bench --timing-frames <dir>` times each pass on real frames. The built-in test pattern is easier than a game.
 - The HUD pass skips screen tiles without any HUD, and `Performance` no longer pays for the edge checks it does not use. Identical output. On an RTX 2080 at `1440p` the pass went from `0.225` to `0.150 ms` in `Performance` and from `0.242` to `0.215 ms` in `Quality` with NVOFA (HLSL).
 - The warp pass skips flow candidates that cannot win, with identical output. On Intel Iris Xe at `1080p` `Balanced`, the pass went from `1.78` to `1.32 ms` and the full cycle from `5.89` to `4.97 ms` (0.2.3: `5.13 ms`).
 - `CSFlowLevel` compiles in about 2 seconds with `fxc` instead of 43, with identical output on the evaluation scenes. This speeds up builds and start-up when a precompiled shader is missing.
@@ -42,7 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
 - `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.
 - `ofg-test-target --frame-times FILE` replays recorded frame times, and `ofg-bench --eval-csv FILE` writes per-frame scores, for testing against recorded gameplay.
-- `ofg-bench` keeps the GPU busy between timed cycles (`--gpu-stress 4` by default). An idle GPU lowers its clocks, which made passes read up to four times too slow at `4K`. `--eval-csv` also records sharpness relative to the real frame.
+- `ofg-bench` keeps the GPU busy between timed cycles (`--gpu-stress 6` by default). An idle GPU lowers its clocks, which made passes read up to four times too slow at `4K`. `--eval-csv` also records sharpness relative to the real frame.
 - Deterministic pacing simulation (`tests/pacer_sim.h`) covering 30-120 FPS sources on 120/144 Hz displays.
 
 ## [0.2.3] - 2026-12-15
