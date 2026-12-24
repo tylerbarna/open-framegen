@@ -54,6 +54,19 @@ std::vector<uint8_t> make_cel_foreground_over_textured_bg(
     return buf;
 }
 
+// Fills a square with random coloured cells, new ones for every seed: like flames, no motion fits it.
+void add_unmatchable_patch(std::vector<uint8_t>& buf, uint32_t w, uint32_t x0, uint32_t y0, uint32_t size, uint32_t seed) {
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            uint32_t v = (x / 12u) * 374761393u + (y / 12u) * 668265263u + seed * 2246822519u;
+            v = (v ^ (v >> 13)) * 1274126177u;
+            v ^= v >> 16;
+            const size_t idx = (static_cast<size_t>(y0 + y) * w + x0 + x) * 4u;
+            for (uint32_t c = 0; c < 3u; ++c) buf[idx + c] = static_cast<uint8_t>(v >> (8u * c));
+        }
+    }
+}
+
 double roi_psnr(
     const std::vector<uint8_t>& img,
     const std::vector<uint8_t>& gt,
@@ -157,6 +170,40 @@ int main(int argc, char** argv) {
     auto hud_px = gpu.download_rgba8(out_tex, W, H);
     if (hud_px == out_px) {
         std::cerr << "FAIL: render_fps_overlay produced no pixel changes\n";
+        return 1;
+    }
+
+    // Where nothing matches, the result should stay close to a plain mix of both frames, not a scramble of fragments.
+    // Uses shader flow on every machine: hardware flow returns other vectors here and needs another limit.
+    constexpr uint32_t kPatchX = 200, kPatchY = 60, kPatchSize = 96;
+    std::vector<uint8_t> chaos[3];
+    for (uint32_t i = 0; i < 3u; ++i) {
+        chaos[i] = make_cel_foreground_over_textured_bg(W, H, 20.0f, kFgY);
+        add_unmatchable_patch(chaos[i], W, kPatchX, kPatchY, kPatchSize, i + 1u);
+    }
+    std::vector<uint8_t> chaos_mix(chaos[1].size(), 255);
+    for (size_t i = 0; i < chaos_mix.size(); ++i) {
+        chaos_mix[i] = static_cast<uint8_t>((static_cast<int>(chaos[1][i]) + static_cast<int>(chaos[2][i])) / 2);
+    }
+    ofg_test::GpuTestSession shader_gpu(force_warp, ofg::BackendKind::Hlsl);
+    shader_gpu.initialize(W, H);
+    auto s0 = shader_gpu.create_input(W, H);
+    auto s1 = shader_gpu.create_input(W, H);
+    auto s2 = shader_gpu.create_input(W, H);
+    auto shader_out = shader_gpu.create_output(W, H);
+    shader_gpu.upload_rgba8(s0, chaos[0], W, H);
+    shader_gpu.upload_rgba8(s1, chaos[1], W, H);
+    shader_gpu.upload_rgba8(s2, chaos[2], W, H);
+    shader_gpu.push_frame(s0);
+    shader_gpu.push_frame(s1);
+    shader_gpu.push_frame(s2);
+    shader_gpu.render_phase(0.5f, shader_out);
+    const auto chaos_px = shader_gpu.download_rgba8(shader_out, W, H);
+    const double chaos_psnr = roi_psnr(
+        chaos_px, chaos_mix, W, kPatchX + 12u, kPatchY + 12u, kPatchX + kPatchSize - 12u, kPatchY + kPatchSize - 12u);
+    std::cout << "Unmatchable patch vs plain mix: " << chaos_psnr << " dB\n";
+    if (chaos_psnr < 12.5) {  // about 14.4 with the fade, 10.5 without
+        std::cerr << "FAIL: Area without matching motion was torn into fragments instead of fading\n";
         return 1;
     }
 

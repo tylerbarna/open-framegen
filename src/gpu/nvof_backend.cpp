@@ -189,7 +189,9 @@ bool NvOfBackend::initialize(
     init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
     init.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
     init.mode = NV_OF_MODE_OPTICALFLOW;
-    init.perfLevel = (quality == QualityPreset::Quality && pixels < 1920ULL * 1080ULL)
+    // Judge by the size the flow runs at: half resolution above 1080p, so 1440p can afford the better level too.
+    const uint64_t of_pixels = static_cast<uint64_t>(of_w) * of_h;
+    init.perfLevel = (quality == QualityPreset::Quality && of_pixels <= 1920ULL * 1080ULL)
         ? NV_OF_PERF_LEVEL_MEDIUM
         : NV_OF_PERF_LEVEL_FAST;
     init.enableExternalHints = NV_OF_FALSE;

@@ -16,16 +16,20 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 | Idea | Result |
 | :--- | :--- |
 | MMCSS, high process priority, GPU thread priority 7 | No measurable change with CPU at 80-90% or GPU at 99%. Removed. |
-| Fallback to a plain blend where flow looks unreliable | Cost 8-10 dB in object wakes, neutral on scenes. Removed. |
+| Fallback to a plain blend where flow looks unreliable | Cost 8-10 dB in object wakes, neutral on scenes. Removed, then added back in a narrower form (see the last entry). |
 | Occlusion trigger on flow discontinuity alone | Cost 5-9 dB on plain motion, neutral on scenes. Removed. |
 | 0.2.3 flow search with the new median | Best on synthetic tests, 18 dB on the repeating grid. Rejected. |
 | 0.2.3 flow search at one or two levels only | Each mix trades one weakness for another. Rejected. |
 | Occlusion hypothesis test in the warp pass (use one frame where the other is covered) | Wrong diagnosis: 0.7-2.6 dB worse on scenes, up to 1 ms slower. Never shipped. |
 | Locking output slots to DWM's refresh clock | No fewer skips on hardware, more delay. Removed. |
 | Dropping NVOFA hints when the cut flag is late | Fails `test_nvof_backend` every time. Reverted. |
+| Occlusion-guided upsampling, endpoint layer test and sub-pixel refinement in the warp (~200 lines, earlier prototype) | Whole frame 26.90 vs 26.92 dB without. Not taken. |
+| 2x2 splatting of midpoint flow; HUD mask with memory of earlier frames | +0.003 and +0.02 dB. Not taken. |
 | Filling in the scenery's flow under and next to the HUD | HUD area 1-3 dB worse at every margin tried: HUD parts the mask misses get dragged along. Three passes, removed. |
 
 ## Log
+
+The long-term plan is in [ROADMAP.md](ROADMAP.md).
 
 ### 2026-12-23: recovery and pacing
 
@@ -103,3 +107,15 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 - Ablation: tolerance 0.2 / 0.35 / 0.5 much the same. Holding HUD cells still, a margin around them, and a "nothing changed" shortcut each added under 0.06 dB. Dropped.
 - `test_hud_mask` now has a half-transparent outline: 0% kept with the old shader, 97% with the new (Metal).
 - Still open: labels over fast detailed scenery break up; scenery tears next to HUD (a plain crossfade scores higher there); one garbled frame when the whole HUD disappears.
+
+### 2026-12-24: earlier prototype compared, fade, hardware flow level
+
+- An unfinished earlier prototype scored better than this branch on the 11 clips (NVOFA 28.44 vs 27.93 dB, Balanced 27.16 vs 26.86). Tested piece by piece: all of the gain came from the medium hardware flow level (+0.26, every clip) and a fade to a plain mix where flow is unreliable (+0.25).
+- That fade also acted where the warp was right (speckled a clean railing, bad pixels 10.2 -> 10.7%, synthetic scenes -0.44 dB). Requiring the two warped frames to disagree (`max_cd` 0.06-0.18) fixed it: 7 action clips 26.93 -> 27.36 dB, bad pixels 10.13 -> 10.07%, scenes -0.05 dB.
+- This revises "fallback to a plain blend: removed" above. Without the disagreement test it hurts; with it, it helps.
+- Sharpness (gradient relative to the real frame) was 1.055 before the fade and 1.013 after: the extra 5% was false edges from tearing. The fade's cost is a double exposure in those areas.
+- Mixing both frames under see-through HUD: HUD +0.29 dB, free.
+- Final, 11 clips: NVOFA 28.61 / HUD 28.34, Balanced 27.22 / HUD 27.72. Synthetic scenes 32.75 / 31.23 / 31.00 / 29.46 dB (NVOFA, Quality, Balanced, Performance).
+- **Timing was measured on an idling GPU until now.** At 4K the RTX 2080 sat at 400-800 MHz and a cycle read 13-20 ms; with work queued between cycles it is 4-6 ms. Always check clocks before trusting a pass time.
+- **Benchmark hang:** seen three times at 4K. The new time limit reported the cause on the third: a timestamp query result that never arrives. Why the driver loses it is unknown.
+- A leftover benchmark run shared the GPU with one round of timings. Give every remote run a time limit.

@@ -1044,6 +1044,15 @@ inline bool SameCornerFlow(float2 a, float2 b) {
     return dot(d, d) < 0.0625f;
 }
 
+// Solid HUD takes the nearer frame; see-through HUD mixes both, since the scene shows through it.
+inline float4 CompositeStationaryHud(float4 p_px, float4 c_px, float alpha, float hud_diff_thresh) {
+    float3 d = abs(p_px.rgb - c_px.rgb);
+    float ui_diff = max(d.r, max(d.g, d.b));
+    float4 ui_near = (alpha < 0.5f) ? p_px : c_px;
+    float trans_t = saturate((ui_diff - hud_diff_thresh) / max(hud_diff_thresh * 1.5f, 0.01f));
+    return mix(ui_near, mix(p_px, c_px, alpha), trans_t);
+}
+
 kernel void CSWarpComposite(
     texture2d<float, access::sample> PrevTex [[texture(0)]],
     texture2d<float, access::sample> CurrTex [[texture(1)]],
@@ -1070,7 +1079,7 @@ kernel void CSWarpComposite(
 
     float hud = HudMaskTex.read(dtid).r;
     if (hud >= 0.995f) {
-        OutTex.write((params.alpha < 0.5f) ? PrevTex.read(dtid) : CurrTex.read(dtid), dtid);
+        OutTex.write(CompositeStationaryHud(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha, params.hud_diff_thresh), dtid);
         return;
     }
 
@@ -1178,10 +1187,18 @@ kernel void CSWarpComposite(
         }
 
         warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
+
+        // Where no motion fits, warping tears the picture into fragments and a plain mix of both frames looks calmer.
+        // Only where the two warped frames disagree: if they agree the motion was right, however messy its neighbours.
+        float unreliable = 1.0f - saturate(mix(1.0f, flow_rel, ambig) * coh_rel);
+        float disagree = (in0 && in1) ? saturate((max_cd - 0.06f) / 0.12f) : 1.0f;
+        float fade = unreliable * disagree;
+        if (fade > 0.005f)
+            warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
     }
 
     if (hud > 0.001f) {
-        float4 ui_src = (params.alpha < 0.5f) ? PrevTex.read(dtid) : CurrTex.read(dtid);
+        float4 ui_src = CompositeStationaryHud(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha, params.hud_diff_thresh);
         OutTex.write(mix(warped, ui_src, hud), dtid);
     } else {
         OutTex.write(warped, dtid);

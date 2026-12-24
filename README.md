@@ -16,7 +16,7 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 - **Out-of-process capture and overlay:** No `OpenProcess` calls, memory reads/writes, DLL injection, or kernel drivers. Executable matching reads OS process snapshots (`CreateToolhelp32Snapshot` on Windows).
 - **Multi-vendor GPU support:**
   - Universal HLSL `cs_5_0` compute shaders on Windows for AMD Radeon / APUs, Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
-  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~1.5 ms` bidirectional flow pass at `1440p` on RTX 2080).
+  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~1.8 ms` bidirectional flow pass at `1440p` on RTX 2080).
   - Automatic `Quality`, `Balanced`, and `Performance` presets based on GPU architecture and resolution, plus adapter selection for hybrid/Optimus laptops.
 - **Auto-attach and community profiles:** Leave **Title Match** blank with **Auto-attach** enabled to match saved/community profiles, Windows `GameConfigStore` titles, or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
 - **Continuous-phase pacing and VRR:** Supports `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, and arbitrary `1.1x-8.0x` multipliers, with `-3 Hz` VRR Reflex ceiling clamping and `ALLOW_TEARING` FreeSync / G-Sync support.
@@ -128,10 +128,12 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
 | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.477 ms` | `0.303 ms` | `2.438 ms` (`2.803 ms`) |
-| `HLSL` (`Quality`) | `1.554 ms` | `0.485 ms` | `2.898 ms` (`8.060 ms`) |
-| `HLSL` (`Balanced`) | `0.642 ms` | `0.689 ms` | `2.393 ms` (`3.086 ms`) |
-| `HLSL` (`Performance`) | `0.307 ms` | `0.155 ms` | `0.957 ms` (`1.149 ms`) |
+| `NVOFA` (`Quality`) | `1.84 ms` | `0.27 ms` | `2.70 ms` (`4.06 ms`) |
+| `HLSL` (`Quality`) | `1.15 ms` | `0.31 ms` | `2.12 ms` (`2.45 ms`) |
+| `HLSL` (`Balanced`) | `0.45 ms` | `0.42 ms` | `1.63 ms` (`2.12 ms`) |
+| `HLSL` (`Performance`) | `0.18 ms` | `0.15 ms` | `0.81 ms` (`1.25 ms`) |
+
+Measured with other GPU work queued between cycles, as in a game, so the GPU runs at full clocks. The tables below were taken without it, so they may read high.
 
 ### Measured `1080p` / `2400x1600` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, RTX 3050 Ti Laptop & Intel Iris Xe, v0.2.3)
 

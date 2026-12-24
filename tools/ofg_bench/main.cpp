@@ -130,6 +130,24 @@ std::vector<uint8_t> build_static_edge_mask(const std::vector<float>& mean_luma,
     return mask;
 }
 
+// Mean luma gradient of `a` relative to `b`: below 1 means softer than the real frame.
+double compute_sharpness_ratio(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
+    auto detail = [w, h](const std::vector<uint8_t>& img) {
+        auto luma = [&img](size_t p) {
+            return 0.2126 * img[p * 4u] + 0.7152 * img[p * 4u + 1u] + 0.0722 * img[p * 4u + 2u];
+        };
+        double sum = 0.0;
+        for (uint32_t y = 0; y + 1 < h; y += 2) {
+            for (uint32_t x = 0; x + 1 < w; ++x) {
+                const size_t p = static_cast<size_t>(y) * w + x;
+                sum += std::abs(luma(p + 1) - luma(p)) + std::abs(luma(p + w) - luma(p));
+            }
+        }
+        return sum;
+    };
+    return detail(a) / std::max(detail(b), 1e-9);
+}
+
 double compute_luma_ssim(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w, uint32_t h) {
     if (a.size() != b.size() || w < 8 || h < 8) return 0.0;
     auto luma_at = [&](const std::vector<uint8_t>& buf, uint32_t x, uint32_t y) -> double {
@@ -388,7 +406,8 @@ int wmain(int argc, wchar_t** argv) {
     std::string eval_mode = "gt";
     int save_diag_every = 15;
     bool save_frames = false;
-    int gpu_stress = 0;
+    // Extra work between timed cycles. Without it the GPU idles, drops its clocks and every pass reads slow.
+    int gpu_stress = 4;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -396,7 +415,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout
                 << "ofg-bench v" << OFG_VERSION_STRING << " - Offline frame-generation GPU pass profiler & sequence evaluator\n"
                 << "Usage:\n"
-                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 0 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --adapter auto|idx|name --warp]\n"
+                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 4 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
@@ -703,7 +722,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
                     return 1;
                 }
-                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr\n";
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness\n";
             }
 
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
@@ -749,6 +768,7 @@ int wmain(int argc, wchar_t** argv) {
                 const size_t odd_num = idx - 1;
                 double ui_psnr = 0.0;
                 const bool has_ui = !ui_mask.empty() && compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, ui_mask, ui_psnr);
+                const double sharpness = csv.is_open() ? compute_sharpness_ratio(pred, gt_odd.rgba, width, height) : 0.0;
                 const std::vector<uint8_t> csv_curr = csv.is_open() ? curr_even.rgba : std::vector<uint8_t>{};
                 const std::vector<uint8_t> csv_gt = csv.is_open() ? gt_odd.rgba : std::vector<uint8_t>{};
                 if (!out_dir.empty()) {
@@ -793,7 +813,7 @@ int wmain(int argc, wchar_t** argv) {
                     csv << ',' << third << ',' << two_thirds << ',';
                     if (has_ui) csv << ui_psnr;
                     // Very high when the recording stored the same frame twice: nothing to interpolate, so skip those rows.
-                    csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << '\n';
+                    csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << '\n';
                     csv_prev = csv_curr;
                 }
             }
