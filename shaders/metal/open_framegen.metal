@@ -1192,11 +1192,15 @@ kernel void CSWarpComposite(
         // Only where the two warped frames disagree: if they agree the motion was right, however messy its neighbours.
         float unreliable = 1.0f - saturate(mix(1.0f, flow_rel, ambig) * coh_rel);
         float disagree = (in0 && in1) ? saturate((max_cd - 0.06f) / 0.12f) : 1.0f;
-        // Background uncovered behind an object shows in one frame only, so there the frames disagree for a good reason.
-        // Fade such one-sided areas only if the motion check failed outright.
-        float one_sided = saturate(abs(conf.x - conf.y) / 0.30f);
-        float failed = saturate(1.0f - 20.0f * min(coh_rel, flow_rel));
-        float fade = mix(unreliable, failed, one_sided) * disagree;
+        float fade = unreliable * disagree;
+        if (fade > 0.005f && in0 && in1) {
+            // Next to moving objects the flags above are often wrong. If moving the frames made them agree much better
+            // than leaving them in place, the motion does explain this pixel, and a plain mix would blend object and
+            // background.
+            float3 still_d = abs(PrevTex.read(dtid).rgb - CurrTex.read(dtid).rgb);
+            float still = max(still_d.r, max(still_d.g, still_d.b));
+            fade *= saturate((max_cd / max(still, 0.001f) - 0.40f) / 0.40f);
+        }
         if (fade > 0.005f)
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
     }
