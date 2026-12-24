@@ -12,10 +12,11 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | :--- | :--- |
 | Move motion vectors to the in-between moment (splatting) | Done |
 | Snap motion edges to object edges | Done. A much longer version was tested and added nothing |
-| Recognise see-through HUD | Done. Labels over fast, detailed scenery still break up |
+| Recognise see-through HUD | Done |
+| Recognise faint HUD over busy scenery | Done with an edge average over about 12 frames. The faintest labels still break up, and scrolling menus lose a little |
 | Better hardware flow level at 1440p | Done |
 | Fade instead of shredding where motion can't be matched | Done. Hardware flow hides some bad motion from the check, so it fades less than it should |
-| Scenery tearing beside HUD elements | Open |
+| Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |
 

@@ -487,6 +487,7 @@ struct VulkanFrameInterpolator::Impl {
     TextureHandle occ_conf_8;
     TextureHandle hud_seed;
     TextureHandle hud_mask;
+    TextureHandle hud_edges;  // running average of luma gradients, packed into 32 bits
     TextureHandle dummy_flow;
 
     VkBuffer cut_flag_buf = VK_NULL_HANDLE;
@@ -842,7 +843,7 @@ VulkanFrameInterpolator::VulkanFrameInterpolator(
     impl_->pipe_flow_level_balanced = impl_->build_pipe(shader_dir, "flow_level_balanced.spv", {S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_flow_median = impl_->build_pipe(shader_dir, "flow_median.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_disocclusion = impl_->build_pipe(shader_dir, "disocclusion.spv", {S, S, S, I}, sizeof(FrameParamsCB));
-    impl_->pipe_hud_mask = impl_->build_pipe(shader_dir, "hud_mask.spv", {S, S, S, S, I}, sizeof(FrameParamsCB));
+    impl_->pipe_hud_mask = impl_->build_pipe(shader_dir, "hud_mask.spv", {S, S, S, S, I, I}, sizeof(FrameParamsCB));
     impl_->pipe_hud_dilate = impl_->build_pipe(shader_dir, "hud_dilate.spv", {S, S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_warp_composite = impl_->build_pipe(shader_dir, "warp_composite.spv", {S, S, S, S, S, B, I}, sizeof(FrameParamsCB));
     impl_->pipe_fps_overlay = impl_->build_pipe(shader_dir, "fps_overlay.spv", {I}, sizeof(FpsOverlayCB));
@@ -904,6 +905,7 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     impl_->flow_final_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     impl_->occ_conf_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_seed = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->hud_edges = impl_->create_tex(width, height, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
     impl_->hud_mask = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
     active_backend_ = BackendKind::Vulkan;
@@ -1077,13 +1079,17 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
         impl_->transition(cmd, impl_->ring[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl_->transition(cmd, impl_->ring[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl_->transition(cmd, impl_->hud_seed, VK_IMAGE_LAYOUT_GENERAL);
-        auto cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, 0u, 0.5f, cfg_, active_quality_);
+        impl_->transition(cmd, impl_->hud_edges, VK_IMAGE_LAYOUT_GENERAL);
+        // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
+        const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u));
+        auto cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, frames, 0.5f, cfg_, active_quality_);
         impl_->bind_and_dispatch(cmd, impl_->pipe_hud_mask,
             {{false, prev2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, impl_->ring[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, impl_->ring[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, active_flow_out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
-             {false, impl_->hud_seed, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
+             {false, impl_->hud_seed, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0},
+             {false, impl_->hud_edges, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
             &cb, sizeof(cb), (width_ + 15u) / 16u, (height_ + 15u) / 16u);
 
         impl_->transition(cmd, impl_->hud_seed, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

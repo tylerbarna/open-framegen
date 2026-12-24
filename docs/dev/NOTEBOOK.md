@@ -24,6 +24,7 @@ Working notes for getting `open-framegen` to production quality. Newest entries 
 | Locking output slots to DWM's refresh clock | No fewer skips on hardware, more delay. Removed. |
 | Dropping NVOFA hints when the cut flag is late | Fails `test_nvof_backend` every time. Reverted. |
 | Occlusion-guided upsampling, endpoint layer test and sub-pixel refinement in the warp (~200 lines, earlier prototype) | Whole frame 26.90 vs 26.92 dB without. Not taken. |
+| Borrowing flow from 16-48 px away where a pixel's own flow fits badly | Best version: +0.10 dB, HUD -0.07 dB, 0.5 ms per cycle, no visible change beside the HUD. Not taken. |
 | 2x2 splatting of midpoint flow; HUD mask with memory of earlier frames | +0.003 and +0.02 dB. Not taken. |
 | Filling in the scenery's flow under and next to the HUD | HUD area 1-3 dB worse at every margin tried: HUD parts the mask misses get dragged along. Three passes, removed. |
 
@@ -119,3 +120,13 @@ The long-term plan is in [ROADMAP.md](ROADMAP.md).
 - **Timing was measured on an idling GPU until now.** At 4K the RTX 2080 sat at 400-800 MHz and a cycle read 13-20 ms; with work queued between cycles it is 4-6 ms. Always check clocks before trusting a pass time.
 - **Benchmark hang:** seen three times at 4K. The new time limit reported the cause on the third: a timestamp query result that never arrives. Why the driver loses it is unknown.
 - A leftover benchmark run shared the GPU with one round of timings. Give every remote run a time limit.
+
+### 2026-12-24: HUD edge memory
+
+- Looking at frames showed that broken labels were not a warp problem: the mask had never recognised them.
+- Idea: average the luma gradient per pixel over ~12 frames, like stacking exposures. First version, fixed threshold: whole frame -0.34 dB, because strong scenery edges leave a large random remainder. Dividing by the average edge strength (1 = fixed, ~0.2 = clutter) and asking for 0.9 fixed most of it.
+- Remaining false hits were straight scenery edges sliding along themselves (railings, paving). A pixel found only by the memory must now be explained better by standing still than by moving with the local flow. Margins 0 to 0.06 score the same.
+- 11 clips: HUD 28.34 -> 28.48 dB NVOFA, 27.72 -> 27.91 Balanced; whole frame -0.01. Ten clips gain on the HUD. The scrolling menu loses 0.19 / 0.27 dB whole frame.
+- Packed into one R32_UINT texture updated in place: same scores as RGBA16F, 15 MB instead of 59 MB at 1440p, HUD pass 0.279 -> 0.242 ms (0.203 without memory).
+- `--eval-scenes` pushes too few frames for the memory to switch on, so it says nothing about it. `test_hud_mask` has a 16-frame case: 75% of the outline masked with memory, 41% without, 4% left one frame after the HUD is gone.
+- An earlier prototype's HUD memory (an average of the finished mask) gained only 0.09 dB: it can't remember what was never detected.

@@ -22,6 +22,7 @@ layout(binding = 1) uniform sampler2D FPrev1Tex;
 layout(binding = 2) uniform sampler2D FCurrTex;
 layout(binding = 3) uniform sampler2D FlowQtrTex;
 layout(binding = 4, r8) uniform writeonly image2D OutHudMask;
+layout(binding = 5, r32ui) uniform uimage2D EdgeMemory;
 
 float Rec709Luma(vec3 rgb) {
     return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -81,6 +82,42 @@ bool IsSeeThroughHudEdge(ivec2 px) {
     return dot(d0, d0) <= max_d2;
 }
 
+const float kEdgeMemoryRate = 0.08;   // running average over about 12 frames
+const float kEdgeMemorySteady = 0.90; // averaged edge against typical edge strength: 1 = fixed, ~0.2 = clutter
+const float kEdgeMemoryMin = 0.20;    // of hud_edge_thresh
+const float kEdgeMemoryMargin = 0.03; // colour difference by which standing still must beat moving along
+const float kEdgeMemoryMatch = 0.6;   // the current edge must still hold this much of the average
+
+// Average gradient (11 bits per axis) and average gradient length (10 bits).
+uint PackEdges(vec3 e) {
+    uint x = uint(round(clamp(e.x * 0.5 + 0.5, 0.0, 1.0) * 2046.0));
+    uint y = uint(round(clamp(e.y * 0.5 + 0.5, 0.0, 1.0) * 2046.0));
+    return x | (y << 11) | (uint(round(clamp(e.z / 1.4143, 0.0, 1.0) * 1023.0)) << 22);
+}
+
+vec3 UnpackEdges(uint p) {
+    return vec3(vec2(float(p & 2047u), float((p >> 11) & 2047u)) / 1023.0 - 1.0, float(p >> 22) * (1.4143 / 1023.0));
+}
+
+// Averages the luma gradient over many frames. HUD edges stay put and add up; scenery moving behind them cancels out.
+// So HUD too faint or too busy for the three-frame test still shows. A pixel counts only while its current edge
+// agrees with the average, so a HUD that changes or disappears is let go at once.
+bool UpdateEdgeMemory(ivec2 px) {
+    uint frames = params.pyramid_level;  // counted from the start, capped at 255
+    vec2 g = LumaGrad(FCurrTex, px);
+    vec3 e = vec3(g, length(g));
+    if (frames > 2u)
+        e = mix(UnpackEdges(imageLoad(EdgeMemory, px).r), e, max(kEdgeMemoryRate, 1.0 / float(frames)));
+    imageStore(EdgeMemory, px, uvec4(PackEdges(e)));
+
+    float len2 = dot(e.xy, e.xy);
+    float min_len = kEdgeMemoryMin * params.hud_edge_thresh;
+    return frames >= 6u
+        && len2 > min_len * min_len
+        && len2 > kEdgeMemorySteady * kEdgeMemorySteady * e.z * e.z
+        && dot(g, e.xy) > kEdgeMemoryMatch * len2;
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
@@ -89,8 +126,12 @@ void main() {
     ivec2 px = ivec2(dtid);
     vec3 c2_rgb;
     bool see_through = false;
+    bool only_remembered = false;
+    bool remembered = params.quality_mode < 2u && UpdateEdgeMemory(px);
     if (!IsTemporallyStatic(px, c2_rgb)) {
         see_through = params.quality_mode < 2u && IsSeeThroughHudEdge(px);
+        only_remembered = remembered && !see_through;
+        see_through = see_through || remembered;
         if (!see_through) {
             imageStore(OutHudMask, px, vec4(0.0));
             return;
@@ -135,6 +176,17 @@ void main() {
 
     vec2 v_loc = textureLod(FlowQtrTex, uv, 0.0).xy;
     float v_loc_len = length(v_loc);
+
+    // A straight scenery edge sliding along itself also looks fixed to the edge memory. Keep only pixels that
+    // standing still explains better than moving with the scenery does.
+    if (only_remembered && v_loc_len > 0.5) {
+        vec3 moved = textureLod(FPrev1Tex, (pos - v_loc) * inv_full, 0.0).rgb;
+        float still_err = MaxChannelDiff(c2_rgb, texelFetch(FPrev1Tex, px, 0).rgb);
+        if (MaxChannelDiff(c2_rgb, moved) < still_err + kEdgeMemoryMargin) {
+            imageStore(OutHudMask, px, vec4(0.0));
+            return;
+        }
+    }
     if (v_loc_len > 1.25 && grad_len > 1e-4) {
         vec2 g_dir = vec2(gx, gy) / grad_len;
         vec2 v_dir = v_loc / v_loc_len;

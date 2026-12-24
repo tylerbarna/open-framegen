@@ -188,6 +188,7 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     flow_final_8_ = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     occ_conf_8_   = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    hud_edges_  = create_tex2d(width, height, DXGI_FORMAT_R32_UINT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 
     nvof_.shutdown();
@@ -557,11 +558,12 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     // Pass 3: 3-frame static HUD mask + shared-memory dilation (dilation reads only hud_seed_)
     {
         ID3D11ShaderResourceView* prev2_srv = (frame_count_ >= 3) ? ring_[0].srv.Get() : ring_[1].srv.Get();
-        update_cb(width_, height_, width_, height_, 0u, 0.5f);
+        // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
+        update_cb(width_, height_, width_, height_, static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u)), 0.5f);
         ID3D11ShaderResourceView* srvs[] = {prev2_srv, ring_[1].srv.Get(), ring_[2].srv.Get(), active_flow_out.srv.Get()};
-        ID3D11UnorderedAccessView* uavs[] = {hud_seed_.uav.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {hud_seed_.uav.Get(), hud_edges_.uav.Get()};
         context_->CSSetShaderResources(0, 4, srvs);
-        context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         dispatch_2d(cs_hud_mask_.Get(), width_, height_);
         clear_cs_bindings();
 

@@ -163,6 +163,7 @@ private:
     TexView occ_conf_8_;   // 1/8 (c_prev, c_curr) (Performance preset)
     TexView hud_seed_;    // full res
     TexView hud_mask_;    // full res dilated
+    TexView hud_edges_;   // full res running average of luma gradients, packed into 32 bits
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cached_out_tex_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cached_out_uav_;
 
