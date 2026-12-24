@@ -128,9 +128,13 @@ void CALLBACK live_win_event_proc(
     }
 }
 
-} // namespace
+double average_fps(const LiveSessionStats& s) {
+    return s.presenting_ms > 0.0 ? 1000.0 * static_cast<double>(s.timed_presents) / s.presenting_ms : 0.0;
+}
 
-LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
+constexpr const char* kExitDeviceLost = "dxgi_device_lost";
+
+LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionController* controller) {
     if (!opts.target_hwnd || !IsWindow(opts.target_hwnd)) {
         throw std::runtime_error("Target HWND is invalid or closed");
     }
@@ -153,9 +157,11 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     }
 
     AppConfig cfg = opts.app_cfg;
-    if (cfg.rate.display_max_hz <= 0.0) {
+    const bool follow_display_hz = cfg.rate.display_max_hz <= 0.0;
+    if (follow_display_hz) {
         cfg.rate.display_max_hz = query_window_display_hz(opts.target_hwnd);
     }
+    std::atomic<double> current_display_hz{cfg.rate.display_max_hz};
 
     QpcClock clock;
     D3D11Context d3d(cfg.force_warp, cfg.adapter_index, cfg.adapter_filter);
@@ -175,7 +181,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
     FrameInterpolator interp(d3d.device(), d3d.context(), cfg.shader, {}, cfg.backend, cfg.quality);
     interp.initialize(overlay.width(), overlay.height(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    interp.set_profiling_enabled(opts.profile_gpu);
+    interp.set_profiling_enabled(opts.profile_gpu, /*sync_readback=*/false);
     auto out_tex = interp.create_output_texture(overlay.width(), overlay.height());
 
     FramePacer pacer(cfg.rate);
@@ -245,9 +251,24 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     stats.active_backend = backend_label(interp.active_backend());
     stats.active_quality = quality_label(interp.active_quality());
     stats.active_capture = capture_name;
+    constexpr size_t kMaxMetricSamples = 4096;
     std::vector<double> present_dts_ms;
     std::vector<double> analysis_times_ms;
     std::vector<double> warp_times_ms;
+    present_dts_ms.reserve(kMaxMetricSamples);
+    analysis_times_ms.reserve(kMaxMetricSamples);
+    warp_times_ms.reserve(kMaxMetricSamples);
+    size_t present_dt_cursor = 0;
+    size_t analysis_cursor = 0;
+    size_t warp_cursor = 0;
+    auto push_metric = [&](std::vector<double>& buf, size_t& cursor, double val) {
+        if (buf.size() < kMaxMetricSamples) {
+            buf.push_back(val);
+        } else {
+            buf[cursor] = val;
+            cursor = (cursor + 1) % kMaxMetricSamples;
+        }
+    };
 
     // Dead-man watchdog: ensures stuck GPU/render threads can never leave a topmost overlay stranded.
     std::thread watchdog_thread([&]() {
@@ -301,6 +322,8 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         bool was_paused = !capture_active.load();
         uint64_t seen_pause_epoch = pause_epoch.load();
         bool frame_ready_pending = false;
+        BackendKind last_reported_backend = interp.active_backend();
+        QualityPreset last_reported_quality = interp.active_quality();
         HANDLE wait_handles[2] = {stop_event, capture->frame_event()};
 
         while (!stop_requested.load()) {
@@ -342,6 +365,10 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
             }
             frame_ready_pending = false;
 
+            bool got_frame = false;
+            uint64_t frame_arrival_qpc_us = 0;
+            uint64_t frame_system_rel_us = 0;
+
             capture->consume_latest_frame([&](const CapturedFrame& cf) {
                 if (stop_requested.load() || !capture_active.load()) {
                     return;
@@ -353,8 +380,10 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     has_prev_present = false;
                     resize_pending.store(true);
                     if (controller) {
-                        controller->set_backend_name(backend_label(interp.active_backend()));
-                        controller->set_quality_name(quality_label(interp.active_quality()));
+                        last_reported_backend = interp.active_backend();
+                        last_reported_quality = interp.active_quality();
+                        controller->set_backend_name(backend_label(last_reported_backend));
+                        controller->set_quality_name(quality_label(last_reported_quality));
                     }
                 }
 
@@ -366,18 +395,38 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 }
 
                 interp.push_frame(cf.texture);
+                frame_arrival_qpc_us = cf.arrival_qpc_us;
+                frame_system_rel_us = cf.system_relative_us;
+                got_frame = true;
+            });
+
+            if (got_frame && !stop_requested.load() && capture_active.load()) {
                 ++stats.captured_frames;
                 if (controller) {
                     controller->captured_frames.store(stats.captured_frames);
-                    controller->set_backend_name(backend_label(interp.active_backend()));
-                    controller->set_quality_name(quality_label(interp.active_quality()));
+                    if (interp.active_backend() != last_reported_backend) {
+                        last_reported_backend = interp.active_backend();
+                        controller->set_backend_name(backend_label(last_reported_backend));
+                    }
+                    if (interp.active_quality() != last_reported_quality) {
+                        last_reported_quality = interp.active_quality();
+                        controller->set_quality_name(quality_label(last_reported_quality));
+                    }
                 }
                 if (opts.profile_gpu && interp.frame_count() >= 2) {
-                    analysis_times_ms.push_back(interp.last_timings().analysis_total_ms());
+                    const double a_ms = interp.last_timings().analysis_total_ms();
+                    if (a_ms > 0.0) {
+                        push_metric(analysis_times_ms, analysis_cursor, a_ms);
+                    }
                 }
 
-                const uint64_t arrival_us = (cf.arrival_qpc_us != 0) ? cf.arrival_qpc_us : clock.now_us();
-                auto jobs = pacer.on_input_frame(arrival_us, cf.system_relative_us);
+                const uint64_t arrival_us = (frame_arrival_qpc_us != 0) ? frame_arrival_qpc_us : clock.now_us();
+                const double display_hz = current_display_hz.load();
+                if (display_hz != cfg.rate.display_max_hz) {
+                    cfg.rate.display_max_hz = display_hz;
+                    pacer.set_display_max_hz(display_hz);
+                }
+                auto jobs = pacer.on_input_frame(arrival_us, frame_system_rel_us);
                 if (controller) {
                     controller->estimated_input_fps.store(pacer.estimated_input_fps());
                     controller->effective_target_hz.store(
@@ -386,6 +435,10 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
                 const double t_out_us = pacer.current_output_period_us();
                 const uint64_t late_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(0.75 * t_out_us));
+                // Frames routinely arrive a refresh or so early (40 FPS on 144 Hz alternates 3 and 4
+                // refreshes), so finish the current window unless a real backlog has built up.
+                const uint64_t early_break_thresh_us = std::max<uint64_t>(
+                    2000ULL, static_cast<uint64_t>(std::max(t_out_us, 0.6 * pacer.estimated_input_period_us())));
                 bool cycle_overloaded = false;
                 if (opts.profile_gpu && interp.frame_count() >= 2 &&
                     interp.last_timings().analysis_total_ms() * 1000.0 > 0.75 * pacer.estimated_input_period_us()) {
@@ -421,6 +474,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                             if (controller) controller->dropped_frames.store(stats.dropped_frames);
                             cycle_overloaded = true;
                             if (newer_waiting) {
+                                if (has_later_job) {
+                                    pacer.abandon_from(jobs[idx + 1].present_deadline_us);
+                                }
                                 break;
                             }
                             continue;
@@ -433,7 +489,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
                     if (opts.profile_gpu && !job.is_passthrough_only && interp.frame_count() >= 2) {
                         const auto& timings = interp.last_timings();
-                        warp_times_ms.push_back(timings.pass4_warp_ms);
+                        if (timings.pass4_warp_ms > 0.0) {
+                            push_metric(warp_times_ms, warp_cursor, timings.pass4_warp_ms);
+                        }
                         if (controller) {
                             controller->recent_gpu_ms.store(timings.analysis_total_ms() + timings.pass4_warp_ms);
                         }
@@ -462,12 +520,13 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         interp.render_fps_overlay(out_tex.Get(), hud_buf);
                     }
 
-                    overlay.wait_for_frame_latency(100);
+                    if (!overlay.wait_for_frame_latency(100)) {
+                        ++stats.latency_timeouts;
+                    }
                     if (stop_requested.load() || !capture_active.load()) {
                         break;
                     }
 
-                    const uint64_t early_break_thresh_us = std::max<uint64_t>(2000ULL, static_cast<uint64_t>(t_out_us));
                     const void* wake_handles[2] = {stop_event, capture->frame_event()};
                     const SleepResult wake_res = clock.sleep_until_us_interruptible(job.present_deadline_us, wake_handles, 2);
                     if (stop_requested.load() || !capture_active.load()) {
@@ -485,6 +544,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                                     ++stats.dropped_frames;
                                     if (controller) controller->dropped_frames.store(stats.dropped_frames);
                                 }
+                                pacer.abandon_from(job.present_deadline_us);
                                 break;
                             }
                             const void* stop_only[1] = {stop_event};
@@ -496,8 +556,12 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
 
                     HRESULT hr = overlay.present(out_tex.Get(), d3d.context(), false);
+                    if (opts.simulate_device_loss_after_s > 0.0 &&
+                        static_cast<double>(clock.now_us() - start_us) > opts.simulate_device_loss_after_s * 1000000.0) {
+                        hr = DXGI_ERROR_DEVICE_REMOVED;
+                    }
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-                        set_exit_reason("dxgi_device_lost");
+                        set_exit_reason(kExitDeviceLost);
                         stop_requested.store(true);
                         SetEvent(stop_event);
                         PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
@@ -517,7 +581,13 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     if (has_prev_present && present_now >= prev_present_us) {
                         double dt_ms = static_cast<double>(present_now - prev_present_us) / 1000.0;
                         last_present_dt_ms = dt_ms;
-                        present_dts_ms.push_back(dt_ms);
+                        push_metric(present_dts_ms, present_dt_cursor, dt_ms);
+                        stats.presenting_ms += dt_ms;
+                        ++stats.timed_presents;
+                        stats.max_present_gap_ms = std::max(stats.max_present_gap_ms, dt_ms);
+                        if (dt_ms * 1000.0 > 2.5 * t_out_us) {
+                            ++stats.hitches;
+                        }
                         if (controller) controller->recent_present_dt_ms.store(dt_ms);
                     }
                     prev_present_us = present_now;
@@ -532,15 +602,14 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
                     if (frame_ready_pending && (idx + 1 < jobs.size())) {
                         if (jobs[idx + 1].present_deadline_us > present_now + early_break_thresh_us) {
+                            pacer.abandon_from(jobs[idx + 1].present_deadline_us);
                             break;
                         }
                     }
                 }
 
-                if (cycle_overloaded) {
-                    pacer.report_gpu_overload(true);
-                }
-            });
+                pacer.report_gpu_overload(cycle_overloaded);
+            }
         }
         } catch (const std::exception& ex) {
             set_exit_reason(std::string("render_error: ") + ex.what());
@@ -579,6 +648,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
         if (should_active != capture_active.load()) {
             pause_epoch.fetch_add(1);
+            if (!should_active) ++stats.pauses;
             capture_active.store(should_active);
             overlay.set_visible(should_active);
             if (controller) controller->overlay_paused.store(!should_active);
@@ -616,7 +686,8 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, nullptr, live_win_event_proc,
         target_pid, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);
 
-    const UINT_PTR timer_id = SetTimer(nullptr, 1, 50, nullptr);
+    const UINT_PTR timer_id = SetTimer(nullptr, 1, 100, nullptr);
+    uint32_t timer_ticks = 0;
     MSG msg{};
     while (!stop_requested.load()) {
         BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
@@ -630,6 +701,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
             break;
         }
         if (msg.message == WM_TIMER && msg.wParam == timer_id) {
+            if (follow_display_hz && capture_active.load() && ++timer_ticks % 10 == 0) {
+                current_display_hz.store(query_window_display_hz(opts.target_hwnd));
+            }
             if (controller && controller->stop_requested()) {
                 set_exit_reason("stopped_by_user");
                 stop_requested.store(true);
@@ -691,7 +765,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
     stats.active_backend = backend_label(interp.active_backend());
     stats.active_quality = quality_label(interp.active_quality());
+    stats.display_hz = current_display_hz.load();
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());
+    stats.achieved_output_fps = average_fps(stats);
     stats.p50_present_dt_ms = percentile(present_dts_ms, 0.50);
     stats.p95_present_dt_ms = percentile(present_dts_ms, 0.95);
     stats.median_analysis_ms = percentile(analysis_times_ms, 0.50);
@@ -699,8 +775,79 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     {
         std::lock_guard<std::mutex> lk(exit_mu);
         stats.exit_reason = exit_reason;
+        // A reset often surfaces as a failed resource call before Present reports it.
+        if (exit_reason.rfind("render_error", 0) == 0 && FAILED(d3d.device()->GetDeviceRemovedReason())) {
+            stats.exit_reason = kExitDeviceLost;
+        }
     }
     return stats;
+}
+
+// Adds an earlier attempt's counters to the latest one. Percentiles and names stay those of the latest.
+void add_earlier_attempt(LiveSessionStats& total, const LiveSessionStats& earlier) {
+    total.captured_frames += earlier.captured_frames;
+    total.presented_frames += earlier.presented_frames;
+    total.synthesized_frames += earlier.synthesized_frames;
+    total.dropped_frames += earlier.dropped_frames;
+    total.latency_timeouts += earlier.latency_timeouts;
+    total.hitches += earlier.hitches;
+    total.pauses += earlier.pauses;
+    total.max_present_gap_ms = std::max(total.max_present_gap_ms, earlier.max_present_gap_ms);
+    total.timed_presents += earlier.timed_presents;
+    total.presenting_ms += earlier.presenting_ms;
+    total.achieved_output_fps = average_fps(total);
+}
+
+} // namespace
+
+LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
+    // A driver that keeps resetting is not something to fight: give up after a few tries in one session.
+    constexpr uint64_t kMaxRecoveries = 3;
+    const auto started = std::chrono::steady_clock::now();
+    LiveSessionOptions attempt = opts;
+    LiveSessionStats earlier{};
+    uint64_t recoveries = 0;
+
+    while (true) {
+        LiveSessionStats stats{};
+        try {
+            stats = run_session_once(attempt, controller);
+        } catch (...) {
+            // The driver may still be coming back when a rebuild starts. The first attempt's errors are real.
+            if (recoveries == 0) {
+                throw;
+            }
+            stats.exit_reason = kExitDeviceLost;
+        }
+        add_earlier_attempt(stats, earlier);
+        stats.device_recoveries = recoveries;
+
+        const bool stop = controller && controller->stop_requested();
+        if (stats.exit_reason != kExitDeviceLost || stop || recoveries >= kMaxRecoveries) {
+            return stats;
+        }
+        ++recoveries;
+        earlier = stats;
+        attempt.simulate_device_loss_after_s = 0.0;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // Session teardown can post WM_QUIT more than once; a leftover would end the next attempt at once.
+        MSG leftover{};
+        while (PeekMessageW(&leftover, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+        }
+
+        if (!IsWindow(opts.target_hwnd)) {
+            stats.exit_reason = "target_window_closed";
+            return stats;
+        }
+        if (opts.max_seconds > 0.0) {
+            const double used = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (used >= opts.max_seconds) {
+                stats.exit_reason = "max_seconds_elapsed";
+                return stats;
+            }
+            attempt.max_seconds = opts.max_seconds - used;
+        }
+    }
 }
 
 } // namespace ofg

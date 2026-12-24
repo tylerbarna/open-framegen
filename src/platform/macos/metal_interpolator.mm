@@ -383,6 +383,11 @@ MetalFrameInterpolator::MetalFrameInterpolator(
                 std::string pmsg = perr ? std::string([[perr localizedDescription] UTF8String]) : "unknown error";
                 throw std::runtime_error(std::string("Failed creating Metal PSO ") + fn_name + ": " + pmsg);
             }
+            // Every kernel is dispatched with 16x16 threadgroups; a larger group than the PSO allows is undefined.
+            if ([pso maxTotalThreadsPerThreadgroup] < 256) {
+                throw std::runtime_error(std::string("This GPU cannot run Metal kernel ") + fn_name +
+                                         " with 16x16 threadgroups");
+            }
             return pso;
         };
 
@@ -426,8 +431,8 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         uint32_t lw = div_ceil_2(width);
         uint32_t lh = div_ceil_2(height);
         for (int lvl = 0; lvl < 4; ++lvl) {
-            impl_->luma_pyr[0][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-            impl_->luma_pyr[1][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            impl_->luma_pyr[0][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            impl_->luma_pyr[1][lvl] = impl_->make_tex(lw, lh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
             lw = div_ceil_2(lw);
             lh = div_ceil_2(lh);
         }
@@ -436,9 +441,9 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         impl_->flow_l2 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_l1 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_final = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->occ_conf = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->occ_conf = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_final_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_seed = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_mask = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 

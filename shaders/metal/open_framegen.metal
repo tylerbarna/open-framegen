@@ -32,6 +32,17 @@ inline float Rec709Luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
+// Matching features: brightness plus a red-blue difference, so surfaces of equal brightness but
+// different hue stay distinguishable.
+inline float2 LumaChroma(float3 rgb) {
+    return float2(Rec709Luma(rgb), 0.5f * (rgb.r - rgb.b));
+}
+
+inline float FeatureDiff(float2 a, float2 b) {
+    float2 d = abs(a - b);
+    return d.x + d.y;
+}
+
 inline uint2 ClampCoord(int2 p, uint2 size) {
     int2 clamped = clamp(p, int2(0, 0), int2(int(size.x) - 1, int(size.y) - 1));
     return uint2(clamped);
@@ -52,8 +63,7 @@ kernel void CSLumaHalf(
     float3 c01 = SrcColorTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).rgb;
     float3 c11 = SrcColorTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).rgb;
 
-    float y = 0.25f * (Rec709Luma(c00) + Rec709Luma(c10) + Rec709Luma(c01) + Rec709Luma(c11));
-    OutLumaTex.write(float4(y, 0.0f, 0.0f, 1.0f), dtid);
+    OutLumaTex.write(float4(LumaChroma(0.25f * (c00 + c10 + c01 + c11)), 0.0f, 1.0f), dtid);
 }
 
 kernel void CSDownsample2x(
@@ -66,13 +76,12 @@ kernel void CSDownsample2x(
         return;
 
     int2 base = int2(dtid) * 2;
-    float y00 = SrcLumaTex.read(ClampCoord(base + int2(0, 0), params.src_level_size)).r;
-    float y10 = SrcLumaTex.read(ClampCoord(base + int2(1, 0), params.src_level_size)).r;
-    float y01 = SrcLumaTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).r;
-    float y11 = SrcLumaTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).r;
+    float2 y00 = SrcLumaTex.read(ClampCoord(base + int2(0, 0), params.src_level_size)).rg;
+    float2 y10 = SrcLumaTex.read(ClampCoord(base + int2(1, 0), params.src_level_size)).rg;
+    float2 y01 = SrcLumaTex.read(ClampCoord(base + int2(0, 1), params.src_level_size)).rg;
+    float2 y11 = SrcLumaTex.read(ClampCoord(base + int2(1, 1), params.src_level_size)).rg;
 
-    float y = 0.25f * (y00 + y10 + y01 + y11);
-    OutLumaTex.write(float4(y, 0.0f, 0.0f, 1.0f), dtid);
+    OutLumaTex.write(float4(0.25f * (y00 + y10 + y01 + y11), 0.0f, 1.0f), dtid);
 }
 
 kernel void CSSceneCut(
@@ -83,6 +92,8 @@ kernel void CSSceneCut(
     uint gtid [[thread_index_in_threadgroup]])
 {
     threadgroup float s_abs_sum[256];
+    threadgroup float s_signed_sum[256];
+    threadgroup atomic_uint s_big_jump;
     threadgroup atomic_uint s_hist_prev[64];
     threadgroup atomic_uint s_hist_curr[64];
 
@@ -90,6 +101,9 @@ kernel void CSSceneCut(
     uint h = max(params.src_level_size.y, 1u);
     uint total = w * h;
 
+    if (gtid == 0u) {
+        atomic_store_explicit(&s_big_jump, 0u, memory_order_relaxed);
+    }
     if (gtid < 64u) {
         atomic_store_explicit(&s_hist_prev[gtid], 0u, memory_order_relaxed);
         atomic_store_explicit(&s_hist_curr[gtid], 0u, memory_order_relaxed);
@@ -97,11 +111,19 @@ kernel void CSSceneCut(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float local_sum = 0.0f;
+    float local_signed = 0.0f;
+    uint local_jumps = 0u;
     for (uint idx = gtid; idx < total; idx += 256u) {
         uint2 p = uint2(idx % w, idx / w);
         float a = PrevCoarseTex.read(p).r;
         float b = CurrCoarseTex.read(p).r;
-        local_sum += abs(a - b);
+        float signed_d = b - a;
+        float abs_d = abs(signed_d);
+        local_sum += abs_d;
+        local_signed += signed_d;
+        if (abs_d > 0.20f) {
+            ++local_jumps;
+        }
 
         uint bin_a = min(uint(saturate(a) * 63.99f), 63u);
         uint bin_b = min(uint(saturate(b) * 63.99f), 63u);
@@ -110,17 +132,25 @@ kernel void CSSceneCut(
     }
 
     s_abs_sum[gtid] = local_sum;
+    s_signed_sum[gtid] = local_signed;
+    if (local_jumps > 0u) {
+        atomic_fetch_add_explicit(&s_big_jump, local_jumps, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (gtid < stride) {
             s_abs_sum[gtid] += s_abs_sum[gtid + stride];
+            s_signed_sum[gtid] += s_signed_sum[gtid + stride];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (gtid == 0u) {
-        float mad = s_abs_sum[0] / float(total);
+        float inv_total = 1.0f / float(total);
+        float mad = s_abs_sum[0] * inv_total;
+        float mean_shift = abs(s_signed_sum[0]) * inv_total;
+        float big_jump_frac = float(atomic_load_explicit(&s_big_jump, memory_order_relaxed)) * inv_total;
 
         uint hist_abs = 0u;
         for (uint b = 0u; b < 64u; ++b) {
@@ -132,11 +162,18 @@ kernel void CSSceneCut(
 
         bool mad_cut = (mad > params.cut_mad_thresh);
         bool hist_cut = (hist_l1 > params.cut_hist_thresh) && (mad > 0.12f);
-        CutFlagOut[0] = (mad_cut || hist_cut) ? 1u : 0u;
+        bool flash_cut = (mean_shift > 0.135f) && (mad > 0.16f);
+        bool spread_cut = (big_jump_frac > 0.45f) && (mad > 0.16f);
+        CutFlagOut[0] = (mad_cut || hist_cut || flash_cut || spread_cut) ? 1u : 0u;
     }
 }
 
-inline float EvalPatchCost(
+inline bool SameFlowCand(float2 a, float2 b) {
+    float2 d = a - b;
+    return dot(d, d) < 0.0625f;
+}
+
+inline float EvalPatchSAD3x3(
     texture2d<float, access::sample> PrevLumaTex,
     texture2d<float, access::sample> CurrLumaTex,
     float2 pos_lvl,
@@ -144,40 +181,80 @@ inline float EvalPatchCost(
     float2 inv_size)
 {
     float cost = 0.0f;
-    for (int oy = -2; oy <= 2; ++oy) {
-        for (int ox = -2; ox <= 2; ++ox) {
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
             float2 p = pos_lvl + float2(float(ox), float(oy));
             float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
             float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).r;
-            float l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).r;
-            cost += abs(l0 - l1);
+            float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+            float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+            cost += FeatureDiff(l0, l1);
         }
     }
-    return cost + 0.0005f * length(v_lvl);
+    return cost;
 }
 
-inline float EvalPatchCostSparse5x5(
+inline float EvalPatchSAD17(
     texture2d<float, access::sample> PrevLumaTex,
     texture2d<float, access::sample> CurrLumaTex,
     float2 pos_lvl,
     float2 v_lvl,
     float2 inv_size)
 {
-    float cost = 0.0f;
-    for (int oy = -2; oy <= 2; ++oy) {
-        for (int ox = -2; ox <= 2; ++ox) {
-            if (((ox + oy) & 1) != 0)
-                continue;
-            float2 p = pos_lvl + float2(float(ox), float(oy));
-            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
-            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).r;
-            float l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).r;
-            cost += abs(l0 - l1);
-        }
+    float cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size);
+    const float2 kOuter[8] = {
+        float2(-2.0f,  0.0f), float2( 2.0f,  0.0f),
+        float2( 0.0f, -2.0f), float2( 0.0f,  2.0f),
+        float2(-2.0f, -2.0f), float2( 2.0f, -2.0f),
+        float2(-2.0f,  2.0f), float2( 2.0f,  2.0f)
+    };
+    for (int i = 0; i < 8; ++i) {
+        float2 p = pos_lvl + kOuter[i];
+        float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+        float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+        float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+        float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+        cost += FeatureDiff(l0, l1);
     }
-    return cost + 0.00025f * length(v_lvl);
+    return cost;
+}
+
+inline float EvalPatchSAD25(
+    texture2d<float, access::sample> PrevLumaTex,
+    texture2d<float, access::sample> CurrLumaTex,
+    float2 pos_lvl,
+    float2 v_lvl,
+    float2 inv_size)
+{
+    float cost = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size);
+    const float2 kMid[8] = {
+        float2(-2.0f, -1.0f), float2(-2.0f,  1.0f),
+        float2( 2.0f, -1.0f), float2( 2.0f,  1.0f),
+        float2(-1.0f, -2.0f), float2( 1.0f, -2.0f),
+        float2(-1.0f,  2.0f), float2( 1.0f,  2.0f)
+    };
+    for (int i = 0; i < 8; ++i) {
+        float2 p = pos_lvl + kMid[i];
+        float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+        float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+        float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+        float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+        cost += FeatureDiff(l0, l1);
+    }
+    return cost;
+}
+
+inline float EvalPatchSADFine(
+    texture2d<float, access::sample> PrevLumaTex,
+    texture2d<float, access::sample> CurrLumaTex,
+    float2 pos_lvl,
+    float2 v_lvl,
+    float2 inv_size,
+    uint pyramid_level)
+{
+    return (pyramid_level == 1u)
+        ? EvalPatchSAD25(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size)
+        : EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, v_lvl, inv_size);
 }
 
 kernel void CSFlowLevel(
@@ -195,18 +272,115 @@ kernel void CSFlowLevel(
     float2 inv_size = 1.0f / float2(params.dst_level_size);
     float2 pos_lvl = float2(dtid) + 0.5f;
 
-    float2 pred_lvl = float2(0.0f, 0.0f);
-    if (params.pyramid_level < 3u) {
-        pred_lvl = CoarseFlowTex.sample(kLinearClamp, pos_lvl * inv_size, level(0.0f)).xy / level_scale;
+    if (params.pyramid_level >= 3u) {
+        const float mag_reg = 0.0020f;
+        float2 best_v = float2(0.0f, 0.0f);
+        float best_cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+
+        for (int sy = -1; sy <= 1; ++sy) {
+            for (int sx = -1; sx <= 1; ++sx) {
+                if (sx == 0 && sy == 0)
+                    continue;
+                float2 cand = 0.5f * float2(float(sx), float(sy));
+                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0)
+                    continue;
+                float2 cand = float2(float(dx), float(dy));
+                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        float2 half_center = best_v;
+        float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+        for (int hy = -1; hy <= 1; ++hy) {
+            for (int hx = -1; hx <= 1; ++hx) {
+                if (hx == 0 && hy == 0)
+                    continue;
+                float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
+                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + 0.0005f * length(cand);
+                if (c < best_sad) {
+                    best_sad = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        float2 out_flow = best_v * level_scale;
+        OutFlowTex.write(float4(out_flow.x, out_flow.y, 0.0f, 1.0f), dtid);
+        return;
     }
 
-    float2 best_v = float2(0.0f, 0.0f);
-    float best_cost = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+    uint2 csize = uint2(max(CoarseFlowTex.get_width(), 1u), max(CoarseFlowTex.get_height(), 1u));
+    int2 c_base = int2(ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize));
 
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            float2 cand = pred_lvl + float2(float(dx), float(dy));
-            float c = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+    float2 pred_center = CoarseFlowTex.read(uint2(c_base)).xy / level_scale;
+    float2 cands[6];
+    cands[0] = float2(0.0f, 0.0f);
+    cands[1] = pred_center;
+    cands[2] = CoarseFlowTex.read(ClampCoord(c_base + int2(-1,  0), csize)).xy / level_scale;
+    cands[3] = CoarseFlowTex.read(ClampCoord(c_base + int2( 1,  0), csize)).xy / level_scale;
+    cands[4] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0, -1), csize)).xy / level_scale;
+    cands[5] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0,  1), csize)).xy / level_scale;
+
+    const float mag_reg = (params.pyramid_level == 2u) ? 0.0012f : 0.0002f;
+    const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008f : 0.0002f;
+
+    float2 best_v = cands[0];
+    float best_cost = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size, params.pyramid_level) + smooth_reg * length(best_v - pred_center);
+
+    for (int i = 1; i < 6; ++i) {
+        bool dup = false;
+        for (int j = 0; j < i; ++j) {
+            if (SameFlowCand(cands[i], cands[j]))
+                dup = true;
+        }
+        if (!dup) {
+            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size, params.pyramid_level)
+                    + mag_reg * length(cands[i])
+                    + smooth_reg * length(cands[i] - pred_center);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = cands[i];
+            }
+        }
+    }
+
+    if (params.pyramid_level == 2u && dot(best_v, best_v) > 2.25f) {
+        const float2 kZeroProbe[4] = {
+            float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
+            float2( 0.0f,  1.0f), float2( 0.0f, -1.0f)
+        };
+        for (int k = 0; k < 4; ++k) {
+            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, kZeroProbe[k], inv_size, params.pyramid_level) + mag_reg * length(kZeroProbe[k]);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = kZeroProbe[k];
+            }
+        }
+    }
+
+    float2 search_center = best_v;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0)
+                continue;
+            float2 cand = search_center + float2(float(dx), float(dy));
+            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level)
+                    + mag_reg * length(cand)
+                    + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
                 best_v = cand;
@@ -215,29 +389,44 @@ kernel void CSFlowLevel(
     }
 
     float2 half_center = best_v;
+    float best_sad = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size, params.pyramid_level);
     for (int hy = -1; hy <= 1; ++hy) {
         for (int hx = -1; hx <= 1; ++hx) {
             if (hx == 0 && hy == 0)
                 continue;
             float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-            float c = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
-            if (c < best_cost) {
-                best_cost = c;
+            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level);
+            if (c < best_sad) {
+                best_sad = c;
                 best_v = cand;
             }
         }
     }
 
     if (params.pyramid_level == 1u) {
-        const float h = 0.25f;
-        float cx_m = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size);
-        float cx_p = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size);
-        float dx_den = 2.0f * (cx_m - 2.0f * best_cost + cx_p);
+        float2 qtr_center = best_v;
+        const float2 kQtrDiamond[4] = {
+            float2( 0.25f,  0.0f), float2(-0.25f,  0.0f),
+            float2( 0.0f,  0.25f), float2( 0.0f, -0.25f)
+        };
+        for (int q = 0; q < 4; ++q) {
+            float2 cand = qtr_center + kQtrDiamond[q];
+            float c = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size, params.pyramid_level);
+            if (c < best_sad) {
+                best_sad = c;
+                best_v = cand;
+            }
+        }
+
+        const float h = 0.125f;
+        float cx_m = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size, params.pyramid_level);
+        float cx_p = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size, params.pyramid_level);
+        float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
         float dx_sub = (dx_den > 1e-5f) ? clamp((cx_m - cx_p) / dx_den, -1.0f, 1.0f) * h : 0.0f;
 
-        float cy_m = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size);
-        float cy_p = EvalPatchCost(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size);
-        float dy_den = 2.0f * (cy_m - 2.0f * best_cost + cy_p);
+        float cy_m = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size, params.pyramid_level);
+        float cy_p = EvalPatchSADFine(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size, params.pyramid_level);
+        float dy_den = 2.0f * (cy_m - 2.0f * best_sad + cy_p);
         float dy_sub = (dy_den > 1e-5f) ? clamp((cy_m - cy_p) / dy_den, -1.0f, 1.0f) * h : 0.0f;
 
         best_v += float2(dx_sub, dy_sub);
@@ -262,18 +451,50 @@ kernel void CSFlowLevelBalanced(
     float2 inv_size = 1.0f / float2(params.dst_level_size);
     float2 pos_lvl = float2(dtid) + 0.5f;
 
-    float2 pred_lvl = float2(0.0f, 0.0f);
-    if (params.pyramid_level < 3u) {
-        pred_lvl = CoarseFlowTex.sample(kLinearClamp, pos_lvl * inv_size, level(0.0f)).xy / level_scale;
+    uint2 csize = uint2(max(CoarseFlowTex.get_width(), 1u), max(CoarseFlowTex.get_height(), 1u));
+    int2 c_base = int2(ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize));
+
+    float2 pred_center = CoarseFlowTex.read(uint2(c_base)).xy / level_scale;
+    float2 cands[6];
+    cands[0] = float2(0.0f, 0.0f);
+    cands[1] = pred_center;
+    cands[2] = CoarseFlowTex.read(ClampCoord(c_base + int2(-1,  0), csize)).xy / level_scale;
+    cands[3] = CoarseFlowTex.read(ClampCoord(c_base + int2( 1,  0), csize)).xy / level_scale;
+    cands[4] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0, -1), csize)).xy / level_scale;
+    cands[5] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0,  1), csize)).xy / level_scale;
+
+    const float mag_reg = 0.0005f;
+    const float smooth_reg = 0.0010f;
+
+    float2 best_v = cands[0];
+    float best_cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+
+    for (int i = 1; i < 6; ++i) {
+        bool dup = false;
+        for (int j = 0; j < i; ++j) {
+            if (SameFlowCand(cands[i], cands[j]))
+                dup = true;
+        }
+        if (!dup) {
+            float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cands[i], inv_size)
+                    + mag_reg * length(cands[i])
+                    + smooth_reg * length(cands[i] - pred_center);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = cands[i];
+            }
+        }
     }
 
-    float2 best_v = float2(0.0f, 0.0f);
-    float best_cost = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
-
+    float2 search_center = best_v;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            float2 cand = pred_lvl + float2(float(dx), float(dy));
-            float c = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+            if (dx == 0 && dy == 0)
+                continue;
+            float2 cand = search_center + float2(float(dx), float(dy));
+            float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size)
+                    + mag_reg * length(cand)
+                    + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
                 best_v = cand;
@@ -282,29 +503,30 @@ kernel void CSFlowLevelBalanced(
     }
 
     float2 half_center = best_v;
-    for (int hy = -1; hy <= 1; ++hy) {
-        for (int hx = -1; hx <= 1; ++hx) {
-            if (hx == 0 && hy == 0)
-                continue;
-            float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-            float c = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
-            if (c < best_cost) {
-                best_cost = c;
-                best_v = cand;
-            }
+    float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+    const float2 kHalfDiamond[4] = {
+        float2( 0.5f,  0.0f), float2(-0.5f,  0.0f),
+        float2( 0.0f,  0.5f), float2( 0.0f, -0.5f)
+    };
+    for (int k = 0; k < 4; ++k) {
+        float2 cand = half_center + kHalfDiamond[k];
+        float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+        if (c < best_sad) {
+            best_sad = c;
+            best_v = cand;
         }
     }
 
     if (params.pyramid_level == 1u) {
         const float h = 0.25f;
-        float cx_m = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size);
-        float cx_p = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size);
-        float dx_den = 2.0f * (cx_m - 2.0f * best_cost + cx_p);
+        float cx_m = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(h, 0.0f), inv_size);
+        float cx_p = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(h, 0.0f), inv_size);
+        float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
         float dx_sub = (dx_den > 1e-5f) ? clamp((cx_m - cx_p) / dx_den, -1.0f, 1.0f) * h : 0.0f;
 
-        float cy_m = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size);
-        float cy_p = EvalPatchCostSparse5x5(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size);
-        float dy_den = 2.0f * (cy_m - 2.0f * best_cost + cy_p);
+        float cy_m = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v - float2(0.0f, h), inv_size);
+        float cy_p = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v + float2(0.0f, h), inv_size);
+        float dy_den = 2.0f * (cy_m - 2.0f * best_sad + cy_p);
         float dy_sub = (dy_den > 1e-5f) ? clamp((cy_m - cy_p) / dy_den, -1.0f, 1.0f) * h : 0.0f;
 
         best_v += float2(dx_sub, dy_sub);
@@ -314,16 +536,22 @@ kernel void CSFlowLevelBalanced(
     OutFlowTex.write(float4(out_flow.x, out_flow.y, 0.0f, 1.0f), dtid);
 }
 
-inline void Sort9(thread float a[9]) {
-    for (int i = 0; i < 8; ++i) {
-        for (int j = i + 1; j < 9; ++j) {
-            if (a[j] < a[i]) {
-                float tmp = a[i];
-                a[i] = a[j];
-                a[j] = tmp;
-            }
-        }
-    }
+inline void CmpSwap(thread float& a, thread float& b) {
+    float lo = min(a, b);
+    float hi = max(a, b);
+    a = lo;
+    b = hi;
+}
+
+inline float Median9(thread float a[9]) {
+    CmpSwap(a[1], a[2]); CmpSwap(a[4], a[5]); CmpSwap(a[7], a[8]);
+    CmpSwap(a[0], a[1]); CmpSwap(a[3], a[4]); CmpSwap(a[6], a[7]);
+    CmpSwap(a[1], a[2]); CmpSwap(a[4], a[5]); CmpSwap(a[7], a[8]);
+    CmpSwap(a[0], a[3]); CmpSwap(a[3], a[6]);
+    CmpSwap(a[5], a[8]); CmpSwap(a[2], a[5]);
+    CmpSwap(a[4], a[7]); CmpSwap(a[1], a[4]); CmpSwap(a[4], a[7]);
+    CmpSwap(a[2], a[4]); CmpSwap(a[4], a[6]); CmpSwap(a[2], a[4]);
+    return a[4];
 }
 
 kernel void CSFlowMedian(
@@ -335,6 +563,13 @@ kernel void CSFlowMedian(
     if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
         return;
 
+    const float kSpatialW[9] = {
+        0.5f, 1.0f, 0.5f,
+        1.0f, 1.0f, 1.0f,
+        0.5f, 1.0f, 0.5f
+    };
+
+    float2 fv[9];
     float vx[9];
     float vy[9];
     int k = 0;
@@ -342,14 +577,23 @@ kernel void CSFlowMedian(
         for (int ox = -1; ox <= 1; ++ox) {
             uint2 p = ClampCoord(int2(dtid) + int2(ox, oy), params.dst_level_size);
             float2 f = FlowInTex.read(p).xy;
+            fv[k] = f;
             vx[k] = f.x;
             vy[k] = f.y;
             ++k;
         }
     }
-    Sort9(vx);
-    Sort9(vy);
-    OutFlowTex.write(float4(vx[4], vy[4], 0.0f, 1.0f), dtid);
+    float2 f_med = float2(Median9(vx), Median9(vy));
+    float2 acc = float2(0.0f, 0.0f);
+    float w_sum = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        float2 d = fv[i] - f_med;
+        float w = kSpatialW[i] * exp(-dot(d, d) / 12.5f);
+        acc += fv[i] * w;
+        w_sum += w;
+    }
+    float2 out_f = (w_sum > 1e-4f) ? (acc / w_sum) : f_med;
+    OutFlowTex.write(float4(out_f, 0.0f, 1.0f), dtid);
 }
 
 kernel void CSDisocclusion(
@@ -369,12 +613,55 @@ kernel void CSDisocclusion(
     float max_jump = 0.0f;
     float best_div = 0.0f;
     float best_abs_div = 0.0f;
+    float chaos_jump = 0.0f;
+    float confetti_score = 0.0f;
+    float min_dn_r2 = 1e9f;
+    float chaos3_score = 0.0f;
 
     for (int r = 1; r <= 4; ++r) {
         float2 v_l = FlowQtr.read(ClampCoord(px + int2(-r, 0), params.dst_level_size)).xy;
         float2 v_r = FlowQtr.read(ClampCoord(px + int2( r, 0), params.dst_level_size)).xy;
         float2 v_u = FlowQtr.read(ClampCoord(px + int2(0, -r), params.dst_level_size)).xy;
         float2 v_d = FlowQtr.read(ClampCoord(px + int2(0,  r), params.dst_level_size)).xy;
+
+        if (r <= 2) {
+            float jx = length(v_l - v_r);
+            float jy = length(v_u - v_d);
+            chaos_jump = max(chaos_jump, max(jx, jy));
+            float diag1 = max(length(v_l - v_u), length(v_r - v_d));
+            float diag2 = max(length(v_l - v_d), length(v_r - v_u));
+            float c_r = min(min(jx, jy), min(diag1, diag2));
+            confetti_score = max(confetti_score, c_r);
+            if (r == 2) {
+                min_dn_r2 = min(
+                    min(length(v_l - v_c), length(v_r - v_c)),
+                    min(length(v_u - v_c), length(v_d - v_c)));
+            }
+        }
+        if (r == 2 || (r == 4 && params.dst_level_size.x >= 200u)) {
+            float2 ba = v_l;
+            float2 bb = v_r;
+            float max_d = length(v_l - v_r);
+            float d_ud = length(v_u - v_d);
+            if (d_ud > max_d) { max_d = d_ud; ba = v_u; bb = v_d; }
+            float d_lu = length(v_l - v_u);
+            if (d_lu > max_d) { max_d = d_lu; ba = v_l; bb = v_u; }
+            float d_ld = length(v_l - v_d);
+            if (d_ld > max_d) { max_d = d_ld; ba = v_l; bb = v_d; }
+            float d_ru = length(v_r - v_u);
+            if (d_ru > max_d) { max_d = d_ru; ba = v_r; bb = v_u; }
+            float d_rd = length(v_r - v_d);
+            if (d_rd > max_d) { max_d = d_rd; ba = v_r; bb = v_d; }
+
+            float2 ab = bb - ba;
+            float inv_ab2 = 1.0f / max(dot(ab, ab), 1e-4f);
+            float rc = length(v_c - (ba + saturate(dot(v_c - ba, ab) * inv_ab2) * ab));
+            float rl = length(v_l - (ba + saturate(dot(v_l - ba, ab) * inv_ab2) * ab));
+            float rr = length(v_r - (ba + saturate(dot(v_r - ba, ab) * inv_ab2) * ab));
+            float ru = length(v_u - (ba + saturate(dot(v_u - ba, ab) * inv_ab2) * ab));
+            float rd = length(v_d - (ba + saturate(dot(v_d - ba, ab) * inv_ab2) * ab));
+            chaos3_score = max(chaos3_score, max(rc, max(max(rl, rr), max(ru, rd))));
+        }
 
         float jump = max(
             max(length(v_l - v_c), length(v_r - v_c)),
@@ -401,6 +688,7 @@ kernel void CSDisocclusion(
     float c_stay = CurrLumaQtr.sample(kLinearClamp, pos * inv_q, level(0.0f)).r;
 
     float warp_err = abs(p_warp - c_warp);
+    float stay_err = abs(p_stay - c_stay);
     float occ_signal = max(max_jump / max(params.occ_thresh, 0.25f) - 1.0f, 0.0f);
 
     float c_prev = 1.0f;
@@ -421,7 +709,31 @@ kernel void CSDisocclusion(
         }
     }
 
-    OutConfTex.write(float4(c_prev, c_curr, 0.0f, 1.0f), dtid);
+    float chaos_tol = max(params.occ_thresh * 1.4f, 4.0f);
+    float chaos3_tol = max(params.occ_thresh * 2.2f, 7.5f);
+    float rel_confetti = 1.0f;
+    if (confetti_score > chaos_tol && min_dn_r2 > 2.0f && (warp_err > 0.035f || chaos_jump > chaos_tol * 1.6f)) {
+        rel_confetti = 1.0f - saturate((confetti_score - chaos_tol) / max(chaos_tol * 0.7f, 2.5f));
+    }
+    if (chaos3_score > chaos3_tol && (warp_err > 0.040f || chaos3_score > chaos3_tol * 1.5f)) {
+        float rel_c3 = 1.0f - saturate((chaos3_score - chaos3_tol) / max(chaos3_tol * 0.6f, 3.0f));
+        rel_confetti = min(rel_confetti, rel_c3);
+    }
+
+    float flow_rel = rel_confetti;
+    if (c_prev > 0.35f && c_curr > 0.35f && length(v_c) > 2.0f) {
+        float rel_warp = 1.0f;
+        if (warp_err > 0.24f || (warp_err > 0.14f && warp_err > stay_err * 1.10f)) {
+            rel_warp = 1.0f - saturate((warp_err - 0.14f) / 0.16f);
+        }
+        float rel_chaos = 1.0f;
+        if (chaos_jump > params.occ_thresh * 3.0f && warp_err > 0.05f) {
+            rel_chaos = 1.0f - saturate((chaos_jump - params.occ_thresh * 3.0f) / max(params.occ_thresh * 2.5f, 5.0f));
+        }
+        flow_rel = min(flow_rel, min(rel_warp, rel_chaos));
+    }
+
+    OutConfTex.write(float4(c_prev, c_curr, flow_rel, rel_confetti), dtid);
 }
 
 inline float MaxChannelDiff(float3 a, float3 b) {
@@ -430,24 +742,39 @@ inline float MaxChannelDiff(float3 a, float3 b) {
 }
 
 inline bool IsTemporallyStatic(
-    texture2d<float, access::read> FPrev2Tex,
-    texture2d<float, access::read> FPrev1Tex,
-    texture2d<float, access::read> FCurrTex,
+    texture2d<float, access::sample> FPrev2Tex,
+    texture2d<float, access::sample> FPrev1Tex,
+    texture2d<float, access::sample> FCurrTex,
     int2 p,
     uint2 full_size,
-    float hud_diff_thresh)
+    float hud_diff_thresh,
+    thread float3& out_c2)
 {
     uint2 cp = ClampCoord(p, full_size);
     float3 c0 = FPrev2Tex.read(cp).rgb;
     float3 c1 = FPrev1Tex.read(cp).rgb;
     float3 c2 = FCurrTex.read(cp).rgb;
+    out_c2 = c2;
     return (MaxChannelDiff(c2, c1) < hud_diff_thresh) && (MaxChannelDiff(c1, c0) < hud_diff_thresh);
 }
 
+inline float AxialRidge4(
+    texture2d<float, access::sample> tex,
+    int2 px,
+    uint2 full_size)
+{
+    float yc = Rec709Luma(tex.read(ClampCoord(px, full_size)).rgb);
+    float yl = Rec709Luma(tex.read(ClampCoord(px + int2(-1,  0), full_size)).rgb);
+    float yr = Rec709Luma(tex.read(ClampCoord(px + int2( 1,  0), full_size)).rgb);
+    float yu = Rec709Luma(tex.read(ClampCoord(px + int2( 0, -1), full_size)).rgb);
+    float yd = Rec709Luma(tex.read(ClampCoord(px + int2( 0,  1), full_size)).rgb);
+    return max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
+}
+
 kernel void CSHudMask(
-    texture2d<float, access::read> FPrev2Tex [[texture(0)]],
-    texture2d<float, access::read> FPrev1Tex [[texture(1)]],
-    texture2d<float, access::read> FCurrTex [[texture(2)]],
+    texture2d<float, access::sample> FPrev2Tex [[texture(0)]],
+    texture2d<float, access::sample> FPrev1Tex [[texture(1)]],
+    texture2d<float, access::sample> FCurrTex [[texture(2)]],
     texture2d<float, access::sample> FlowQtrTex [[texture(3)]],
     texture2d<float, access::write> OutHudMask [[texture(4)]],
     constant FrameParams& params [[buffer(0)]],
@@ -457,12 +784,13 @@ kernel void CSHudMask(
         return;
 
     int2 px = int2(dtid);
-    if (!IsTemporallyStatic(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_diff_thresh)) {
+    float3 c2_rgb;
+    if (!IsTemporallyStatic(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_diff_thresh, c2_rgb)) {
         OutHudMask.write(float4(0.0f), dtid);
         return;
     }
 
-    float yc  = Rec709Luma(FCurrTex.read(dtid).rgb);
+    float yc  = Rec709Luma(c2_rgb);
     float y00 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2(-1, -1), params.full_size)).rgb);
     float y10 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2( 0, -1), params.full_size)).rgb);
     float y20 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2( 1, -1), params.full_size)).rgb);
@@ -474,7 +802,8 @@ kernel void CSHudMask(
 
     float gx = (-y00 + y20) + 2.0f * (-y01 + y21) + (-y02 + y22);
     float gy = (-y00 - 2.0f * y10 - y20) + (y02 + 2.0f * y12 + y22);
-    float sobel = 0.25f * sqrt(gx * gx + gy * gy);
+    float grad_len = sqrt(gx * gx + gy * gy);
+    float sobel = 0.25f * grad_len;
     float ridge = max(
         max(max(abs(yc - y10), abs(yc - y12)), max(abs(yc - y01), abs(yc - y21))),
         max(max(abs(yc - y00), abs(yc - y20)), max(abs(yc - y02), abs(yc - y22)))
@@ -482,12 +811,46 @@ kernel void CSHudMask(
     float edge = max(sobel, ridge);
 
     if (edge < params.hud_edge_thresh) {
-        OutHudMask.write(float4(0.0f), dtid);
+        OutHudMask.write(float4(0.5f), dtid);
+        return;
+    }
+
+    float prev_edge_min = min(AxialRidge4(FPrev2Tex, px, params.full_size), AxialRidge4(FPrev1Tex, px, params.full_size));
+    if (prev_edge_min < params.hud_edge_thresh * 0.70f) {
+        OutHudMask.write(float4(0.5f), dtid);
         return;
     }
 
     float2 inv_full = 1.0f / float2(params.full_size);
-    float2 uv = (float2(px) + 0.5f) * inv_full;
+    float2 pos = float2(px) + 0.5f;
+    float2 uv = pos * inv_full;
+
+    float2 v_loc = FlowQtrTex.sample(kLinearClamp, uv, level(0.0f)).xy;
+    float v_loc_len = length(v_loc);
+    if (v_loc_len > 1.25f && grad_len > 1e-4f) {
+        float2 g_dir = float2(gx, gy) / grad_len;
+        float2 v_dir = v_loc / v_loc_len;
+        float align = abs(dot(g_dir, v_dir));
+        if (align < 0.20f) {
+            float y_u2 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2( 0, -2), params.full_size)).rgb);
+            float y_d2 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2( 0,  2), params.full_size)).rgb);
+            float y_l2 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2(-2,  0), params.full_size)).rgb);
+            float y_r2 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2( 2,  0), params.full_size)).rgb);
+            float r_thresh = params.hud_edge_thresh * 0.45f;
+            bool is_ridge_h = (((yc - y10) * (yc - y12) > 0.0f) && (min(abs(yc - y10), abs(yc - y12)) > r_thresh))
+                           || (((yc - y_u2) * (yc - y_d2) > 0.0f) && (min(abs(yc - y_u2), abs(yc - y_d2)) > r_thresh));
+            bool is_ridge_v = (((yc - y01) * (yc - y21) > 0.0f) && (min(abs(yc - y01), abs(yc - y21)) > r_thresh))
+                           || (((yc - y_l2) * (yc - y_r2) > 0.0f) && (min(abs(yc - y_l2), abs(yc - y_r2)) > r_thresh));
+            if (!is_ridge_h && !is_ridge_v) {
+                float3 prev_warped = FPrev1Tex.sample(kLinearClamp, (pos - v_loc) * inv_full, level(0.0f)).rgb;
+                if (MaxChannelDiff(c2_rgb, prev_warped) < params.hud_diff_thresh * 2.0f) {
+                    OutHudMask.write(float4(0.5f), dtid);
+                    return;
+                }
+            }
+        }
+    }
+
     const float2 ring[8] = {
         float2( 16.0f,   0.0f), float2(-16.0f,   0.0f),
         float2(  0.0f,  16.0f), float2(  0.0f, -16.0f),
@@ -495,13 +858,17 @@ kernel void CSHudMask(
         float2( 12.0f, -12.0f), float2(-12.0f, -12.0f)
     };
 
-    float max_bg_motion = 0.0f;
+    float max_bg_motion = v_loc_len;
     for (int i = 0; i < 8; ++i) {
         float2 v = FlowQtrTex.sample(kLinearClamp, uv + ring[i] * inv_full, level(0.0f)).xy;
         max_bg_motion = max(max_bg_motion, length(v));
     }
 
-    OutHudMask.write(float4((max_bg_motion > 0.75f) ? 1.0f : 0.0f), dtid);
+    OutHudMask.write(float4((max_bg_motion > 0.85f) ? 1.0f : 0.5f), dtid);
+}
+
+inline uint DecodeSeedState(float v) {
+    return (v > 0.75f) ? 2u : ((v > 0.25f) ? 1u : 0u);
 }
 
 kernel void CSHudDilate(
@@ -511,31 +878,60 @@ kernel void CSHudDilate(
     texture2d<float, access::read> HudSeedTex [[texture(3)]],
     texture2d<float, access::write> OutHudMask [[texture(4)]],
     constant FrameParams& params [[buffer(0)]],
-    uint2 dtid [[thread_position_in_grid]])
+    uint2 dtid [[thread_position_in_grid]],
+    uint2 gtid [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]])
 {
+    threadgroup uint s_tile[20][20];
+    int2 group_origin = int2(gid) * 16 - int2(2, 2);
+    uint flat_id = gtid.y * 16u + gtid.x;
+
+    for (uint pass_idx = 0u; pass_idx < 2u; ++pass_idx) {
+        uint idx = flat_id + pass_idx * 256u;
+        if (idx < 400u) {
+            uint ty = idx / 20u;
+            uint tx = idx - ty * 20u;
+            uint2 p = ClampCoord(group_origin + int2(int(tx), int(ty)), params.full_size);
+            s_tile[ty][tx] = DecodeSeedState(HudSeedTex.read(p).r);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
         return;
 
-    int2 px = int2(dtid);
-    if (!IsTemporallyStatic(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_diff_thresh)) {
-        OutHudMask.write(float4(0.0f), dtid);
-        return;
-    }
+    uint cx = gtid.x + 2u;
+    uint cy = gtid.y + 2u;
+    uint state = s_tile[cy][cx];
 
-    if (HudSeedTex.read(dtid).r > 0.5f) {
+    if (state == 2u) {
         OutHudMask.write(float4(1.0f), dtid);
         return;
     }
 
-    int radius = (params.quality_mode >= 2u) ? 2 : 3;
+    if (state == 0u) {
+        if (params.quality_mode >= 2u) {
+            OutHudMask.write(float4(0.0f), dtid);
+            return;
+        }
+        uint seed_cnt = 0u;
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                if (ox == 0 && oy == 0) continue;
+                seed_cnt += (s_tile[int(cy) + oy][int(cx) + ox] == 2u) ? 1u : 0u;
+            }
+        }
+        OutHudMask.write(float4(saturate(float(seed_cnt) * 0.40f)), dtid);
+        return;
+    }
+
+    int radius = (params.quality_mode >= 2u) ? 1 : 2;
     float best = 0.0f;
     for (int oy = -radius; oy <= radius; ++oy) {
         for (int ox = -radius; ox <= radius; ++ox) {
-            uint2 p = ClampCoord(px + int2(ox, oy), params.full_size);
-            float s = HudSeedTex.read(p).r;
-            if (s > 0.5f) {
+            if (s_tile[int(cy) + oy][int(cx) + ox] == 2u) {
                 float dist = sqrt(float(ox * ox + oy * oy));
-                float w = (dist <= 2.25f) ? 1.0f : saturate(1.0f - (dist - 2.25f) / 1.75f);
+                float w = (dist <= 1.5f) ? 1.0f : saturate(1.0f - (dist - 1.5f) / 1.5f);
                 best = max(best, w);
             }
         }
@@ -547,12 +943,10 @@ kernel void CSHudDilate(
 inline float4 SampleCatmullRom5Tap(
     texture2d<float, access::sample> tex,
     float2 pos_px,
-    uint2 tex_size)
+    float2 inv_size)
 {
-    float2 inv_size = 1.0f / float2(tex_size);
-    float2 sample_pos = pos_px;
-    float2 tc = floor(sample_pos - 0.5f) + 0.5f;
-    float2 f = sample_pos - tc;
+    float2 tc = floor(pos_px - 0.5f) + 0.5f;
+    float2 f = pos_px - tc;
     float2 f2 = f * f;
     float2 f3 = f2 * f;
 
@@ -566,15 +960,54 @@ inline float4 SampleCatmullRom5Tap(
     float2 tc0 = (tc - 1.0f) * inv_size;
     float2 tc3 = (tc + 2.0f) * inv_size;
 
-    float4 result = float4(0.0f);
-    result += tex.sample(kLinearClamp, float2(tc12.x, tc0.y),  level(0.0f)) * (w12.x * w0.y);
-    result += tex.sample(kLinearClamp, float2(tc0.x,  tc12.y), level(0.0f)) * (w0.x  * w12.y);
-    result += tex.sample(kLinearClamp, float2(tc12.x, tc12.y), level(0.0f)) * (w12.x * w12.y);
-    result += tex.sample(kLinearClamp, float2(tc3.x,  tc12.y), level(0.0f)) * (w3.x  * w12.y);
-    result += tex.sample(kLinearClamp, float2(tc12.x, tc3.y),  level(0.0f)) * (w12.x * w3.y);
+    float w_t = w12.x * w0.y;
+    float w_l = w0.x  * w12.y;
+    float w_c = w12.x * w12.y;
+    float w_r = w3.x  * w12.y;
+    float w_b = w12.x * w3.y;
 
-    float norm = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    float4 result = tex.sample(kLinearClamp, float2(tc12.x, tc0.y),  level(0.0f)) * w_t
+                  + tex.sample(kLinearClamp, float2(tc0.x,  tc12.y), level(0.0f)) * w_l
+                  + tex.sample(kLinearClamp, float2(tc12.x, tc12.y), level(0.0f)) * w_c
+                  + tex.sample(kLinearClamp, float2(tc3.x,  tc12.y), level(0.0f)) * w_r
+                  + tex.sample(kLinearClamp, float2(tc12.x, tc3.y),  level(0.0f)) * w_b;
+
+    float norm = w_t + w_l + w_c + w_r + w_b;
     return saturate(result / max(norm, 1e-5f));
+}
+
+inline float EvalFlowCandErr(
+    texture2d<float, access::sample> PrevTex,
+    texture2d<float, access::sample> CurrTex,
+    float2 pos,
+    float2 v,
+    float2 inv_full,
+    float2 fsize,
+    float alpha)
+{
+    float2 p0 = pos - alpha * v;
+    float2 p1 = pos + (1.0f - alpha) * v;
+    bool oob0 = (p0.x < 0.5f || p0.y < 0.5f || p0.x > fsize.x - 0.5f || p0.y > fsize.y - 0.5f);
+    bool oob1 = (p1.x < 0.5f || p1.y < 0.5f || p1.x > fsize.x - 0.5f || p1.y > fsize.y - 0.5f);
+    const float2 kCross[5] = {
+        float2( 0.0f,  0.0f),
+        float2( 1.5f,  0.0f), float2(-1.5f,  0.0f),
+        float2( 0.0f,  1.5f), float2( 0.0f, -1.5f)
+    };
+    float err = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        float3 p = PrevTex.sample(kLinearClamp, (p0 + kCross[i]) * inv_full, level(0.0f)).rgb;
+        float3 c = CurrTex.sample(kLinearClamp, (p1 + kCross[i]) * inv_full, level(0.0f)).rgb;
+        float3 d = abs(p - c);
+        err += d.r + d.g + d.b;
+    }
+    float pen = (oob0 ? 0.15f : 0.0f) + (oob1 ? 0.15f : 0.0f);
+    return err * 0.2f + pen;
+}
+
+inline bool SameCornerFlow(float2 a, float2 b) {
+    float2 d = a - b;
+    return dot(d, d) < 0.0625f;
 }
 
 kernel void CSWarpComposite(
@@ -601,30 +1034,116 @@ kernel void CSWarpComposite(
         return;
     }
 
-    float2 inv_full = 1.0f / float2(params.full_size);
+    float hud = HudMaskTex.read(dtid).r;
+    if (hud >= 0.995f) {
+        OutTex.write((params.alpha < 0.5f) ? PrevTex.read(dtid) : CurrTex.read(dtid), dtid);
+        return;
+    }
+
+    float2 fsize = float2(params.full_size);
+    float2 inv_full = 1.0f / fsize;
     float2 pos = float2(dtid) + 0.5f;
     float2 uv = pos * inv_full;
 
-    float2 v = FlowTex.sample(kLinearClamp, uv, level(0.0f)).xy;
-    float2 conf = OccTex.sample(kLinearClamp, uv, level(0.0f)).xy;
+    float4 occ = OccTex.sample(kLinearClamp, uv, level(0.0f));
+    float2 conf = occ.xy;
+    float flow_rel = occ.z;
+    float coh_rel = occ.w;
 
-    float4 c0;
-    float4 c1;
-    if (params.quality_mode >= 2u) {
-        c0 = PrevTex.sample(kLinearClamp, (pos - params.alpha * v) * inv_full, level(0.0f));
-        c1 = CurrTex.sample(kLinearClamp, (pos + (1.0f - params.alpha) * v) * inv_full, level(0.0f));
-    } else {
-        c0 = SampleCatmullRom5Tap(PrevTex, pos - params.alpha * v, params.full_size);
-        c1 = SampleCatmullRom5Tap(CurrTex, pos + (1.0f - params.alpha) * v, params.full_size);
+    float2 v = FlowTex.sample(kLinearClamp, uv, level(0.0f)).xy;
+    if (params.quality_mode < 2u && flow_rel > 0.60f && coh_rel > 0.60f) {
+        uint2 flsize = uint2(max(FlowTex.get_width(), 1u), max(FlowTex.get_height(), 1u));
+        float2 fc = uv * float2(flsize) - 0.5f;
+        uint2 f00 = ClampCoord(int2(floor(fc)), flsize);
+        uint2 f10 = ClampCoord(int2(f00) + int2(1, 0), flsize);
+        uint2 f01 = ClampCoord(int2(f00) + int2(0, 1), flsize);
+        uint2 f11 = ClampCoord(int2(f00) + int2(1, 1), flsize);
+
+        float2 v00 = FlowTex.read(f00).xy;
+        float2 v10 = FlowTex.read(f10).xy;
+        float2 v01 = FlowTex.read(f01).xy;
+        float2 v11 = FlowTex.read(f11).xy;
+
+        float2 d0 = v00 - v10;
+        float2 d1 = v01 - v11;
+        float2 d2 = v00 - v01;
+        float2 d3 = v10 - v11;
+        float spread_sq = max(max(dot(d0, d0), dot(d1, d1)), max(dot(d2, d2), dot(d3, d3)));
+        if (spread_sq > 1.0f) {
+            float best_err = EvalFlowCandErr(PrevTex, CurrTex, pos, v, inv_full, fsize, params.alpha) - 0.045f;
+            // Candidate errors are never negative, so nothing can win once this is at or below zero.
+            if (best_err > 0.0f) {
+                float e00 = EvalFlowCandErr(PrevTex, CurrTex, pos, v00, inv_full, fsize, params.alpha);
+                if (e00 < best_err) { best_err = e00; v = v00; }
+                if (!SameCornerFlow(v10, v00)) {
+                    float e10 = EvalFlowCandErr(PrevTex, CurrTex, pos, v10, inv_full, fsize, params.alpha);
+                    if (e10 < best_err) { best_err = e10; v = v10; }
+                }
+                if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10)) {
+                    float e01 = EvalFlowCandErr(PrevTex, CurrTex, pos, v01, inv_full, fsize, params.alpha);
+                    if (e01 < best_err) { best_err = e01; v = v01; }
+                }
+                if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01)) {
+                    float e11 = EvalFlowCandErr(PrevTex, CurrTex, pos, v11, inv_full, fsize, params.alpha);
+                    if (e11 < best_err) { best_err = e11; v = v11; }
+                }
+            }
+        }
     }
 
-    float w0 = (1.0f - params.alpha) * max(conf.x, 0.05f);
-    float w1 = params.alpha * max(conf.y, 0.05f);
-    float4 warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
+    float2 p0 = pos - params.alpha * v;
+    float2 p1 = pos + (1.0f - params.alpha) * v;
+    bool in0 = (p0.x >= 0.5f && p0.y >= 0.5f && p0.x <= fsize.x - 0.5f && p0.y <= fsize.y - 0.5f);
+    bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
 
-    float hud = HudMaskTex.read(dtid).r;
-    float4 ui_src = (params.alpha < 0.5f) ? PrevTex.read(dtid) : CurrTex.read(dtid);
-    OutTex.write(mix(warped, ui_src, hud), dtid);
+    float4 warped;
+    if (!in0 && !in1) {
+        warped = mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha);
+    } else {
+        float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        if (dot(v, v) < 0.0025f) {
+            c0 = PrevTex.read(dtid);
+            c1 = CurrTex.read(dtid);
+        } else if (params.quality_mode >= 2u) {
+            if (in0) c0 = PrevTex.sample(kLinearClamp, p0 * inv_full, level(0.0f));
+            if (in1) c1 = CurrTex.sample(kLinearClamp, p1 * inv_full, level(0.0f));
+        } else {
+            if (in0)
+                c0 = (conf.x <= 0.06f) ? PrevTex.sample(kLinearClamp, p0 * inv_full, level(0.0f))
+                                       : SampleCatmullRom5Tap(PrevTex, p0, inv_full);
+            if (in1)
+                c1 = (conf.y <= 0.06f) ? CurrTex.sample(kLinearClamp, p1 * inv_full, level(0.0f))
+                                       : SampleCatmullRom5Tap(CurrTex, p1, inv_full);
+        }
+
+        float w0 = in0 ? ((1.0f - params.alpha) * max(conf.x, 0.05f)) : 0.0f;
+        float w1 = in1 ? (params.alpha * max(conf.y, 0.05f)) : 0.0f;
+
+        float3 cd = abs(c0.rgb - c1.rgb);
+        float max_cd = max(cd.r, max(cd.g, cd.b));
+        float ambig = saturate((min(conf.x, conf.y) - 0.25f) / 0.50f);
+
+        if (in0 && in1) {
+            float mismatch = saturate((max_cd - 0.18f) / 0.30f);
+            float g = mismatch * ambig;
+            if (g > 0.01f && abs(w1 - w0) > 0.02f) {
+                if (w1 > w0)
+                    w0 *= (1.0f - 0.90f * g);
+                else
+                    w1 *= (1.0f - 0.90f * g);
+            }
+        }
+
+        warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
+    }
+
+    if (hud > 0.001f) {
+        float4 ui_src = (params.alpha < 0.5f) ? PrevTex.read(dtid) : CurrTex.read(dtid);
+        OutTex.write(mix(warped, ui_src, hud), dtid);
+    } else {
+        OutTex.write(warped, dtid);
+    }
 }
 
 inline uint GlyphBits(uint ch) {

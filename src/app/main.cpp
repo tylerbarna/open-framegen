@@ -517,6 +517,11 @@ int wmain(int argc, wchar_t** argv) {
                   << "  presented_frames    = " << stats.presented_frames << "\n"
                   << "  synthesized_frames  = " << stats.synthesized_frames << "\n"
                   << "  dropped_frames      = " << stats.dropped_frames << "\n"
+                  << "  achieved_output_fps = " << stats.achieved_output_fps << "\n"
+                  << "  hitches / max gap   = " << stats.hitches << " / " << stats.max_present_gap_ms << " ms\n"
+                  << "  display_hz / pauses = " << stats.display_hz << " / " << stats.pauses << "\n"
+                  << "  device_recoveries   = " << stats.device_recoveries << "\n"
+                  << "  latency_timeouts    = " << stats.latency_timeouts << "\n"
                   << "  present_dt p50/p95  = " << stats.p50_present_dt_ms << " / " << stats.p95_present_dt_ms << " ms\n"
                   << "  gpu analysis/warp   = " << stats.median_analysis_ms << " / " << stats.median_warp_ms << " ms\n";
 

@@ -63,7 +63,7 @@ On Linux (`shaders/vulkan/*.comp`, `src/platform/linux/`) and macOS (`shaders/me
 
 All passes share texture contracts so `NVOFA` and the three `HLSL` quality presets are hot-swappable:
 
-- **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level Rec.709 luma pyramid (`1/2`, `1/4`, `1/8`, `1/16`) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
+- **Pass 0 (`shaders/pyramid_cut.hlsl`):** Generates a 4-level feature pyramid (`1/2`, `1/4`, `1/8`, `1/16`; Rec.709 luma in red, `0.5 * (R - B)` in green so the flow search can separate equally bright surfaces) and computes a 64-bin histogram L1 distance + `1/16` MAD cut flag (`CutFlagOut`). On hard cuts, `Pass 4` passes `F_t` through bit-exactly.
 - **Pass 1A (`shaders/flow_pyramid.hlsl`):**
   - `Quality`: Coarse-to-fine `1/16 -> 1/8 -> 1/4` block matching (`5x5` dense patch, `5x5` search window, 8-neighbor half-texel + parabolic sub-pixel refinement) + `3x3` vector median filter.
   - `Balanced` (default for UMA/iGPUs such as AMD Radeon 780M & Intel Iris Xe): Full `5x5` search at `1/16` and `1/8`, followed by `CSFlowLevelBalanced` at `1/4` using a `13`-tap checkerboard `5x5` patch and `3x3` local search (~3-4x lower texture bandwidth at level 1 while preserving large-motion tracking).
@@ -79,7 +79,7 @@ All passes share texture contracts so `NVOFA` and the three `HLSL` quality prese
 
 You cannot interpolate between `Frame N-1` and `Frame N` at phase `alpha in (0, 1)` before `Frame N` arrives from the game.
 
-Given trimmed-mean input period `T_in` (interquartile mean over the last 15 frames) and target output period `T_out = 1 / F_target` (`Delta_alpha = T_out / T_in`), a continuous virtual clock generates phases `alpha_k in (0, 1]` inside each input window:
+Given mean input period `T_in` (last 24 frames, excluding only true outliers: compositor timestamps are rounded to whole refreshes, so a trimmed mean misreads rates such as 120 FPS on 144 Hz) and target output period `T_out = 1 / F_target` (`Delta_alpha = T_out / T_in`), a continuous virtual clock generates phases `alpha_k in (0, 1]` inside each input window:
 
 | Mode | Multiplier | `T_out` | Phase Step `Delta_alpha` | Emitted Phases Per Input Window |
 | :--- | :--- | :--- | :--- | :--- |
@@ -87,5 +87,7 @@ Given trimmed-mean input period `T_in` (interquartile mean over the last 15 fram
 | `60 -> 144 Hz` | `2.40x` | `6.94 ms` | `5 / 12` | `5/12, 10/12 \| 3/12, 8/12 \| 1/12, 6/12, 11/12 \| ...` |
 | `60 -> 165 Hz` | `2.75x` | `6.06 ms` | `4 / 11` | `4/11, 8/11 \| 1/11, 5/11, 9/11 \| 2/11, 6/11, 10/11 \| ...` |
 | `40 -> 120 Hz` | `3.00x` | `8.33 ms` | `1 / 3` | `1/3, 2/3, 1.00` |
+
+Outside exact `2x`, phases are computed against a smoothed source timeline (predict `last + T_in`, correct 20% of the error) rather than raw arrivals, so refresh rounding does not turn into judder. Every slot the virtual clock passes is either presented or returned with `FramePacer::abandon_from`. `tests/pacer_sim.h` models this loop and guards output rate, hitches, and judder.
 
 Two-stage timing uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` to wake `~200 us` before each deadline and bridges the final interval via `QueryPerformanceCounter` + `_mm_pause()`, interrupting immediately if a new frame or stop signal arrives.

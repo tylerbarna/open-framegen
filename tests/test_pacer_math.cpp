@@ -1,4 +1,5 @@
 #include "pacing/frame_pacer.h"
+#include "pacer_sim.h"
 
 #include <cmath>
 #include <iostream>
@@ -136,7 +137,15 @@ int main() {
             pov.on_input_frame(t_us);
             t_us += 16667ULL;
         }
+        // An isolated late cycle must not pause synthesis...
         pov.report_gpu_overload(true);
+        pov.report_gpu_overload(false);
+        if (pov.overload_active()) {
+            std::cerr << "A single late cycle triggered the GPU overload cooldown\n";
+            return 1;
+        }
+        // ...but persistent overload must.
+        for (int i = 0; i < 3; ++i) pov.report_gpu_overload(true);
         for (int i = 0; i < 4; ++i) {
             auto jobs = pov.on_input_frame(t_us);
             if (jobs.size() != 1 || !jobs[0].is_passthrough_only) {
@@ -198,6 +207,140 @@ int main() {
         }
     }
 
-    std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall/overload guard, 2x hysteresis)\n";
+    // Verify 59.94 Hz (16683 us) -> 120 Hz locks exact_2x with alternating real/synthetic frames
+    {
+        ofg::TargetRateConfig cfg120{};
+        cfg120.target_fps = 120.0;
+        ofg::FramePacer p5994(cfg120);
+        uint64_t t_us = 0;
+        size_t passthroughs = 0;
+        size_t synths = 0;
+        for (int i = 0; i < 60; ++i) {
+            auto jobs = p5994.on_input_frame(t_us);
+            if (i >= 15) {
+                for (const auto& j : jobs) {
+                    if (j.is_passthrough_only) ++passthroughs;
+                    else ++synths;
+                }
+            }
+            t_us += 16683ULL;
+        }
+        if (!p5994.exact_2x_active() || passthroughs < 40 || synths < 40) {
+            std::cerr << "Expected 59.94 -> 120 Hz exact_2x lock with ~50% passthroughs (pt="
+                      << passthroughs << ", synth=" << synths << ")\n";
+            return 1;
+        }
+    }
+
+    // Verify variable-FPS (40-55 Hz) 2.0x multiplier keeps alternating ~50% passthrough with strict causality
+    {
+        ofg::TargetRateConfig cfg2x{};
+        cfg2x.multiplier = 2.0;
+        cfg2x.display_max_hz = 144.0;
+        cfg2x.vrr_ceiling_clamp = true;
+        ofg::FramePacer p2x(cfg2x);
+        uint64_t t_us = 0;
+        size_t pt = 0;
+        size_t sy = 0;
+        for (int i = 0; i < 400; ++i) {
+            auto jobs = p2x.on_input_frame(t_us);
+            for (const auto& j : jobs) {
+                if (j.present_deadline_us < t_us) {
+                    std::cerr << "Variable-FPS 2.0x causality violation at frame " << i << "\n";
+                    return 1;
+                }
+                if (i >= 20) {
+                    if (j.is_passthrough_only) ++pt;
+                    else ++sy;
+                }
+            }
+            // Oscillate smoothly between ~43 and ~53 Hz with +/-600 us frame-time jitter
+            double dt_us = 20833.0 + 1800.0 * std::sin(static_cast<double>(i) * 0.17) +
+                           ((i % 3 == 0) ? 550.0 : -275.0);
+            t_us += static_cast<uint64_t>(std::llround(dt_us));
+        }
+        const double pt_frac = static_cast<double>(pt) / static_cast<double>(pt + sy);
+        if (!p2x.exact_2x_active() || pt_frac < 0.45 || pt_frac > 0.55) {
+            std::cerr << "Variable-FPS 2.0x passthrough fraction out of [0.45, 0.55]: " << pt_frac
+                      << " (pt=" << pt << ", sy=" << sy << ")\n";
+            return 1;
+        }
+    }
+
+    // Refresh-rounded arrivals: output must stay at the target rate with even motion.
+    {
+        struct { double src, hz, target, jitter, max_hitches_per_s, max_judder_ms; } sims[] = {
+            {30.0, 144.0, 120.0, 0.0, 0.0, 1.0},
+            {40.0, 144.0, 120.0, 0.0, 0.0, 1.0},
+            {60.0, 144.0, 120.0, 0.0, 0.0, 1.8},
+            {60.0, 144.0, 144.0, 0.0, 0.0, 1.5},
+            {60.0, 120.0, 120.0, 0.0, 0.25, 1.0},
+            {72.0, 144.0, 144.0, 0.0, 0.0, 0.8},
+            {90.0, 144.0, 144.0, 0.0, 0.0, 2.0},
+            {120.0, 144.0, 144.0, 0.0, 0.0, 2.0},  // once misread as 144 FPS input: no synthesis at all
+            {60.0, 144.0, 120.0, 40.0, 1.0, 2.5},
+        };
+        for (const auto& c : sims) {
+            ofg_test::PacerSimCase sc{};
+            sc.source_fps = c.src;
+            sc.display_hz = c.hz;
+            sc.target_fps = c.target;
+            sc.jitter_pct = c.jitter;
+            const auto r = ofg_test::simulate_pacer(sc);
+            if (r.output_fps < 0.95 * c.target || r.hitches_per_s > c.max_hitches_per_s ||
+                r.judder_ms > c.max_judder_ms || r.backwards_steps != 0 || r.synthesized_ratio < 0.3) {
+                std::cerr << "Pacing simulation failed for " << c.src << " FPS on " << c.hz << " Hz -> " << c.target
+                          << " (jitter " << c.jitter << "%): out=" << r.output_fps << ", hitches/s=" << r.hitches_per_s
+                          << ", judder=" << r.judder_ms << " ms, backwards=" << r.backwards_steps
+                          << ", synth=" << r.synthesized_ratio << "\n";
+                return 1;
+            }
+        }
+    }
+
+    // Five seconds of a real GPU-bound game at about 39 FPS, as gaps in 144 Hz refreshes. Uniform jitter does not
+    // reproduce this: frames often arrive one or two refreshes late, which used to leave the pacer with nothing to show.
+    {
+        static constexpr char kGaps[] =
+            "4553334257434424232445253324525254252532453352553254234353534223552223554326335555342425553432352354252555"
+            "2353453232455253323452532235253553352553355555325535535355554343235552554335555234353433555";
+        std::vector<double> arrivals{1e6};
+        for (int pass = 0; pass < 4; ++pass) {
+            for (const char* g = kGaps; *g != '\0'; ++g) {
+                arrivals.push_back(arrivals.back() + (*g - '0') * 1e6 / 144.0);
+            }
+        }
+        ofg_test::PacerSimCase sc{};
+        sc.target_fps = 141.0;
+        const auto r = ofg_test::replay_pacer(sc, arrivals, arrivals);
+        if (r.hitches_per_s > 1.5 || r.mean_latency_ms > 35.0 || r.judder_ms > 3.0 || r.backwards_steps != 0) {
+            std::cerr << "Uneven game replay failed: hitches/s=" << r.hitches_per_s << ", delay=" << r.mean_latency_ms
+                      << " ms, judder=" << r.judder_ms << " ms, backwards=" << r.backwards_steps << "\n";
+            return 1;
+        }
+    }
+
+    // Moving to a slower display must change the automatic target within the next input window.
+    {
+        ofg::TargetRateConfig rate{};
+        rate.auto_display_hz = true;
+        rate.display_max_hz = 144.0;
+        ofg::FramePacer moved(rate);
+        uint64_t t = 1000000;
+        size_t before = 0;
+        size_t after = 0;
+        for (int i = 0; i < 120; ++i, t += 33333) {
+            if (i == 60) moved.set_display_max_hz(60.0);
+            const size_t n = moved.on_input_frame(t).size();
+            if (i >= 30 && i < 60) before += n;
+            if (i >= 90) after += n;
+        }
+        if (before < 140 || before > 148 || after < 58 || after > 62) {
+            std::cerr << "Display change: outputs per second " << before << " -> " << after << "\n";
+            return 1;
+        }
+    }
+
+    std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall/overload guard, 2x hysteresis, variable-FPS 2x)\n";
     return 0;
 }

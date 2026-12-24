@@ -405,6 +405,18 @@ VulkanContext::VulkanContext(
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 
+    // The r8 / r16f / rg16f storage images need this optional feature.
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(impl_->physical_device, &supported);
+    if (!supported.shaderStorageImageExtendedFormats) {
+        vkDestroyInstance(impl_->instance, nullptr);
+        impl_->instance = VK_NULL_HANDLE;
+        throw std::runtime_error(std::string("Vulkan adapter lacks shaderStorageImageExtendedFormats: ") + props.deviceName);
+    }
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.shaderStorageImageExtendedFormats = VK_TRUE;
+    dci.pEnabledFeatures = &enabled;
+
     vk_check(vkCreateDevice(impl_->physical_device, &dci, nullptr, &impl_->device), "vkCreateDevice failed");
     vkGetDeviceQueue(impl_->device, chosen_qfam, 0, &impl_->compute_queue);
 
@@ -878,8 +890,8 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     uint32_t lw = div_ceil_2(width);
     uint32_t lh = div_ceil_2(height);
     for (int lvl = 0; lvl < 4; ++lvl) {
-        impl_->luma_pyr[0][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        impl_->luma_pyr[1][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        impl_->luma_pyr[0][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        impl_->luma_pyr[1][lvl] = impl_->create_tex(lw, lh, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         lw = div_ceil_2(lw);
         lh = div_ceil_2(lh);
     }
@@ -888,9 +900,9 @@ void VulkanFrameInterpolator::initialize(uint32_t width, uint32_t height) {
     impl_->flow_l2 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->flow_l1 = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->flow_final = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    impl_->occ_conf = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->occ_conf = impl_->create_tex(impl_->luma_pyr[0][1].impl->width, impl_->luma_pyr[0][1].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->flow_final_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    impl_->occ_conf_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    impl_->occ_conf_8 = impl_->create_tex(impl_->luma_pyr[0][2].impl->width, impl_->luma_pyr[0][2].impl->height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_seed = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     impl_->hud_mask = impl_->create_tex(width, height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 

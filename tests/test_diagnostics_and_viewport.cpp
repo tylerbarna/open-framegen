@@ -37,6 +37,21 @@ double mean_abs_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& 
     return static_cast<double>(sum) / channels;
 }
 
+double psnr_rgb(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double sse = 0.0;
+    uint64_t count = 0;
+    for (size_t i = 0; i < a.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) {
+            const double diff = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
+            sse += diff * diff;
+            ++count;
+        }
+    }
+    const double mse = sse / static_cast<double>(std::max<uint64_t>(1, count));
+    return (mse <= 1e-9) ? 99.0 : (10.0 * std::log10((255.0 * 255.0) / mse));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -47,9 +62,12 @@ int main(int argc, char** argv) {
 
     try {
     bool force_warp = false;
+    bool headless = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--warp") {
             force_warp = true;
+        } else if (std::string(argv[i]) == "--headless") {
+            headless = true;
         }
     }
 
@@ -146,10 +164,66 @@ int main(int argc, char** argv) {
         auto mid = interp.download_rgba8(out_tex.Get(), kW, kH);
         ASSERT_TRUE(mean_abs_diff(mid, f1) > 0.2 && mean_abs_diff(mid, f2) > 0.2,
                     "interpolated mid-phase frame differs from both endpoints");
+
+        // Ground-truth mid-phase PSNR check at a resolution where HUD overlays fit without clipping
+        {
+            constexpr uint32_t kEvalW = 640;
+            constexpr uint32_t kEvalH = 360;
+            interp.initialize(kEvalW, kEvalH, DXGI_FORMAT_B8G8R8A8_UNORM);
+            auto eval_in = interp.create_input_texture(kEvalW, kEvalH, DXGI_FORMAT_B8G8R8A8_UNORM);
+            auto eval_out = interp.create_output_texture(kEvalW, kEvalH);
+            auto bgra_to_rgba = [](const std::vector<uint8_t>& bgra) {
+                std::vector<uint8_t> rgba = bgra;
+                for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                    std::swap(rgba[i + 0], rgba[i + 2]);
+                }
+                return rgba;
+            };
+
+            for (const auto sc : {ofg::TestSceneKind::Parallax2D, ofg::TestSceneKind::Orbital3D, ofg::TestSceneKind::MotionGrid2D}) {
+                // Average the gain over several moments: a single frame of the repeating grid moves by
+                // half a dB for reasons unrelated to quality.
+                constexpr float kDt = 1.0f / 48.0f;
+                constexpr int kMoments = 8;
+                double gain_sum = 0.0;
+                for (int m = 0; m < kMoments; ++m) {
+                    const float t0 = 1.20f + 0.37f * static_cast<float>(m);
+                    auto sf0 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0, force_warp);
+                    auto sf1 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + kDt, force_warp);
+                    auto sf2 = ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + 2.0f * kDt, force_warp);
+                    auto sgt = bgra_to_rgba(ofg::TestViewport::render_offscreen_frame_for_test(kEvalW, kEvalH, sc, ofg::TestHudKind::ActionRpg, t0 + 1.5f * kDt, force_warp));
+                    auto sf1_rgba = bgra_to_rgba(sf1);
+                    auto sf2_rgba = bgra_to_rgba(sf2);
+
+                    interp.reset_temporal_state();
+                    interp.upload_rgba8(eval_in.Get(), sf0, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.upload_rgba8(eval_in.Get(), sf1, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.upload_rgba8(eval_in.Get(), sf2, kEvalW, kEvalH);
+                    interp.push_frame(eval_in.Get());
+                    interp.render_phase(0.5f, eval_out.Get());
+                    auto spred = interp.download_rgba8(eval_out.Get(), kEvalW, kEvalH);
+
+                    std::vector<uint8_t> snaive(sf1_rgba.size(), 255);
+                    for (size_t i = 0; i < sf1_rgba.size(); i += 4) {
+                        for (int c = 0; c < 3; ++c) {
+                            snaive[i + c] = static_cast<uint8_t>((static_cast<int>(sf1_rgba[i + c]) + static_cast<int>(sf2_rgba[i + c])) / 2);
+                        }
+                    }
+                    const double p_ofg = psnr_rgb(spred, sgt);
+                    const double p_naive = psnr_rgb(snaive, sgt);
+                    gain_sum += p_ofg - p_naive;
+                }
+                const double gain = gain_sum / kMoments;
+                std::cout << "Scene " << static_cast<int>(sc) << ": " << gain << " dB better than a 50/50 blend\n";
+                ASSERT_TRUE(gain > 3.0, "TestViewport interpolation beats naive 50/50 blend vs ground truth");
+            }
+        }
     }
 
     // 4. TestViewport window start / live config update / stop lifecycle
-    {
+    if (!headless) {
         ofg::TestViewport vp;
         ofg::TestViewportConfig vc{};
         vc.force_warp = force_warp;
@@ -220,7 +294,7 @@ int main(int argc, char** argv) {
     }
 
     // 6. End-to-end live WGC capture + interpolation overlay on TestViewport (HW + WGC)
-    if (hw_wgc_ready) {
+    if (hw_wgc_ready && !headless) {
         ofg::TestViewport vp;
         ofg::TestViewportConfig vc{};
         vc.force_warp = false;
@@ -249,7 +323,15 @@ int main(int argc, char** argv) {
         ctrl.set_shader_params(tuned);
 
         const auto stats = ofg::run_live_session(lopts, &ctrl);
+
+        // A driver reset must rebuild the session on the same window and keep presenting.
+        lopts.max_seconds = 2.6;
+        lopts.simulate_device_loss_after_s = 0.6;
+        const auto recovered = ofg::run_live_session(lopts, &ctrl);
         vp.stop();
+        ASSERT_TRUE(recovered.device_recoveries == 1, "session rebuilt once after device loss");
+        ASSERT_TRUE(recovered.exit_reason == "max_seconds_elapsed", "recovered session ran to its time limit");
+        ASSERT_TRUE(recovered.presented_frames > stats.presented_frames, "recovered session kept presenting");
 
         ASSERT_TRUE(stats.active_capture == "WGC", "live TestViewport uses WGC capture");
         ASSERT_TRUE(stats.captured_frames >= 15, "live TestViewport captured >= 15 frames");

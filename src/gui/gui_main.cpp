@@ -767,6 +767,15 @@ void update_controls_enabled(GuiState* st) {
     InvalidateRect(st->btn_start_stop, nullptr, FALSE);
 }
 
+std::wstring describe_exit_reason(const std::string& reason) {
+    if (reason == "stopped_by_user" || reason == "completed" || reason == "max_seconds_elapsed") return L"Stopped";
+    if (reason == "panic_hotkey") return L"Stopped with Ctrl+Shift+F12";
+    if (reason == "target_window_closed") return L"Stopped: the game window closed";
+    if (reason == "watchdog_stall_timeout") return L"Stopped: rendering stalled for 3 seconds";
+    if (reason == "dxgi_device_lost") return L"Stopped: the graphics driver reset. Start again to continue";
+    return L"Stopped (" + utf8_to_wide(reason) + L")";
+}
+
 void update_status_text(GuiState* st) {
     std::wstring next_text;
     StatusSeverity next_sev = StatusSeverity::Idle;
@@ -807,9 +816,11 @@ void update_status_text(GuiState* st) {
             next_sev = StatusSeverity::Armed;
         } else if (!st->last_stats.exit_reason.empty()) {
             std::wostringstream oss;
-            oss << L"Stopped (" << utf8_to_wide(st->last_stats.exit_reason)
-                << L") \u00B7 Pres " << st->last_stats.presented_frames
-                << L" \u00B7 P50 " << std::fixed << std::setprecision(2) << st->last_stats.p50_present_dt_ms << L" ms";
+            oss << describe_exit_reason(st->last_stats.exit_reason);
+            if (st->last_stats.achieved_output_fps > 0.0) {
+                oss << L" \u00B7 Averaged " << std::fixed << std::setprecision(0)
+                    << st->last_stats.achieved_output_fps << L" of " << st->last_stats.effective_target_hz << L" FPS";
+            }
             next_text = oss.str();
             next_sev = StatusSeverity::Idle;
         } else {

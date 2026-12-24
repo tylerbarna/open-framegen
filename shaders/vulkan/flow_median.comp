@@ -24,16 +24,22 @@ ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
 }
 
-void Sort9(inout float a[9]) {
-    for (int i = 0; i < 8; ++i) {
-        for (int j = i + 1; j < 9; ++j) {
-            if (a[j] < a[i]) {
-                float tmp = a[i];
-                a[i] = a[j];
-                a[j] = tmp;
-            }
-        }
-    }
+void CmpSwap(inout float a, inout float b) {
+    float lo = min(a, b);
+    float hi = max(a, b);
+    a = lo;
+    b = hi;
+}
+
+float Median9(float a[9]) {
+    CmpSwap(a[1], a[2]); CmpSwap(a[4], a[5]); CmpSwap(a[7], a[8]);
+    CmpSwap(a[0], a[1]); CmpSwap(a[3], a[4]); CmpSwap(a[6], a[7]);
+    CmpSwap(a[1], a[2]); CmpSwap(a[4], a[5]); CmpSwap(a[7], a[8]);
+    CmpSwap(a[0], a[3]); CmpSwap(a[3], a[6]);
+    CmpSwap(a[5], a[8]); CmpSwap(a[2], a[5]);
+    CmpSwap(a[4], a[7]); CmpSwap(a[1], a[4]); CmpSwap(a[4], a[7]);
+    CmpSwap(a[2], a[4]); CmpSwap(a[4], a[6]); CmpSwap(a[2], a[4]);
+    return a[4];
 }
 
 void main() {
@@ -41,6 +47,13 @@ void main() {
     if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
         return;
 
+    const float kSpatialW[9] = float[9](
+        0.5, 1.0, 0.5,
+        1.0, 1.0, 1.0,
+        0.5, 1.0, 0.5
+    );
+
+    vec2 fv[9];
     float vx[9];
     float vy[9];
     int k = 0;
@@ -48,12 +61,21 @@ void main() {
         for (int ox = -1; ox <= 1; ++ox) {
             ivec2 p = ClampCoord(ivec2(dtid) + ivec2(ox, oy), params.dst_level_size);
             vec2 f = texelFetch(FlowInTex, p, 0).xy;
+            fv[k] = f;
             vx[k] = f.x;
             vy[k] = f.y;
             ++k;
         }
     }
-    Sort9(vx);
-    Sort9(vy);
-    imageStore(OutFlowTex, ivec2(dtid), vec4(vx[4], vy[4], 0.0, 1.0));
+    vec2 f_med = vec2(Median9(vx), Median9(vy));
+    vec2 acc = vec2(0.0, 0.0);
+    float w_sum = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 d = fv[i] - f_med;
+        float w = kSpatialW[i] * exp(-dot(d, d) / 12.5);
+        acc += fv[i] * w;
+        w_sum += w;
+    }
+    vec2 out_f = (w_sum > 1e-4) ? (acc / w_sum) : f_med;
+    imageStore(OutFlowTex, ivec2(dtid), vec4(out_f, 0.0, 1.0));
 }

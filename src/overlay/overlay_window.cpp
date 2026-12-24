@@ -108,7 +108,11 @@ void OverlayWindow::create(
 
     throw_if_failed(sc1.As(&swapchain_), "QueryInterface(IDXGISwapChain2) failed");
     throw_if_failed(swapchain_->SetMaximumFrameLatency(1), "SetMaximumFrameLatency failed");
-    frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
+    if (HANDLE wait_h = swapchain_->GetFrameLatencyWaitableObject()) {
+        frame_latency_waitable_ = std::shared_ptr<void>(wait_h, [](void* h) {
+            if (h) CloseHandle(static_cast<HANDLE>(h));
+        });
+    }
 
     if (!tearing_enabled_) {
         throw_if_failed(dcomp_visual_->SetContent(swapchain_.Get()), "SetContent(swapchain) failed");
@@ -155,24 +159,19 @@ void OverlayWindow::set_visible(bool visible) {
     }
 }
 
-void OverlayWindow::wait_for_frame_latency(uint32_t timeout_ms) {
-    HANDLE waitable_dup = nullptr;
+bool OverlayWindow::wait_for_frame_latency(uint32_t timeout_ms) {
+    std::shared_ptr<void> waitable;
     {
         std::lock_guard<std::mutex> lk(swapchain_mu_);
-        if (!swapchain_ || !frame_latency_waitable_) return;
-        DuplicateHandle(
-            GetCurrentProcess(),
-            frame_latency_waitable_,
-            GetCurrentProcess(),
-            &waitable_dup,
-            0,
-            FALSE,
-            DUPLICATE_SAME_ACCESS);
+        if (!swapchain_ || !frame_latency_waitable_) return true;
+        waitable = frame_latency_waitable_;
     }
-    if (waitable_dup) {
-        WaitForSingleObjectEx(waitable_dup, timeout_ms, TRUE);
-        CloseHandle(waitable_dup);
+    // The waitable is a semaphore that only a completed Present refills: waiting twice without
+    // presenting would block for the whole timeout.
+    if (!latency_slot_held_) {
+        latency_slot_held_ = WaitForSingleObjectEx(static_cast<HANDLE>(waitable.get()), timeout_ms, TRUE) == WAIT_OBJECT_0;
     }
+    return latency_slot_held_;
 }
 
 HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context, bool wait_latency) {
@@ -219,16 +218,18 @@ HRESULT OverlayWindow::present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext
     // CreateSwapChainForComposition is DWM-composited (never tears); sync_interval=0 lets QpcClock handle pacing.
     const UINT sync_interval = 0u;
     const UINT flags = tearing_enabled_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-    return swapchain_->Present(sync_interval, flags);
+    hr = swapchain_->Present(sync_interval, flags);
+    if (SUCCEEDED(hr)) {
+        latency_slot_held_ = false;
+    }
+    return hr;
 }
 
 void OverlayWindow::destroy() {
     {
         std::lock_guard<std::mutex> lk(swapchain_mu_);
-        if (frame_latency_waitable_) {
-            CloseHandle(frame_latency_waitable_);
-            frame_latency_waitable_ = nullptr;
-        }
+        frame_latency_waitable_.reset();
+        latency_slot_held_ = false;
         swapchain_.Reset();
         dcomp_visual_.Reset();
         dcomp_target_.Reset();

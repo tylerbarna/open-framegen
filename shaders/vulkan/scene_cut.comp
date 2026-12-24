@@ -24,6 +24,8 @@ layout(std430, binding = 2) buffer CutFlagBuffer {
 };
 
 shared float s_abs_sum[256];
+shared float s_signed_sum[256];
+shared uint  s_big_jump;
 shared uint  s_hist_prev[64];
 shared uint  s_hist_curr[64];
 
@@ -33,6 +35,9 @@ void main() {
     uint h = max(params.src_level_size.y, 1u);
     uint total = w * h;
 
+    if (gtid == 0u) {
+        s_big_jump = 0u;
+    }
     if (gtid < 64u) {
         s_hist_prev[gtid] = 0u;
         s_hist_curr[gtid] = 0u;
@@ -40,11 +45,19 @@ void main() {
     barrier();
 
     float local_sum = 0.0;
+    float local_signed = 0.0;
+    uint local_jumps = 0u;
     for (uint idx = gtid; idx < total; idx += 256u) {
         ivec2 p = ivec2(int(idx % w), int(idx / w));
         float a = texelFetch(PrevCoarseTex, p, 0).r;
         float b = texelFetch(CurrCoarseTex, p, 0).r;
-        local_sum += abs(a - b);
+        float signed_d = b - a;
+        float abs_d = abs(signed_d);
+        local_sum += abs_d;
+        local_signed += signed_d;
+        if (abs_d > 0.20) {
+            ++local_jumps;
+        }
 
         uint bin_a = min(uint(clamp(a, 0.0, 1.0) * 63.99), 63u);
         uint bin_b = min(uint(clamp(b, 0.0, 1.0) * 63.99), 63u);
@@ -53,17 +66,25 @@ void main() {
     }
 
     s_abs_sum[gtid] = local_sum;
+    s_signed_sum[gtid] = local_signed;
+    if (local_jumps > 0u) {
+        atomicAdd(s_big_jump, local_jumps);
+    }
     barrier();
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (gtid < stride) {
             s_abs_sum[gtid] += s_abs_sum[gtid + stride];
+            s_signed_sum[gtid] += s_signed_sum[gtid + stride];
         }
         barrier();
     }
 
     if (gtid == 0u) {
-        float mad = s_abs_sum[0] / float(total);
+        float inv_total = 1.0 / float(total);
+        float mad = s_abs_sum[0] * inv_total;
+        float mean_shift = abs(s_signed_sum[0]) * inv_total;
+        float big_jump_frac = float(s_big_jump) * inv_total;
 
         uint hist_abs = 0u;
         for (uint b = 0u; b < 64u; ++b) {
@@ -75,6 +96,8 @@ void main() {
 
         bool mad_cut = (mad > params.cut_mad_thresh);
         bool hist_cut = (hist_l1 > params.cut_hist_thresh) && (mad > 0.12);
-        CutFlagOut[0] = (mad_cut || hist_cut) ? 1u : 0u;
+        bool flash_cut = (mean_shift > 0.135) && (mad > 0.16);
+        bool spread_cut = (big_jump_frac > 0.45) && (mad > 0.16);
+        CutFlagOut[0] = (mad_cut || hist_cut || flash_cut || spread_cut) ? 1u : 0u;
     }
 }

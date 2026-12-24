@@ -130,16 +130,39 @@ if ($RemoveSettings) {
     }
 }
 
-if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-    Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ine "Uninstall.ps1" } |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
-    # Defer directory deletion from $env:TEMP using explicit cmd.exe and environment variable handoff
+# Delete only what OpenFrameGen ships. The folder may be shared: the ZIP has no top-level folder, so it is
+# easily extracted straight into Downloads, and -InstallDir can point anywhere.
+$OwnFiles = @(
+    "OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe",
+    "README.md", "LICENSE", "CHANGELOG.md", "Install.ps1", "Uninstall.ps1",
+    "shaders\*.cso", "shaders\*.hlsl", "shaders\*.hlsli",
+    "profiles\community\*.json",
+    "docs\ARCHITECTURE.md", "docs\HANDHELDS.md", "docs\LINUX_ROADMAP.md"
+)
+foreach ($rel in $OwnFiles) {
+    $dir = Join-Path $InstallDir (Split-Path -Parent $rel)
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        Get-ChildItem -LiteralPath $dir -Filter (Split-Path -Leaf $rel) -File -Force |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    }
+}
+foreach ($sub in @("shaders", "profiles\community", "profiles", "docs")) {
+    $dir = Join-Path $InstallDir $sub
+    if ((Test-Path -LiteralPath $dir -PathType Container) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
+        Remove-Item -LiteralPath $dir -Force
+    }
+}
+
+if (Get-ChildItem -LiteralPath $InstallDir -Force) {
+    Write-Host "Kept '$InstallDir': it contains files that are not part of OpenFrameGen."
+} else {
+    # The folder can still be this process's working directory, so remove it shortly after we exit.
+    # rmdir without /s only ever removes an empty folder.
     $CmdExe = Join-Path $env:SystemRoot "System32\cmd.exe"
     $PrevUninstallDir = $env:OFG_UNINSTALL_DIR
     $env:OFG_UNINSTALL_DIR = $InstallDir
     try {
-        Start-Process -FilePath $CmdExe -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @("/d", "/c", 'ping -n 2 127.0.0.1 >nul & rmdir /s /q "%OFG_UNINSTALL_DIR%"')
+        Start-Process -FilePath $CmdExe -WorkingDirectory $env:TEMP -WindowStyle Hidden -ArgumentList @("/d", "/c", 'ping -n 2 127.0.0.1 >nul & rmdir "%OFG_UNINSTALL_DIR%"')
     } finally {
         if ($null -eq $PrevUninstallDir) {
             Remove-Item Env:OFG_UNINSTALL_DIR -ErrorAction SilentlyContinue

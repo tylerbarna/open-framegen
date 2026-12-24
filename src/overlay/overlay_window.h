@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace ofg {
@@ -25,7 +26,9 @@ public:
         bool allow_tearing);
     void update_bounds(const RECT& bounds);
     void set_visible(bool visible);
-    void wait_for_frame_latency(uint32_t timeout_ms = 100);
+    // Returns false if the swapchain did not free a frame slot within timeout_ms. An acquired slot is
+    // kept until present() succeeds, so callers may abandon a frame after waiting. Render thread only.
+    bool wait_for_frame_latency(uint32_t timeout_ms = 100);
     HRESULT present(ID3D11Texture2D* frame_rgba8, ID3D11DeviceContext* context, bool wait_latency = true);
     void destroy();
 
@@ -45,7 +48,8 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcomp_target_;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcomp_visual_;
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapchain_;
-    HANDLE frame_latency_waitable_ = nullptr;
+    std::shared_ptr<void> frame_latency_waitable_;
+    bool latency_slot_held_ = false;
     mutable std::mutex swapchain_mu_;
 };
 
