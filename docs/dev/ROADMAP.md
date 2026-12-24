@@ -25,7 +25,8 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Step | State |
 | :--- | :--- |
 | Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
-| Shader flow, the largest pass without NVIDIA hardware | Open |
+| Shader flow, the largest pass without NVIDIA hardware | `Quality` 40% faster with the same clip scores. `Balanced` and `Performance` open |
+| NVIDIA flow on game frames | Open. 2.4-3.4 ms at 1440p, so a cycle takes about 4.1 ms, over the 3 ms goal. The test pattern had hidden this |
 | Static-HUD pass at 1440p | Done: 0.242 -> 0.215 ms, and 0.225 -> 0.150 ms in Performance, with identical output |
 
 ## 3. A small neural network (research)

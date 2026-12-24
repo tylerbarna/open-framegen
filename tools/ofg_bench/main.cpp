@@ -401,13 +401,14 @@ int wmain(int argc, wchar_t** argv) {
     std::filesystem::path frames_dir;
     std::filesystem::path eval_scenes_dir;
     std::filesystem::path eval_frames_dir;
+    std::filesystem::path timing_frames_dir;
     std::filesystem::path eval_csv;
     std::filesystem::path out_dir;
     std::string eval_mode = "gt";
     int save_diag_every = 15;
     bool save_frames = false;
     // Extra work between timed cycles. Without it the GPU idles, drops its clocks and every pass reads slow.
-    int gpu_stress = 4;
+    int gpu_stress = 6;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -415,7 +416,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout
                 << "ofg-bench v" << OFG_VERSION_STRING << " - Offline frame-generation GPU pass profiler & sequence evaluator\n"
                 << "Usage:\n"
-                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 4 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --adapter auto|idx|name --warp]\n"
+                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 6 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --timing-frames <dir> --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
@@ -442,6 +443,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
         else if (arg == L"--eval-scenes" && i + 1 < argc) eval_scenes_dir = argv[++i];
         else if (arg == L"--eval-frames" && i + 1 < argc) eval_frames_dir = argv[++i];
+        else if (arg == L"--timing-frames" && i + 1 < argc) timing_frames_dir = argv[++i];
         else if (arg == L"--eval-csv" && i + 1 < argc) eval_csv = argv[++i];
         else if (arg == L"--out-dir" && i + 1 < argc) out_dir = argv[++i];
         else if (arg == L"--eval-mode" && i + 1 < argc) eval_mode = wide_to_utf8(argv[++i]);
@@ -938,6 +940,37 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
 
+        // Some passes are faster on easy content, so the smooth synthetic pattern can flatter them.
+        std::vector<LoadedImage> timing_imgs;
+        if (!timing_frames_dir.empty()) {
+            ofg::throw_if_failed(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx failed");
+            struct CoUninitGuard {
+                ~CoUninitGuard() { CoUninitialize(); }
+            } co_guard;
+            Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+            ofg::throw_if_failed(
+                CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)),
+                "CoCreateInstance(WICImagingFactory) failed");
+            std::vector<std::filesystem::path> files;
+            for (const auto& entry : std::filesystem::directory_iterator(timing_frames_dir)) {
+                if (entry.is_regular_file() && has_image_ext(entry.path())) files.push_back(entry.path());
+            }
+            if (files.size() < 3) {
+                std::cerr << "ofg-bench --timing-frames requires at least 3 image frames.\n";
+                return 1;
+            }
+            std::sort(files.begin(), files.end());
+            for (size_t k = 0; k < 3; ++k) {
+                timing_imgs.push_back(load_image_rgba_wic(wic.Get(), files[files.size() / 2 - 1 + k]));
+                if (timing_imgs[k].width != timing_imgs[0].width || timing_imgs[k].height != timing_imgs[0].height) {
+                    std::cerr << "ofg-bench --timing-frames: frame dimensions differ.\n";
+                    return 1;
+                }
+            }
+            width = timing_imgs[0].width;
+            height = timing_imgs[0].height;
+        }
+
         ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
         interp.initialize(width, height);
         interp.set_profiling_enabled(true);
@@ -953,9 +986,11 @@ int wmain(int argc, wchar_t** argv) {
         auto tex2 = interp.create_input_texture(width, height);
         auto out_tex = interp.create_output_texture(width, height);
 
-        interp.upload_rgba8(tex0.Get(), make_synthetic_frame(width, height, 0.0f, 0.0f), width, height);
-        interp.upload_rgba8(tex1.Get(), make_synthetic_frame(width, height, 6.0f, 2.0f), width, height);
-        interp.upload_rgba8(tex2.Get(), make_synthetic_frame(width, height, 12.0f, 4.0f), width, height);
+        ID3D11Texture2D* source_tex[3] = {tex0.Get(), tex1.Get(), tex2.Get()};
+        for (int k = 0; k < 3; ++k) {
+            const auto px = timing_imgs.empty() ? make_synthetic_frame(width, height, 6.0f * k, 2.0f * k) : timing_imgs[k].rgba;
+            interp.upload_rgba8(source_tex[k], px, width, height);
+        }
 
         // Warm up 3 frames
         interp.push_frame(tex0.Get());

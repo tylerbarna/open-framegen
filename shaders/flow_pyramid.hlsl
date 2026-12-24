@@ -64,34 +64,6 @@ float EvalPatchSAD17(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
-// 17 taps, plus the remaining 8 of the 5x5 patch at the finest level. A real branch: HLSL evaluates
-// both sides of ?:, which would sample the extra ring at every level.
-float EvalPatchSADFine(float2 pos_lvl, float2 v_lvl, float2 inv_size)
-{
-    float cost = EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
-    [branch]
-    if (pyramid_level == 1u)
-    {
-        static const float2 kMid[8] = {
-            float2(-2.0f, -1.0f), float2(-2.0f,  1.0f),
-            float2( 2.0f, -1.0f), float2( 2.0f,  1.0f),
-            float2(-1.0f, -2.0f), float2( 1.0f, -2.0f),
-            float2(-1.0f,  2.0f), float2( 1.0f,  2.0f)
-        };
-        [unroll]
-        for (int i = 0; i < 8; ++i)
-        {
-            float2 p = pos_lvl + kMid[i];
-            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
-            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
-            float2 l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
-            float2 l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
-            cost += FeatureDiff(l0, l1);
-        }
-    }
-    return cost;
-}
-
 [numthreads(16, 16, 1)]
 void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 {
@@ -190,7 +162,8 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     const float smooth_reg = (pyramid_level == 2u) ? 0.0008f : 0.0002f;
 
     float2 best_v = cands[0];
-    float best_cost = EvalPatchSADFine(pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+    float best_sad = EvalPatchSAD17(pos_lvl, best_v, inv_size);  // without the penalties
+    float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     [loop]
     for (int i = 1; i < 6; ++i)
@@ -204,12 +177,14 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
         if (!dup)
         {
-            float c = EvalPatchSADFine(pos_lvl, cands[i], inv_size)
+            float sad = EvalPatchSAD17(pos_lvl, cands[i], inv_size);
+            float c = sad
                     + mag_reg * length(cands[i])
                     + smooth_reg * length(cands[i] - pred_center);
             if (c < best_cost)
             {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cands[i];
             }
         }
@@ -225,10 +200,12 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         [loop]
         for (int k = 0; k < 4; ++k)
         {
-            float c = EvalPatchSADFine(pos_lvl, kZeroProbe[k], inv_size) + mag_reg * length(kZeroProbe[k]);
+            float sad = EvalPatchSAD17(pos_lvl, kZeroProbe[k], inv_size);
+            float c = sad + mag_reg * length(kZeroProbe[k]);
             if (c < best_cost)
             {
                 best_cost = c;
+                best_sad = sad;
                 best_v = kZeroProbe[k];
             }
         }
@@ -245,30 +222,32 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
             if (dx == 0 && dy == 0)
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
-            float c = EvalPatchSADFine(pos_lvl, cand, inv_size)
+            float sad = EvalPatchSAD17(pos_lvl, cand, inv_size);
+            float c = sad
                     + mag_reg * length(cand)
                     + smooth_reg * length(cand - search_center);
             if (c < best_cost)
             {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cand;
             }
         }
     }
 
-    // Unbiased half-texel refinement around integer winner
+    // Unbiased half-texel refinement around integer winner. The finest level skips the diagonals, which gained nothing
+    // measurable there: the quarter-texel step follows.
     float2 half_center = best_v;
-    float best_sad = EvalPatchSADFine(pos_lvl, best_v, inv_size);
     [loop]
     for (int hy = -1; hy <= 1; ++hy)
     {
         [loop]
         for (int hx = -1; hx <= 1; ++hx)
         {
-            if (hx == 0 && hy == 0)
+            if ((hx == 0 && hy == 0) || (pyramid_level == 1u && hx != 0 && hy != 0))
                 continue;
             float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-            float c = EvalPatchSADFine(pos_lvl, cand, inv_size);
+            float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
             if (c < best_sad)
             {
                 best_sad = c;
@@ -289,7 +268,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         for (int q = 0; q < 4; ++q)
         {
             float2 cand = qtr_center + kQtrDiamond[q];
-            float c = EvalPatchSADFine(pos_lvl, cand, inv_size);
+            float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
             if (c < best_sad)
             {
                 best_sad = c;
@@ -298,13 +277,13 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
 
         const float h = 0.125f;
-        float cx_m = EvalPatchSADFine(pos_lvl, best_v - float2(h, 0.0f), inv_size);
-        float cx_p = EvalPatchSADFine(pos_lvl, best_v + float2(h, 0.0f), inv_size);
+        float cx_m = EvalPatchSAD17(pos_lvl, best_v - float2(h, 0.0f), inv_size);
+        float cx_p = EvalPatchSAD17(pos_lvl, best_v + float2(h, 0.0f), inv_size);
         float dx_den = 2.0f * (cx_m - 2.0f * best_sad + cx_p);
         float dx_sub = (dx_den > 1e-5f) ? clamp((cx_m - cx_p) / dx_den, -1.0f, 1.0f) * h : 0.0f;
 
-        float cy_m = EvalPatchSADFine(pos_lvl, best_v - float2(0.0f, h), inv_size);
-        float cy_p = EvalPatchSADFine(pos_lvl, best_v + float2(0.0f, h), inv_size);
+        float cy_m = EvalPatchSAD17(pos_lvl, best_v - float2(0.0f, h), inv_size);
+        float cy_p = EvalPatchSAD17(pos_lvl, best_v + float2(0.0f, h), inv_size);
         float dy_den = 2.0f * (cy_m - 2.0f * best_sad + cy_p);
         float dy_sub = (dy_den > 1e-5f) ? clamp((cy_m - cy_p) / dy_den, -1.0f, 1.0f) * h : 0.0f;
 
@@ -343,7 +322,8 @@ void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
     const float smooth_reg = 0.0010f;
 
     float2 best_v = cands[0];
-    float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+    float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);  // without the penalties
+    float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     [unroll]
     for (int i = 1; i < 6; ++i)
@@ -357,12 +337,14 @@ void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
         }
         if (!dup)
         {
-            float c = EvalPatchSAD3x3(pos_lvl, cands[i], inv_size)
+            float sad = EvalPatchSAD3x3(pos_lvl, cands[i], inv_size);
+            float c = sad
                     + mag_reg * length(cands[i])
                     + smooth_reg * length(cands[i] - pred_center);
             if (c < best_cost)
             {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cands[i];
             }
         }
@@ -378,12 +360,14 @@ void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
             if (dx == 0 && dy == 0)
                 continue;
             float2 cand = search_center + float2(float(dx), float(dy));
-            float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size)
+            float sad = EvalPatchSAD3x3(pos_lvl, cand, inv_size);
+            float c = sad
                     + mag_reg * length(cand)
                     + smooth_reg * length(cand - search_center);
             if (c < best_cost)
             {
                 best_cost = c;
+                best_sad = sad;
                 best_v = cand;
             }
         }
@@ -391,7 +375,6 @@ void CSFlowLevelBalanced(uint3 dtid : SV_DispatchThreadID)
 
     // Unbiased half-texel 4-point diamond refinement
     float2 half_center = best_v;
-    float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
     static const float2 kHalfDiamond[4] = {
         float2( 0.5f,  0.0f), float2(-0.5f,  0.0f),
         float2( 0.0f,  0.5f), float2( 0.0f, -0.5f)
