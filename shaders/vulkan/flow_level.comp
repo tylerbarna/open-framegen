@@ -186,10 +186,17 @@ void main() {
         }
     }
 
+    // A near-perfect match can't be improved: open sky, or a scene that stands still. 0.08 is the sum over all 17 points.
+    if (params.pyramid_level == 1u && best_sad < 0.08) {
+        imageStore(OutFlowTex, ivec2(dtid), vec4(best_v * level_scale, 0.0, 1.0));
+        return;
+    }
+
     vec2 search_center = best_v;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0)
+            // The finest level skips the diagonals: the steps below make up for nearly all of it.
+            if ((dx == 0 && dy == 0) || (params.pyramid_level == 1u && dx != 0 && dy != 0))
                 continue;
             vec2 cand = search_center + vec2(float(dx), float(dy));
             float sad = EvalPatchSAD17(pos_lvl, cand, inv_size);
@@ -220,21 +227,7 @@ void main() {
     }
 
     if (params.pyramid_level == 1u) {
-        vec2 qtr_center = best_v;
-        const vec2 kQtrDiamond[4] = vec2[4](
-            vec2( 0.25,  0.0), vec2(-0.25,  0.0),
-            vec2( 0.0,  0.25), vec2( 0.0, -0.25)
-        );
-        for (int q = 0; q < 4; ++q) {
-            vec2 cand = qtr_center + kQtrDiamond[q];
-            float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
-            if (c < best_sad) {
-                best_sad = c;
-                best_v = cand;
-            }
-        }
-
-        const float h = 0.125;
+        const float h = 0.25;
         float cx_m = EvalPatchSAD17(pos_lvl, best_v - vec2(h, 0.0), inv_size);
         float cx_p = EvalPatchSAD17(pos_lvl, best_v + vec2(h, 0.0), inv_size);
         float dx_den = 2.0 * (cx_m - 2.0 * best_sad + cx_p);

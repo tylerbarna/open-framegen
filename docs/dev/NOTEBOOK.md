@@ -197,3 +197,16 @@ Warp pass at 1440p, three game scenes, RTX 2080, ms per generated frame.
 - Dropping the vector choice altogether: 0.285, only 0.02 dB on clips, but up to 0.4 dB at object edges. Kept.
 - **`--eval-step N`** keeps every Nth recorded frame and rebuilds all between. The usual test only sees the exact midpoint; step 3 sees 1/3 and 2/3.
 - It caught one thing at once. Sharp sampling only for the frame with at least 35% weight saves 0.03, looks identical at the midpoint, and gains 0.007 dB at 1/3 and 2/3, but sharpness falls from 0.989 to 0.974. Not taken.
+
+### 2026-12-24: cheaper shader motion search
+
+Flow pass at 1440p, three game scenes, RTX 2080, ms.
+
+- **Quality 0.794 -> 0.552.** At the finest level: 4 instead of 8 directions in the whole-texel search, no quarter-texel step (the parabola now spans 0.25 texel instead of 0.125), and an early stop where a candidate already matches almost perfectly.
+- **Balanced 0.474 -> 0.404** with 4 directions. **Performance 0.207 -> 0.189**, same picture: only the 8x8 work groups, which give all modes 3-9%.
+- 11 clips (whole frame / HUD dB): Quality 27.184 / 27.838 -> 27.170 / 27.835, Balanced 27.139 / 27.802 -> 27.136 / 27.803. With `--eval-step 3`, so 1.5 times the motion, both lose 0.01 on 7 clips: the narrower search does not break down there.
+- Synthetic scenes, Quality: mean -0.07 dB, worst -0.20. Object edges no worse.
+- **Cost to the game, old and new alternating, 3 pairs on one scene:** Quality 3.00 -> 2.70, better in every pair. Balanced 2.68 -> 2.67: no change we can measure, though its pass is 0.07 ms faster.
+- One at a time (time / 7 clips): 4 directions -0.09 ms / -0.008 dB, no quarter step -0.09 / -0.002, early stop -0.05 / 0.000. Not taken: 9 points instead of 17 in the rough stages, another 0.05-0.1 ms, but one scene lost 0.5 dB and another gained 0.9.
+- Quality is now only 0.03 dB ahead of Balanced on the clips and about level on the scenes, for 0.15 ms more. Worth asking whether both are needed.
+- `test_diagnostics_and_viewport`: 3 of 41 full runs so far, again with too few captured frames and the display asleep.
