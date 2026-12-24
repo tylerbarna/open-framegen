@@ -21,6 +21,8 @@ public:
     static double effective_target_fps(const TargetRateConfig& cfg, double input_fps);
 
     void reset();
+    // The target moved to a display with another refresh rate, or its mode changed.
+    void set_display_max_hz(double hz);
     // Call once per input frame. Persistent overload pauses synthesis for a few frames.
     void report_gpu_overload(bool overloaded);
     // Hand back scheduled outputs that will not be presented, starting at deadline_us, so the next

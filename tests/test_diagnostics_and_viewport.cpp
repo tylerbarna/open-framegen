@@ -317,7 +317,15 @@ int main(int argc, char** argv) {
         ctrl.set_shader_params(tuned);
 
         const auto stats = ofg::run_live_session(lopts, &ctrl);
+
+        // A driver reset must rebuild the session on the same window and keep presenting.
+        lopts.max_seconds = 2.6;
+        lopts.simulate_device_loss_after_s = 0.6;
+        const auto recovered = ofg::run_live_session(lopts, &ctrl);
         vp.stop();
+        ASSERT_TRUE(recovered.device_recoveries == 1, "session rebuilt once after device loss");
+        ASSERT_TRUE(recovered.exit_reason == "max_seconds_elapsed", "recovered session ran to its time limit");
+        ASSERT_TRUE(recovered.presented_frames > stats.presented_frames, "recovered session kept presenting");
 
         ASSERT_TRUE(stats.active_capture == "WGC", "live TestViewport uses WGC capture");
         ASSERT_TRUE(stats.captured_frames >= 15, "live TestViewport captured >= 15 frames");

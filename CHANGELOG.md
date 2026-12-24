@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Generated phases follow a smoothed source timeline instead of raw arrival times, cutting simulated judder by about 70%.
   - One late cycle no longer pauses frame generation for four input frames; only repeated lateness does.
 - **Overlay (`src/overlay/overlay_window.cpp`):** A frame abandoned after waiting for a swapchain slot keeps that slot, so the next wait cannot block for its full 100 ms timeout.
+- **Graphics driver resets (`src/app/live_session.cpp`):** The session rebuilds itself on the same window, up to three times, instead of stopping.
+- **Display changes:** Moving the game to a monitor with another refresh rate, or changing the display mode, now updates the target rate and VRR limit within about a second. Previously the rate was read once at start.
 - **Clear errors for unsupported GPUs:** Vulkan enables and checks for `shaderStorageImageExtendedFormats`; Metal checks that kernels accept `16x16` threadgroups.
 
 ### Changed
@@ -25,8 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - CTest tests time out after 120 seconds.
 
 ### Added
-- `ofg-test-target --lifecycle`, which moves, resizes, minimizes, hides and freezes the test window.
-- Session statistics for achieved output FPS, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
+- `ofg-test-target --lifecycle`, which moves (to a second monitor if there is one), resizes, minimizes, hides, freezes and unfocuses the test window.
+- Session statistics for achieved output FPS, pauses, display rate, driver-reset recoveries, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
 - `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
 - `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.
 - Deterministic pacing simulation (`tests/pacer_sim.h`) covering 30-120 FPS sources on 120/144 Hz displays.

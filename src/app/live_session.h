@@ -29,6 +29,8 @@ struct LiveSessionOptions {
     bool install_console_handler = true;
     bool register_panic_hotkey = true;
     double max_seconds = 0.0;
+    // Test hook: treat the graphics device as lost this many seconds into the first attempt (0 = off).
+    double simulate_device_loss_after_s = 0.0;
 };
 
 struct LiveSessionStats {
@@ -41,7 +43,16 @@ struct LiveSessionStats {
     // Present-to-present gaps longer than 2.5 output periods.
     uint64_t hitches = 0;
     double max_present_gap_ms = 0.0;
-    // Presents per second of un-paused session time; compare with effective_target_hz.
+    // Times output paused because the target was minimized, hidden, or not in the foreground.
+    uint64_t pauses = 0;
+    // Refresh rate of the target's display when the session ended.
+    double display_hz = 0.0;
+    // Times the session was rebuilt after a graphics driver reset.
+    uint64_t device_recoveries = 0;
+    // Present-to-present intervals measured, and their total length. Pauses and resizes are left out.
+    uint64_t timed_presents = 0;
+    double presenting_ms = 0.0;
+    // Presents per second over that time; compare with effective_target_hz.
     double achieved_output_fps = 0.0;
     double p50_present_dt_ms = 0.0;
     double p95_present_dt_ms = 0.0;
@@ -158,8 +169,6 @@ public:
     std::atomic<bool> no_foreground_gate{false};
 
 private:
-    friend LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller);
-
     mutable std::mutex mu_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> shader_params_dirty_{false};
@@ -170,6 +179,7 @@ private:
     std::string active_quality_;
 };
 
+// Runs until stopped. If the graphics driver resets, rebuilds the session on the same window.
 LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller = nullptr);
 
 } // namespace ofg

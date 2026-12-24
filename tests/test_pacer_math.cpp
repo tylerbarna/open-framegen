@@ -298,6 +298,27 @@ int main() {
         }
     }
 
+    // Moving to a slower display must change the automatic target within the next input window.
+    {
+        ofg::TargetRateConfig rate{};
+        rate.auto_display_hz = true;
+        rate.display_max_hz = 144.0;
+        ofg::FramePacer moved(rate);
+        uint64_t t = 1000000;
+        size_t before = 0;
+        size_t after = 0;
+        for (int i = 0; i < 120; ++i, t += 33333) {
+            if (i == 60) moved.set_display_max_hz(60.0);
+            const size_t n = moved.on_input_frame(t).size();
+            if (i >= 30 && i < 60) before += n;
+            if (i >= 90) after += n;
+        }
+        if (before < 140 || before > 148 || after < 58 || after > 62) {
+            std::cerr << "Display change: outputs per second " << before << " -> " << after << "\n";
+            return 1;
+        }
+    }
+
     std::cout << "test_pacer_math passed (120/144/165/240 Hz causal pacing, VRR clamp, stall/overload guard, 2x hysteresis, variable-FPS 2x)\n";
     return 0;
 }

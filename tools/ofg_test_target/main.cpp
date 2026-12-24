@@ -69,13 +69,15 @@ public:
         if (phase != last_phase_) {
             last_phase_ = phase;
             switch (phase) {
-            case 1: place(x_ + 80, y_ + 40, w_, h_); break;
+            case 0: focus_self(); break;
+            case 1: move_to_other_monitor(); break;
             case 2: place(x_, y_, w_ * 3 / 4, h_ * 3 / 4); break;
             case 5: place(x_, y_, w_, h_); break;
             case 6: ShowWindow(hwnd_, SW_SHOWMINNOACTIVE); break;
             case 7: ShowWindow(hwnd_, SW_SHOWNOACTIVATE); break;
             case 8: ShowWindow(hwnd_, SW_HIDE); break;
-            case 9: ShowWindow(hwnd_, SW_SHOWNOACTIVATE); break;
+            case 9: ShowWindow(hwnd_, SW_SHOWNOACTIVATE); focus_self(); break;
+            case 11: focus_other(); break;
             default: break;
             }
         }
@@ -83,13 +85,45 @@ public:
     }
 
 private:
+    void focus_self() {
+        if (other_) {
+            DestroyWindow(other_);
+            other_ = nullptr;
+        }
+        SetForegroundWindow(hwnd_);
+    }
+
+    void focus_other() {
+        other_ = CreateWindowExW(0, L"STATIC", L"ofg-test-other", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 x_ + 40, y_ + 40, 240, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (other_) SetForegroundWindow(other_);
+    }
+
+    void move_to_other_monitor() {
+        struct Search { HMONITOR current; RECT found; bool ok; } search{
+            MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), {}, false};
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+            auto* s = reinterpret_cast<Search*>(lp);
+            if (mon == s->current) return TRUE;
+            s->found = *rc;
+            s->ok = true;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&search));
+        if (search.ok) {
+            place(search.found.left + 40, search.found.top + 40, w_, h_);
+        } else {
+            place(x_ + 80, y_ + 40, w_, h_);
+        }
+    }
+
     void place(int x, int y, int w, int h) {
         SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     HWND hwnd_;
     int x_, y_, w_, h_;
-    int last_phase_ = 0;
+    int last_phase_ = -1;
+    HWND other_ = nullptr;
 };
 
 LRESULT CALLBACK target_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

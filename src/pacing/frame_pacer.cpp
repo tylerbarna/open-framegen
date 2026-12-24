@@ -35,6 +35,13 @@ void FramePacer::reset() {
     anchor_valid_ = false;
 }
 
+void FramePacer::set_display_max_hz(double hz) {
+    if (hz > 0.0 && hz != cfg_.display_max_hz) {
+        cfg_.display_max_hz = hz;
+        clock_initialized_ = false;
+    }
+}
+
 void FramePacer::report_gpu_overload(bool overloaded) {
     if (!overloaded) {
         overload_strikes_ -= std::min<uint32_t>(overload_strikes_, 1u);

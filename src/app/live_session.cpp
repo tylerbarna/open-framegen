@@ -128,9 +128,13 @@ void CALLBACK live_win_event_proc(
     }
 }
 
-} // namespace
+double average_fps(const LiveSessionStats& s) {
+    return s.presenting_ms > 0.0 ? 1000.0 * static_cast<double>(s.timed_presents) / s.presenting_ms : 0.0;
+}
 
-LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
+constexpr const char* kExitDeviceLost = "dxgi_device_lost";
+
+LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionController* controller) {
     if (!opts.target_hwnd || !IsWindow(opts.target_hwnd)) {
         throw std::runtime_error("Target HWND is invalid or closed");
     }
@@ -153,9 +157,11 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     }
 
     AppConfig cfg = opts.app_cfg;
-    if (cfg.rate.display_max_hz <= 0.0) {
+    const bool follow_display_hz = cfg.rate.display_max_hz <= 0.0;
+    if (follow_display_hz) {
         cfg.rate.display_max_hz = query_window_display_hz(opts.target_hwnd);
     }
+    std::atomic<double> current_display_hz{cfg.rate.display_max_hz};
 
     QpcClock clock;
     D3D11Context d3d(cfg.force_warp, cfg.adapter_index, cfg.adapter_filter);
@@ -252,7 +258,6 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     present_dts_ms.reserve(kMaxMetricSamples);
     analysis_times_ms.reserve(kMaxMetricSamples);
     warp_times_ms.reserve(kMaxMetricSamples);
-    double presenting_ms = 0.0;
     size_t present_dt_cursor = 0;
     size_t analysis_cursor = 0;
     size_t warp_cursor = 0;
@@ -416,6 +421,11 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                 }
 
                 const uint64_t arrival_us = (frame_arrival_qpc_us != 0) ? frame_arrival_qpc_us : clock.now_us();
+                const double display_hz = current_display_hz.load();
+                if (display_hz != cfg.rate.display_max_hz) {
+                    cfg.rate.display_max_hz = display_hz;
+                    pacer.set_display_max_hz(display_hz);
+                }
                 auto jobs = pacer.on_input_frame(arrival_us, frame_system_rel_us);
                 if (controller) {
                     controller->estimated_input_fps.store(pacer.estimated_input_fps());
@@ -546,8 +556,12 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                     }
 
                     HRESULT hr = overlay.present(out_tex.Get(), d3d.context(), false);
+                    if (opts.simulate_device_loss_after_s > 0.0 &&
+                        static_cast<double>(clock.now_us() - start_us) > opts.simulate_device_loss_after_s * 1000000.0) {
+                        hr = DXGI_ERROR_DEVICE_REMOVED;
+                    }
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-                        set_exit_reason("dxgi_device_lost");
+                        set_exit_reason(kExitDeviceLost);
                         stop_requested.store(true);
                         SetEvent(stop_event);
                         PostThreadMessageW(main_tid, WM_QUIT, 0, 0);
@@ -568,7 +582,8 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
                         double dt_ms = static_cast<double>(present_now - prev_present_us) / 1000.0;
                         last_present_dt_ms = dt_ms;
                         push_metric(present_dts_ms, present_dt_cursor, dt_ms);
-                        presenting_ms += dt_ms;
+                        stats.presenting_ms += dt_ms;
+                        ++stats.timed_presents;
                         stats.max_present_gap_ms = std::max(stats.max_present_gap_ms, dt_ms);
                         if (dt_ms * 1000.0 > 2.5 * t_out_us) {
                             ++stats.hitches;
@@ -633,6 +648,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
         if (should_active != capture_active.load()) {
             pause_epoch.fetch_add(1);
+            if (!should_active) ++stats.pauses;
             capture_active.store(should_active);
             overlay.set_visible(should_active);
             if (controller) controller->overlay_paused.store(!should_active);
@@ -671,6 +687,7 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
         target_pid, 0, WINEVENT_OUTOFCONTEXT | same_proc_flag);
 
     const UINT_PTR timer_id = SetTimer(nullptr, 1, 100, nullptr);
+    uint32_t timer_ticks = 0;
     MSG msg{};
     while (!stop_requested.load()) {
         BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
@@ -684,6 +701,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
             break;
         }
         if (msg.message == WM_TIMER && msg.wParam == timer_id) {
+            if (follow_display_hz && capture_active.load() && ++timer_ticks % 10 == 0) {
+                current_display_hz.store(query_window_display_hz(opts.target_hwnd));
+            }
             if (controller && controller->stop_requested()) {
                 set_exit_reason("stopped_by_user");
                 stop_requested.store(true);
@@ -745,10 +765,9 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
 
     stats.active_backend = backend_label(interp.active_backend());
     stats.active_quality = quality_label(interp.active_quality());
+    stats.display_hz = current_display_hz.load();
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());
-    if (presenting_ms > 0.0) {
-        stats.achieved_output_fps = 1000.0 * static_cast<double>(stats.presented_frames) / presenting_ms;
-    }
+    stats.achieved_output_fps = average_fps(stats);
     stats.p50_present_dt_ms = percentile(present_dts_ms, 0.50);
     stats.p95_present_dt_ms = percentile(present_dts_ms, 0.95);
     stats.median_analysis_ms = percentile(analysis_times_ms, 0.50);
@@ -756,8 +775,79 @@ LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionCon
     {
         std::lock_guard<std::mutex> lk(exit_mu);
         stats.exit_reason = exit_reason;
+        // A reset often surfaces as a failed resource call before Present reports it.
+        if (exit_reason.rfind("render_error", 0) == 0 && FAILED(d3d.device()->GetDeviceRemovedReason())) {
+            stats.exit_reason = kExitDeviceLost;
+        }
     }
     return stats;
+}
+
+// Adds an earlier attempt's counters to the latest one. Percentiles and names stay those of the latest.
+void add_earlier_attempt(LiveSessionStats& total, const LiveSessionStats& earlier) {
+    total.captured_frames += earlier.captured_frames;
+    total.presented_frames += earlier.presented_frames;
+    total.synthesized_frames += earlier.synthesized_frames;
+    total.dropped_frames += earlier.dropped_frames;
+    total.latency_timeouts += earlier.latency_timeouts;
+    total.hitches += earlier.hitches;
+    total.pauses += earlier.pauses;
+    total.max_present_gap_ms = std::max(total.max_present_gap_ms, earlier.max_present_gap_ms);
+    total.timed_presents += earlier.timed_presents;
+    total.presenting_ms += earlier.presenting_ms;
+    total.achieved_output_fps = average_fps(total);
+}
+
+} // namespace
+
+LiveSessionStats run_live_session(const LiveSessionOptions& opts, LiveSessionController* controller) {
+    // A driver that keeps resetting is not something to fight: give up after a few tries in one session.
+    constexpr uint64_t kMaxRecoveries = 3;
+    const auto started = std::chrono::steady_clock::now();
+    LiveSessionOptions attempt = opts;
+    LiveSessionStats earlier{};
+    uint64_t recoveries = 0;
+
+    while (true) {
+        LiveSessionStats stats{};
+        try {
+            stats = run_session_once(attempt, controller);
+        } catch (...) {
+            // The driver may still be coming back when a rebuild starts. The first attempt's errors are real.
+            if (recoveries == 0) {
+                throw;
+            }
+            stats.exit_reason = kExitDeviceLost;
+        }
+        add_earlier_attempt(stats, earlier);
+        stats.device_recoveries = recoveries;
+
+        const bool stop = controller && controller->stop_requested();
+        if (stats.exit_reason != kExitDeviceLost || stop || recoveries >= kMaxRecoveries) {
+            return stats;
+        }
+        ++recoveries;
+        earlier = stats;
+        attempt.simulate_device_loss_after_s = 0.0;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // Session teardown can post WM_QUIT more than once; a leftover would end the next attempt at once.
+        MSG leftover{};
+        while (PeekMessageW(&leftover, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+        }
+
+        if (!IsWindow(opts.target_hwnd)) {
+            stats.exit_reason = "target_window_closed";
+            return stats;
+        }
+        if (opts.max_seconds > 0.0) {
+            const double used = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (used >= opts.max_seconds) {
+                stats.exit_reason = "max_seconds_elapsed";
+                return stats;
+            }
+            attempt.max_seconds = opts.max_seconds - used;
+        }
+    }
 }
 
 } // namespace ofg
