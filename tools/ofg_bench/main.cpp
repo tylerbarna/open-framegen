@@ -5,10 +5,15 @@
 #include "gpu/frame_interpolator.h"
 #include "pacing/frame_pacer.h"
 
+#include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +22,7 @@
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -214,6 +220,81 @@ std::vector<uint8_t> make_synthetic_frame(uint32_t w, uint32_t h, float shift_x,
     return buf;
 }
 
+// Stands in for a game that is limited by the GPU: draws the same heavy frame as fast as it can, on its own device.
+class GameLoad {
+public:
+    GameLoad(bool warp, int adapter_index, const std::string& adapter_filter) : ctx_(warp, adapter_index, adapter_filter) {
+        static const char kShader[] =
+            "Texture2D<float4> Src : register(t0); RWTexture2D<unorm float4> Dst : register(u0);\n"
+            "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+            "  float4 c = 0; uint2 p = id.xy;\n"
+            "  [loop] for (int i = 0; i < 24; ++i) { c = c * 0.9 + Src.Load(int3(p, 0)); p = (p * 5 + uint2(c.xy * 7) + 11) & 2047; }\n"
+            "  Dst[id.xy] = frac(c); }\n";
+        Microsoft::WRL::ComPtr<ID3DBlob> code, errors;
+        ofg::throw_if_failed(
+            D3DCompile(kShader, sizeof(kShader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors),
+            "D3DCompile(GameLoad) failed");
+        auto* dev = ctx_.device();
+        ofg::throw_if_failed(
+            dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader_), "CreateComputeShader(GameLoad) failed");
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = 2048;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        for (int k = 0; k < 2; ++k) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            ofg::throw_if_failed(dev->CreateTexture2D(&td, nullptr, &tex), "CreateTexture2D(GameLoad) failed");
+            ofg::throw_if_failed(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv_[k]), "CreateSRV(GameLoad) failed");
+            ofg::throw_if_failed(dev->CreateUnorderedAccessView(tex.Get(), nullptr, &uav_[k]), "CreateUAV(GameLoad) failed");
+        }
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        for (auto& q : done_) {
+            ofg::throw_if_failed(dev->CreateQuery(&qd, &q), "CreateQuery(GameLoad) failed");
+        }
+        thread_ = std::thread([this] { run(); });
+    }
+    ~GameLoad() {
+        stop_.store(true);
+        thread_.join();
+    }
+    uint64_t frames() const { return frames_.load(); }
+
+private:
+    void run() {
+        auto* dc = ctx_.context();
+        dc->CSSetShader(shader_.Get(), nullptr, 0);
+        for (uint64_t n = 0; !stop_.load(); ++n) {
+            // Short frames, so that counting them resolves small slowdowns, and enough of them queued to leave no gaps.
+            ID3D11Query* q = done_[n % kQueued].Get();
+            if (n >= kQueued) {
+                while (!stop_.load() && dc->GetData(q, nullptr, 0, 0) == S_FALSE) {
+                    std::this_thread::yield();
+                }
+                frames_.fetch_add(1);
+            }
+            ID3D11ShaderResourceView* no_srv = nullptr;
+            dc->CSSetShaderResources(0, 1, &no_srv);
+            dc->CSSetUnorderedAccessViews(0, 1, uav_[n % 2].GetAddressOf(), nullptr);
+            dc->CSSetShaderResources(0, 1, srv_[1 - n % 2].GetAddressOf());
+            dc->Dispatch(256, 256, 1);
+            dc->End(q);
+            dc->Flush();
+        }
+    }
+
+    static constexpr uint64_t kQueued = 10;
+    ofg::D3D11Context ctx_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav_[2];
+    Microsoft::WRL::ComPtr<ID3D11Query> done_[kQueued];
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> frames_{0};
+    std::thread thread_;
+};
+
 double median(std::vector<double> vals) {
     if (vals.empty()) return 0.0;
     std::sort(vals.begin(), vals.end());
@@ -409,6 +490,7 @@ int wmain(int argc, wchar_t** argv) {
     bool save_frames = false;
     // Extra work between timed cycles. Without it the GPU idles, drops its clocks and every pass reads slow.
     int gpu_stress = 6;
+    bool game_load = false;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -416,7 +498,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cout
                 << "ofg-bench v" << OFG_VERSION_STRING << " - Offline frame-generation GPU pass profiler & sequence evaluator\n"
                 << "Usage:\n"
-                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 6 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --timing-frames <dir> --adapter auto|idx|name --warp]\n"
+                << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 6 --game-load --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --timing-frames <dir> --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
@@ -449,6 +531,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--eval-mode" && i + 1 < argc) eval_mode = wide_to_utf8(argv[++i]);
         else if (arg == L"--save-diag-every" && i + 1 < argc) save_diag_every = std::max(1, std::stoi(argv[++i]));
         else if (arg == L"--save-frames") save_frames = true;
+        else if (arg == L"--game-load") game_load = true;
         else if (arg == L"--gpu-stress" && i + 1 < argc) gpu_stress = std::max(0, std::stoi(argv[++i]));
         else if (arg == L"--warp") force_warp = true;
         else if (arg == L"--backend" && i + 1 < argc) {
@@ -960,8 +1043,11 @@ int wmain(int argc, wchar_t** argv) {
                 return 1;
             }
             std::sort(files.begin(), files.end());
-            for (size_t k = 0; k < 3; ++k) {
-                timing_imgs.push_back(load_image_rgba_wic(wic.Get(), files[files.size() / 2 - 1 + k]));
+            // Consecutive frames, so that only one step in twelve jumps back to the start.
+            const size_t count = std::min<size_t>(files.size(), 12);
+            const size_t first = (files.size() - count) / 2;
+            for (size_t k = 0; k < count; ++k) {
+                timing_imgs.push_back(load_image_rgba_wic(wic.Get(), files[first + k]));
                 if (timing_imgs[k].width != timing_imgs[0].width || timing_imgs[k].height != timing_imgs[0].height) {
                     std::cerr << "ofg-bench --timing-frames: frame dimensions differ.\n";
                     return 1;
@@ -981,23 +1067,97 @@ int wmain(int argc, wchar_t** argv) {
                   << input_fps << " -> " << target_fps << " Hz, " << iters << " cycles, backend="
                   << active_name << ", quality=" << qlabel(interp.active_quality()) << ")\n";
 
-        auto tex0 = interp.create_input_texture(width, height);
-        auto tex1 = interp.create_input_texture(width, height);
-        auto tex2 = interp.create_input_texture(width, height);
+        const size_t source_count = timing_imgs.empty() ? 3 : timing_imgs.size();
+        std::vector<Microsoft::WRL::ComPtr<ID3D11Texture2D>> source_tex(source_count);
         auto out_tex = interp.create_output_texture(width, height);
 
-        ID3D11Texture2D* source_tex[3] = {tex0.Get(), tex1.Get(), tex2.Get()};
-        for (int k = 0; k < 3; ++k) {
-            const auto px = timing_imgs.empty() ? make_synthetic_frame(width, height, 6.0f * k, 2.0f * k) : timing_imgs[k].rgba;
-            interp.upload_rgba8(source_tex[k], px, width, height);
+        for (size_t k = 0; k < source_count; ++k) {
+            source_tex[k] = interp.create_input_texture(width, height);
+            const float step = static_cast<float>(k);
+            const auto px = timing_imgs.empty() ? make_synthetic_frame(width, height, 6.0f * step, 2.0f * step)
+                                                : std::move(timing_imgs[k].rgba);
+            interp.upload_rgba8(source_tex[k].Get(), px, width, height);
         }
 
         // Warm up 3 frames
-        interp.push_frame(tex0.Get());
-        interp.push_frame(tex1.Get());
-        interp.push_frame(tex2.Get());
+        for (size_t k = 0; k < 3; ++k) {
+            interp.push_frame(source_tex[k].Get());
+        }
         interp.render_phase(0.5f, out_tex.Get());
         ctx.context()->Flush();
+
+        if (game_load) {
+            // Pass times include waiting for the flow hardware, which leaves the GPU free for the game meanwhile.
+            // So measure what counts: how much a game slows down.
+            using clock = std::chrono::steady_clock;
+            interp.set_profiling_enabled(false);
+            GameLoad game(force_warp, adapter_index, adapter_filter);
+            ofg::TargetRateConfig rcfg{};
+            rcfg.target_fps = target_fps;
+            ofg::FramePacer pacer(rcfg);
+            const auto step = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / input_fps));
+            uint64_t input = 0;
+            // The game keeps the GPU full, so our work has to wait its turn. Time until it is done, from a fence that wakes
+            // this thread: polling a query only noticed at the next 15.6 ms system clock tick.
+            Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+            Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+            ofg::throw_if_failed(ctx.device()->QueryInterface(IID_PPV_ARGS(&device5)), "ID3D11Device5 unavailable");
+            ofg::throw_if_failed(ctx.context()->QueryInterface(IID_PPV_ARGS(&context4)), "ID3D11DeviceContext4 unavailable");
+            ofg::throw_if_failed(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence failed");
+            Microsoft::WRL::Wrappers::Event fence_event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            uint64_t fence_value = 0;
+            std::vector<double> ready_ms;
+            auto game_rate = [&](double seconds, bool generate) {
+                const auto begin = clock::now();
+                const auto end = begin + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(seconds));
+                const uint64_t before = game.frames();
+                for (auto next = begin; next < end; next += step) {
+                    std::this_thread::sleep_until(next);
+                    if (!generate) continue;
+                    const auto submitted = clock::now();
+                    const auto jobs = pacer.on_input_frame(static_cast<uint64_t>(static_cast<double>(input) * 1e6 / input_fps));
+                    interp.push_frame(source_tex[input % source_count].Get());
+                    for (const auto& j : jobs) {
+                        if (!j.is_passthrough_only) interp.render_phase(j.alpha, out_tex.Get());
+                    }
+                    ofg::throw_if_failed(context4->Signal(fence.Get(), ++fence_value), "Signal failed");
+                    ctx.context()->Flush();
+                    ofg::throw_if_failed(fence->SetEventOnCompletion(fence_value, fence_event.Get()), "SetEventOnCompletion failed");
+                    WaitForSingleObject(fence_event.Get(), 1000);
+                    ready_ms.push_back(std::chrono::duration<double, std::milli>(clock::now() - submitted).count());
+                    ++input;
+                }
+                const double elapsed = std::chrono::duration<double>(clock::now() - begin).count();
+                return static_cast<double>(game.frames() - before) / elapsed;
+            };
+            game_rate(3.0, true);  // a cool GPU reads lower
+            ready_ms.clear();
+            // Each window with frame generation is compared with the quiet ones around it, which cancels slow drift.
+            constexpr int kRounds = 10;
+            std::vector<double> alone_fps{game_rate(1.0, false)}, with_fps, cost_ms;
+            for (int round = 0; round < kRounds; ++round) {
+                with_fps.push_back(game_rate(1.0, true));
+                alone_fps.push_back(game_rate(1.0, false));
+                const double quiet = 0.5 * (alone_fps[alone_fps.size() - 2] + alone_fps.back());
+                if (quiet <= 0.0 || with_fps.back() <= 0.0) {
+                    std::cerr << "ofg-bench --game-load: the stand-in game stalled.\n";
+                    return 1;
+                }
+                cost_ms.push_back((1.0 - with_fps.back() / quiet) * 1000.0 / input_fps);
+            }
+            const double mean = std::accumulate(cost_ms.begin(), cost_ms.end(), 0.0) / kRounds;
+            double var = 0.0;
+            for (double c : cost_ms) var += (c - mean) * (c - mean);
+            const double error = std::sqrt(var / (kRounds - 1) / kRounds);
+            std::cout << std::fixed << std::setprecision(2) << "Backend:              " << active_name << "\n"
+                      << "Game load:            " << median(alone_fps) << " fps alone, " << median(with_fps)
+                      << " fps while generating frames\n"
+                      << "Cost to the game:     " << mean << " +/- " << error
+                      << " ms per game frame (scatter within this run; separate runs differ by more)\n"
+                      << "Frames ready after:   " << median(ready_ms) << " ms (P99=" << p99(ready_ms) << " ms)\n";
+            return 0;
+        }
 
         std::unique_ptr<ofg::FrameInterpolator> stress_interp;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> stex0, stex1, stex2;
@@ -1008,9 +1168,9 @@ int wmain(int argc, wchar_t** argv) {
             stex0 = stress_interp->create_input_texture(width, height);
             stex1 = stress_interp->create_input_texture(width, height);
             stex2 = stress_interp->create_input_texture(width, height);
-            ctx.context()->CopyResource(stex0.Get(), tex0.Get());
-            ctx.context()->CopyResource(stex1.Get(), tex1.Get());
-            ctx.context()->CopyResource(stex2.Get(), tex2.Get());
+            ctx.context()->CopyResource(stex0.Get(), source_tex[0].Get());
+            ctx.context()->CopyResource(stex1.Get(), source_tex[1].Get());
+            ctx.context()->CopyResource(stex2.Get(), source_tex[2].Get());
             stress_interp->push_frame(stex0.Get());
             stress_interp->push_frame(stex1.Get());
         }
@@ -1022,7 +1182,6 @@ int wmain(int argc, wchar_t** argv) {
         const uint64_t t_in_us = static_cast<uint64_t>(std::llround(1000000.0 / input_fps));
         std::vector<double> copy_ms, p0_ms, p1_ms, p2_ms, p3_ms, p4_ms, cycle_ms;
 
-        ID3D11Texture2D* inputs[3] = {tex0.Get(), tex1.Get(), tex2.Get()};
         ID3D11Texture2D* stress_inputs[3] = {stex0.Get(), stex1.Get(), stex2.Get()};
         for (int i = 0; i < iters + 2; ++i) {
             if (stress_interp) {
@@ -1033,7 +1192,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             uint64_t arrival = static_cast<uint64_t>(i) * t_in_us;
             auto jobs = pacer.on_input_frame(arrival);
-            interp.push_frame(inputs[i % 3]);
+            interp.push_frame(source_tex[static_cast<size_t>(i) % source_count].Get());
 
             if (i < 2) continue;
 
