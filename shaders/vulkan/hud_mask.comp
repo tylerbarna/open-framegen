@@ -54,6 +54,33 @@ float AxialRidge4(sampler2D tex, ivec2 px) {
     return max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
 }
 
+vec2 LumaGrad(sampler2D tex, ivec2 px) {
+    float yl = Rec709Luma(texelFetch(tex, ClampCoord(px + ivec2(-1,  0), params.full_size), 0).rgb);
+    float yr = Rec709Luma(texelFetch(tex, ClampCoord(px + ivec2( 1,  0), params.full_size), 0).rgb);
+    float yu = Rec709Luma(texelFetch(tex, ClampCoord(px + ivec2( 0, -1), params.full_size), 0).rgb);
+    float yd = Rec709Luma(texelFetch(tex, ClampCoord(px + ivec2( 0,  1), params.full_size), 0).rgb);
+    return vec2(yr - yl, yd - yu);
+}
+
+const float kSeeThroughTolerance = 0.35;  // of the edge's own strength
+const float kSeeThroughMinMotion = 2.0;   // px; slow scenery edges can look fixed
+
+// See-through HUD (outlines, labels, round buttons) changes colour with the scene behind it, but its edges keep their
+// place, direction and strength. Moving scenery does not do that for three frames in a row.
+bool IsSeeThroughHudEdge(ivec2 px) {
+    vec2 g2 = LumaGrad(FCurrTex, px);
+    float len2 = dot(g2, g2);
+    float min_len = 0.5 * params.hud_edge_thresh;
+    if (len2 < min_len * min_len)
+        return false;
+    float max_d2 = kSeeThroughTolerance * kSeeThroughTolerance * len2;
+    vec2 d1 = LumaGrad(FPrev1Tex, px) - g2;
+    if (dot(d1, d1) > max_d2)
+        return false;
+    vec2 d0 = LumaGrad(FPrev2Tex, px) - g2;
+    return dot(d0, d0) <= max_d2;
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
@@ -61,10 +88,15 @@ void main() {
 
     ivec2 px = ivec2(dtid);
     vec3 c2_rgb;
+    bool see_through = false;
     if (!IsTemporallyStatic(px, c2_rgb)) {
-        imageStore(OutHudMask, px, vec4(0.0));
-        return;
+        see_through = params.quality_mode < 2u && IsSeeThroughHudEdge(px);
+        if (!see_through) {
+            imageStore(OutHudMask, px, vec4(0.0));
+            return;
+        }
     }
+    float not_seed = see_through ? 0.0 : 0.5;
 
     float yc  = Rec709Luma(c2_rgb);
     float y00 = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2(-1, -1), params.full_size), 0).rgb);
@@ -86,14 +118,14 @@ void main() {
     );
     float edge = max(sobel, ridge);
 
-    if (edge < params.hud_edge_thresh) {
-        imageStore(OutHudMask, px, vec4(0.5));
+    if (!see_through && edge < params.hud_edge_thresh) {
+        imageStore(OutHudMask, px, vec4(not_seed));
         return;
     }
 
     float prev_edge_min = min(AxialRidge4(FPrev2Tex, px), AxialRidge4(FPrev1Tex, px));
-    if (prev_edge_min < params.hud_edge_thresh * 0.70) {
-        imageStore(OutHudMask, px, vec4(0.5));
+    if (!see_through && prev_edge_min < params.hud_edge_thresh * 0.70) {
+        imageStore(OutHudMask, px, vec4(not_seed));
         return;
     }
 
@@ -120,7 +152,7 @@ void main() {
             if (!is_ridge_h && !is_ridge_v) {
                 vec3 prev_warped = textureLod(FPrev1Tex, (pos - v_loc) * inv_full, 0.0).rgb;
                 if (MaxChannelDiff(c2_rgb, prev_warped) < params.hud_diff_thresh * 2.0) {
-                    imageStore(OutHudMask, px, vec4(0.5));
+                    imageStore(OutHudMask, px, vec4(not_seed));
                     return;
                 }
             }
@@ -140,5 +172,5 @@ void main() {
         max_bg_motion = max(max_bg_motion, length(v));
     }
 
-    imageStore(OutHudMask, px, vec4((max_bg_motion > 0.85) ? 1.0 : 0.5));
+    imageStore(OutHudMask, px, vec4((max_bg_motion > (see_through ? kSeeThroughMinMotion : 0.85)) ? 1.0 : not_seed));
 }

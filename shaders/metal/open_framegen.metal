@@ -771,6 +771,35 @@ inline float AxialRidge4(
     return max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
 }
 
+inline float2 LumaGrad(texture2d<float, access::sample> tex, int2 px, uint2 full_size) {
+    float yl = Rec709Luma(tex.read(ClampCoord(px + int2(-1,  0), full_size)).rgb);
+    float yr = Rec709Luma(tex.read(ClampCoord(px + int2( 1,  0), full_size)).rgb);
+    float yu = Rec709Luma(tex.read(ClampCoord(px + int2( 0, -1), full_size)).rgb);
+    float yd = Rec709Luma(tex.read(ClampCoord(px + int2( 0,  1), full_size)).rgb);
+    return float2(yr - yl, yd - yu);
+}
+
+constant float kSeeThroughTolerance = 0.35f;  // of the edge's own strength
+constant float kSeeThroughMinMotion = 2.0f;   // px; slow scenery edges can look fixed
+
+// See-through HUD (outlines, labels, round buttons) changes colour with the scene behind it, but its edges keep their
+// place, direction and strength. Moving scenery does not do that for three frames in a row.
+inline bool IsSeeThroughHudEdge(
+    texture2d<float, access::sample> FPrev2Tex, texture2d<float, access::sample> FPrev1Tex, texture2d<float, access::sample> FCurrTex,
+    int2 px, uint2 full_size, float hud_edge_thresh) {
+    float2 g2 = LumaGrad(FCurrTex, px, full_size);
+    float len2 = dot(g2, g2);
+    float min_len = 0.5f * hud_edge_thresh;
+    if (len2 < min_len * min_len)
+        return false;
+    float max_d2 = kSeeThroughTolerance * kSeeThroughTolerance * len2;
+    float2 d1 = LumaGrad(FPrev1Tex, px, full_size) - g2;
+    if (dot(d1, d1) > max_d2)
+        return false;
+    float2 d0 = LumaGrad(FPrev2Tex, px, full_size) - g2;
+    return dot(d0, d0) <= max_d2;
+}
+
 kernel void CSHudMask(
     texture2d<float, access::sample> FPrev2Tex [[texture(0)]],
     texture2d<float, access::sample> FPrev1Tex [[texture(1)]],
@@ -785,10 +814,15 @@ kernel void CSHudMask(
 
     int2 px = int2(dtid);
     float3 c2_rgb;
+    bool see_through = false;
     if (!IsTemporallyStatic(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_diff_thresh, c2_rgb)) {
-        OutHudMask.write(float4(0.0f), dtid);
-        return;
+        see_through = params.quality_mode < 2u && IsSeeThroughHudEdge(FPrev2Tex, FPrev1Tex, FCurrTex, px, params.full_size, params.hud_edge_thresh);
+        if (!see_through) {
+            OutHudMask.write(float4(0.0f), dtid);
+            return;
+        }
     }
+    float not_seed = see_through ? 0.0f : 0.5f;
 
     float yc  = Rec709Luma(c2_rgb);
     float y00 = Rec709Luma(FCurrTex.read(ClampCoord(px + int2(-1, -1), params.full_size)).rgb);
@@ -810,14 +844,14 @@ kernel void CSHudMask(
     );
     float edge = max(sobel, ridge);
 
-    if (edge < params.hud_edge_thresh) {
-        OutHudMask.write(float4(0.5f), dtid);
+    if (!see_through && edge < params.hud_edge_thresh) {
+        OutHudMask.write(float4(not_seed), dtid);
         return;
     }
 
     float prev_edge_min = min(AxialRidge4(FPrev2Tex, px, params.full_size), AxialRidge4(FPrev1Tex, px, params.full_size));
-    if (prev_edge_min < params.hud_edge_thresh * 0.70f) {
-        OutHudMask.write(float4(0.5f), dtid);
+    if (!see_through && prev_edge_min < params.hud_edge_thresh * 0.70f) {
+        OutHudMask.write(float4(not_seed), dtid);
         return;
     }
 
@@ -844,7 +878,7 @@ kernel void CSHudMask(
             if (!is_ridge_h && !is_ridge_v) {
                 float3 prev_warped = FPrev1Tex.sample(kLinearClamp, (pos - v_loc) * inv_full, level(0.0f)).rgb;
                 if (MaxChannelDiff(c2_rgb, prev_warped) < params.hud_diff_thresh * 2.0f) {
-                    OutHudMask.write(float4(0.5f), dtid);
+                    OutHudMask.write(float4(not_seed), dtid);
                     return;
                 }
             }
@@ -864,7 +898,7 @@ kernel void CSHudMask(
         max_bg_motion = max(max_bg_motion, length(v));
     }
 
-    OutHudMask.write(float4((max_bg_motion > 0.85f) ? 1.0f : 0.5f), dtid);
+    OutHudMask.write(float4((max_bg_motion > (see_through ? kSeeThroughMinMotion : 0.85f)) ? 1.0f : not_seed), dtid);
 }
 
 inline uint DecodeSeedState(float v) {
@@ -1015,7 +1049,7 @@ kernel void CSWarpComposite(
     texture2d<float, access::sample> CurrTex [[texture(1)]],
     texture2d<float, access::sample> FlowTex [[texture(2)]],
     texture2d<float, access::sample> OccTex [[texture(3)]],
-    texture2d<float, access::read> HudMaskTex [[texture(4)]],
+    texture2d<float, access::sample> HudMaskTex [[texture(4)]],
     texture2d<float, access::write> OutTex [[texture(5)]],
     device const uint* CutFlag [[buffer(0)]],
     constant FrameParams& params [[buffer(1)]],
@@ -1119,6 +1153,14 @@ kernel void CSWarpComposite(
 
         float w0 = in0 ? ((1.0f - params.alpha) * max(conf.x, 0.05f)) : 0.0f;
         float w1 = in1 ? (params.alpha * max(conf.y, 0.05f)) : 0.0f;
+
+        // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
+        float clear0 = 1.0f - HudMaskTex.sample(kLinearClamp, p0 * inv_full, level(0.0f)).r;
+        float clear1 = 1.0f - HudMaskTex.sample(kLinearClamp, p1 * inv_full, level(0.0f)).r;
+        if (in0 && in1 && max(clear0, clear1) > 0.05f) {
+            w0 *= max(clear0, 0.02f);
+            w1 *= max(clear1, 0.02f);
+        }
 
         float3 cd = abs(c0.rgb - c1.rgb);
         float max_cd = max(cd.r, max(cd.g, cd.b));

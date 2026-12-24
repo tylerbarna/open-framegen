@@ -35,6 +35,36 @@ float AxialRidge4(Texture2D<float4> tex, int2 px)
     return max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
 }
 
+float2 LumaGrad(Texture2D<float4> tex, int2 px)
+{
+    float yl = Rec709Luma(tex.Load(int3(ClampCoord(px + int2(-1,  0), full_size), 0)).rgb);
+    float yr = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 1,  0), full_size), 0)).rgb);
+    float yu = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 0, -1), full_size), 0)).rgb);
+    float yd = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 0,  1), full_size), 0)).rgb);
+    return float2(yr - yl, yd - yu);
+}
+
+static const float kSeeThroughTolerance = 0.35f;  // of the edge's own strength
+static const float kSeeThroughMinMotion = 2.0f;   // px; slow scenery edges can look fixed
+
+// See-through HUD (outlines, labels, round buttons) changes colour with the scene behind it, but its edges keep their
+// place, direction and strength. Moving scenery does not do that for three frames in a row.
+bool IsSeeThroughHudEdge(int2 px)
+{
+    float2 g2 = LumaGrad(FCurrTex, px);
+    float len2 = dot(g2, g2);
+    float min_len = 0.5f * hud_edge_thresh;
+    if (len2 < min_len * min_len)
+        return false;
+    float max_d2 = kSeeThroughTolerance * kSeeThroughTolerance * len2;
+    float2 d1 = LumaGrad(FPrev1Tex, px) - g2;
+    [branch]
+    if (dot(d1, d1) > max_d2)
+        return false;
+    float2 d0 = LumaGrad(FPrev2Tex, px) - g2;
+    return dot(d0, d0) <= max_d2;
+}
+
 // Encodes state in OutHudMask (hud_seed_):
 //   0.0 = moving pixel
 //   0.5 = temporally static non-seed pixel
@@ -47,11 +77,19 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
 
     int2 px = int2(dtid.xy);
     float3 c2_rgb;
+    bool see_through = false;
+    [branch]
     if (!IsTemporallyStatic(px, c2_rgb))
     {
-        OutHudMask[dtid.xy] = 0.0f;
-        return;
+        see_through = quality_mode < 2u && IsSeeThroughHudEdge(px);
+        [branch]
+        if (!see_through)
+        {
+            OutHudMask[dtid.xy] = 0.0f;
+            return;
+        }
     }
+    float not_seed = see_through ? 0.0f : 0.5f;
 
     // 3x3 Sobel + 1px ridge contrast on FCurr luma (Sobel alone is blind on 1px lines)
     float yc  = Rec709Luma(c2_rgb);
@@ -74,18 +112,18 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
     );
     float edge = max(sobel, ridge);
 
-    if (edge < hud_edge_thresh)
+    if (!see_through && edge < hud_edge_thresh)
     {
-        OutHudMask[dtid.xy] = 0.5f;
+        OutHudMask[dtid.xy] = not_seed;
         return;
     }
 
     // Require persistent edge contrast across all 3 frames so moving object edges adjacent to
     // momentarily static background pixels cannot trigger HUD seeds.
     float prev_edge_min = min(AxialRidge4(FPrev2Tex, px), AxialRidge4(FPrev1Tex, px));
-    if (prev_edge_min < hud_edge_thresh * 0.70f)
+    if (!see_through && prev_edge_min < hud_edge_thresh * 0.70f)
     {
-        OutHudMask[dtid.xy] = 0.5f;
+        OutHudMask[dtid.xy] = not_seed;
         return;
     }
 
@@ -120,7 +158,7 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
                 float3 prev_warped = FPrev1Tex.SampleLevel(LinearClamp, (pos - v_loc) * inv_full, 0.0f).rgb;
                 if (MaxChannelDiff(c2_rgb, prev_warped) < hud_diff_thresh * 2.0f)
                 {
-                    OutHudMask[dtid.xy] = 0.5f;
+                    OutHudMask[dtid.xy] = not_seed;
                     return;
                 }
             }
@@ -143,7 +181,7 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
         max_bg_motion = max(max_bg_motion, length(v));
     }
 
-    OutHudMask[dtid.xy] = (max_bg_motion > 0.85f) ? 1.0f : 0.5f;
+    OutHudMask[dtid.xy] = (max_bg_motion > (see_through ? kSeeThroughMinMotion : 0.85f)) ? 1.0f : not_seed;
 }
 
 // 20x20 shared tile (16x16 workgroup + 2px halo on each side) holds 2-bit state from HudSeedTex:

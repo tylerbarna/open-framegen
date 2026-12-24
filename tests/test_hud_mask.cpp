@@ -9,6 +9,11 @@
 
 namespace {
 
+bool in_glass_outline(uint32_t x, uint32_t y) {
+    const bool inside = x >= 180 && x <= 270 && y >= 120 && y <= 190;
+    return inside && (x <= 181 || x >= 269 || y <= 121 || y >= 189);
+}
+
 std::vector<uint8_t> make_pan_with_hud(uint32_t w, uint32_t h, float shift_x, float shift_y) {
     std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u);
     for (uint32_t y = 0; y < h; ++y) {
@@ -31,6 +36,12 @@ std::vector<uint8_t> make_pan_with_hud(uint32_t w, uint32_t h, float shift_x, fl
                 buf[idx + 0] = 250;
                 buf[idx + 1] = 250;
                 buf[idx + 2] = 250;
+            }
+
+            // See-through panel outline: half white, half whatever scrolls past behind it.
+            const bool on_glass = in_glass_outline(x, y);
+            if (on_glass) {
+                for (int c = 0; c < 3; ++c) buf[idx + c] = static_cast<uint8_t>((buf[idx + c] + 255) / 2);
             }
         }
     }
@@ -95,6 +106,26 @@ int main(int argc, char** argv) {
 
     if (psnr < 45.0 || max_err > 2) {
         std::cerr << "FAIL: Static HUD smeared across fast panning background\n";
+        return 1;
+    }
+
+    // The outline must stay where it is: brighter than the scenery on both sides of it.
+    int glass_total = 0;
+    int glass_kept = 0;
+    auto luma = [&](uint32_t x, uint32_t y) {
+        const size_t i = (static_cast<size_t>(y) * W + x) * 4u;
+        return 0.2126 * out_px[i] + 0.7152 * out_px[i + 1] + 0.0722 * out_px[i + 2];
+    };
+    for (uint32_t y = 126; y <= 184; ++y) {
+        for (uint32_t x : {180u, 181u, 269u, 270u}) {
+            ++glass_total;
+            if (luma(x, y) > 0.5 * (luma(x < 200 ? 177 : 266, y) + luma(x < 200 ? 184 : 273, y)) + 40.0) ++glass_kept;
+        }
+    }
+    const double kept_pct = 100.0 * glass_kept / glass_total;
+    std::cout << "See-through outline kept: " << kept_pct << "%\n";
+    if (kept_pct < 90.0) {
+        std::cerr << "FAIL: See-through HUD outline was dragged along with the background\n";
         return 1;
     }
 

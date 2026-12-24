@@ -181,6 +181,14 @@ void main() {
         float w0 = in0 ? ((1.0 - params.alpha) * max(conf.x, 0.05)) : 0.0;
         float w1 = in1 ? (params.alpha * max(conf.y, 0.05)) : 0.0;
 
+        // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
+        float clear0 = 1.0 - textureLod(HudMaskTex, p0 * inv_full, 0.0).r;
+        float clear1 = 1.0 - textureLod(HudMaskTex, p1 * inv_full, 0.0).r;
+        if (in0 && in1 && max(clear0, clear1) > 0.05) {
+            w0 *= max(clear0, 0.02);
+            w1 *= max(clear1, 0.02);
+        }
+
         vec3 cd = abs(c0.rgb - c1.rgb);
         float max_cd = max(cd.r, max(cd.g, cd.b));
         float ambig = clamp((min(conf.x, conf.y) - 0.25) / 0.50, 0.0, 1.0);
