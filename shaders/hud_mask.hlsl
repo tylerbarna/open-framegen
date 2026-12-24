@@ -109,21 +109,20 @@ bool UpdateEdgeMemory(int2 px)
 //   0.0 = moving pixel
 //   0.5 = temporally static non-seed pixel
 //   1.0 = static HUD edge seed
-[numthreads(16, 16, 1)]
-void CSHudMask(uint3 dtid : SV_DispatchThreadID)
+void WriteSeed(uint3 dtid, const bool find_edges)
 {
-    if (dtid.x >= full_size.x || dtid.y >= full_size.y)
-        return;
-
     int2 px = int2(dtid.xy);
     float3 c2_rgb;
     bool see_through = false;
     bool only_remembered = false;
-    bool remembered = quality_mode < 2u && UpdateEdgeMemory(px);
+    bool remembered = false;
+    if (find_edges)
+        remembered = UpdateEdgeMemory(px);
     [branch]
     if (!IsTemporallyStatic(px, c2_rgb))
     {
-        see_through = quality_mode < 2u && IsSeeThroughHudEdge(px);
+        if (find_edges)
+            see_through = IsSeeThroughHudEdge(px);
         only_remembered = remembered && !see_through;
         see_through = see_through || remembered;
         [branch]
@@ -242,9 +241,25 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
     OutHudMask[dtid.xy] = (max_bg_motion > (see_through ? kSeeThroughMinMotion : 0.85f)) ? 1.0f : not_seed;
 }
 
+[numthreads(16, 16, 1)]
+void CSHudMask(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= full_size.x || dtid.y >= full_size.y)
+        return;
+
+    // Compiled as two separate copies. HLSL runs both sides of &&, so "quality_mode < 2u && UpdateEdgeMemory(px)" still
+    // costs Performance the work, and branching inside one copy makes the other presets slower.
+    [branch]
+    if (quality_mode < 2u)
+        WriteSeed(dtid, true);
+    else
+        WriteSeed(dtid, false);
+}
+
 // 20x20 shared tile (16x16 workgroup + 2px halo on each side) holds 2-bit state from HudSeedTex:
 //   0 = moving, 1 = static non-seed, 2 = HUD seed
 groupshared uint s_tile[20][20];
+groupshared uint s_any_seed;
 
 uint DecodeSeedState(float v)
 {
@@ -257,6 +272,9 @@ void CSHudDilate(
     uint3 gtid : SV_GroupThreadID,
     uint3 gid  : SV_GroupID)
 {
+    if (all(gtid == 0u))
+        s_any_seed = 0u;
+    GroupMemoryBarrierWithGroupSync();
     int2 group_origin = int2(gid.xy) * 16 - int2(2, 2);
     uint flat_id = gtid.y * 16u + gtid.x;
 
@@ -270,13 +288,24 @@ void CSHudDilate(
             uint ty = idx / 20u;
             uint tx = idx - ty * 20u;
             int2 p = ClampCoord(group_origin + int2(int(tx), int(ty)), full_size);
-            s_tile[ty][tx] = DecodeSeedState(HudSeedTex.Load(int3(p, 0)));
+            uint st = DecodeSeedState(HudSeedTex.Load(int3(p, 0)));
+            s_tile[ty][tx] = st;
+            if (st == 2u)
+                InterlockedOr(s_any_seed, 1u);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (dtid.x >= full_size.x || dtid.y >= full_size.y)
         return;
+
+    // Without a seed in the tile nothing below can set the mask. That is most of the screen.
+    [branch]
+    if (s_any_seed == 0u)
+    {
+        OutHudMask[dtid.xy] = 0.0f;
+        return;
+    }
 
     uint cx = gtid.x + 2u;
     uint cy = gtid.y + 2u;
