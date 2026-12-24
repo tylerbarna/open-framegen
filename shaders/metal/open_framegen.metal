@@ -1049,25 +1049,19 @@ inline float EvalFlowCandErr(
     float2 p1 = pos + (1.0f - alpha) * v;
     bool oob0 = (p0.x < 0.5f || p0.y < 0.5f || p0.x > fsize.x - 0.5f || p0.y > fsize.y - 0.5f);
     bool oob1 = (p1.x < 0.5f || p1.y < 0.5f || p1.x > fsize.x - 0.5f || p1.y > fsize.y - 0.5f);
-    const float2 kCross[5] = {
-        float2( 0.0f,  0.0f),
-        float2( 1.5f,  0.0f), float2(-1.5f,  0.0f),
-        float2( 0.0f,  1.5f), float2( 0.0f, -1.5f)
+    const float2 kCross[3] = {
+        float2( 0.0f, -1.25f),
+        float2( 1.25f, 0.75f), float2(-1.25f, 0.75f)
     };
     float err = 0.0f;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 3; ++i) {
         float3 p = PrevTex.sample(kLinearClamp, (p0 + kCross[i]) * inv_full, level(0.0f)).rgb;
         float3 c = CurrTex.sample(kLinearClamp, (p1 + kCross[i]) * inv_full, level(0.0f)).rgb;
         float3 d = abs(p - c);
         err += d.r + d.g + d.b;
     }
     float pen = (oob0 ? 0.15f : 0.0f) + (oob1 ? 0.15f : 0.0f);
-    return err * 0.2f + pen;
-}
-
-inline bool SameCornerFlow(float2 a, float2 b) {
-    float2 d = a - b;
-    return dot(d, d) < 0.0625f;
+    return err / 3.0f + pen;
 }
 
 // Solid HUD takes the nearer frame; see-through HUD mixes both, since the scene shows through it.
@@ -1142,20 +1136,18 @@ kernel void CSWarpComposite(
             float best_err = EvalFlowCandErr(PrevTex, CurrTex, pos, v, inv_full, fsize, params.alpha) - 0.045f;
             // Candidate errors are never negative, so nothing can win once this is at or below zero.
             if (best_err > 0.0f) {
-                float e00 = EvalFlowCandErr(PrevTex, CurrTex, pos, v00, inv_full, fsize, params.alpha);
-                if (e00 < best_err) { best_err = e00; v = v00; }
-                if (!SameCornerFlow(v10, v00)) {
-                    float e10 = EvalFlowCandErr(PrevTex, CurrTex, pos, v10, inv_full, fsize, params.alpha);
-                    if (e10 < best_err) { best_err = e10; v = v10; }
-                }
-                if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10)) {
-                    float e01 = EvalFlowCandErr(PrevTex, CurrTex, pos, v01, inv_full, fsize, params.alpha);
-                    if (e01 < best_err) { best_err = e01; v = v01; }
-                }
-                if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01)) {
-                    float e11 = EvalFlowCandErr(PrevTex, CurrTex, pos, v11, inv_full, fsize, params.alpha);
-                    if (e11 < best_err) { best_err = e11; v = v11; }
-                }
+                // An edge has one motion on each side: try the two corners that differ most.
+                float2 far = v10;
+                float2 dd = v10 - v00;
+                float far_sq = dot(dd, dd);
+                dd = v01 - v00;
+                if (dot(dd, dd) > far_sq) { far_sq = dot(dd, dd); far = v01; }
+                dd = v11 - v00;
+                if (dot(dd, dd) > far_sq) { far_sq = dot(dd, dd); far = v11; }
+                float e_near = EvalFlowCandErr(PrevTex, CurrTex, pos, v00, inv_full, fsize, params.alpha);
+                float e_far = EvalFlowCandErr(PrevTex, CurrTex, pos, far, inv_full, fsize, params.alpha);
+                if (e_near < best_err) { best_err = e_near; v = v00; }
+                if (e_far < best_err) { best_err = e_far; v = far; }
             }
         }
     }
