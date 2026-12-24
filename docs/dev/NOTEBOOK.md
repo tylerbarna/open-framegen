@@ -210,3 +210,24 @@ Flow pass at 1440p, three game scenes, RTX 2080, ms.
 - One at a time (time / 7 clips): 4 directions -0.09 ms / -0.008 dB, no quarter step -0.09 / -0.002, early stop -0.05 / 0.000. Not taken: 9 points instead of 17 in the rough stages, another 0.05-0.1 ms, but one scene lost 0.5 dB and another gained 0.9.
 - Quality is now only 0.03 dB ahead of Balanced on the clips and about level on the scenes, for 0.15 ms more. Worth asking whether both are needed.
 - `test_diagnostics_and_viewport`: 3 of 41 full runs so far, again with too few captured frames and the display asleep.
+
+### 2026-12-24: blending whole areas instead of leaving shards
+
+The most visible fault in fast fights: where the motion of a whole area is noise, each pixel decided for itself whether to move or fade, and the picture broke into hard-edged shards.
+
+- **Fix.** Two small passes score the motion in 16x16 px cells and average over 5x5 cells. Where an area fails, the warp mixes both frames there. A cell is bad if the frames still differ after moving and moving did not clearly help, or if three or more motions meet at one point (a clean edge between two objects has only two).
+- **New score, `torn_pct` in `--eval-csv`:** share of 8x8 blocks with far more edges than the real frame has within 16 px. PSNR hardly notices shards.
+- 11 clips, before -> after:
+
+| Mode | Torn blocks % | Whole frame dB | HUD dB | SSIM | Bad pixels % | Sharpness |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| NVOFA | 0.603 -> 0.305 | 28.584 -> 28.610 | 28.442 -> 28.611 | 0.832 -> 0.839 | 10.4 -> 10.9 | 1.03 -> 0.98 |
+| Quality | 0.500 -> 0.334 | 27.170 -> 27.331 | 27.835 -> 28.188 | 0.824 -> 0.829 | 11.5 -> 12.5 | 0.99 -> 0.93 |
+| Balanced | 0.497 -> 0.344 | 27.136 -> 27.272 | 27.803 -> 28.141 | 0.824 -> 0.829 | 11.4 -> 12.6 | 0.99 -> 0.93 |
+| Performance | 0.409 -> 0.298 | 26.741 -> 26.886 | 25.795 -> 26.298 | 0.820 -> 0.825 | 11.9 -> 12.4 | 0.93 -> 0.89 |
+
+- Pass time +0.01 ms per real frame on the RTX 2080 at 1440p. Object edges unchanged, synthetic scenes the same or up to 0.16 dB better in all modes.
+- Cost to the game, old and new alternating, 3 pairs on one combat scene: NVOFA +0.05, +0.04, -0.12 (nothing measurable), Quality +0.13, +0.12, +0.05. The new version always ran second and figures drift up with heat, so 0.1 is an upper estimate.
+- By eye, on the worst frames: heads, wings, map labels and effects are recognisable again, as soft double images. **It hides the failure, it does not find the right motion.**
+- The price: some lines that were moved correctly inside a failing area are now doubled. Frames more than 0.2 dB better / worse, of 221: NVOFA 34 / 15, Quality 84 / 9. With shader flow, torn blocks rose in up to 3 of 11 clips (at most +0.18, the dark combat clip).
+- Tried on the way (NVOFA, 7 clips, torn 0.559 before): mismatch alone 0.37-0.42; a lower mismatch limit 0.300, but the whole frame loses 0.14 dB; counting several motions from 4 px instead of 8, 0.287 and also 0.15 dB lost. Per-pixel sampling of the neighbourhood left dot patterns, the cells don't.

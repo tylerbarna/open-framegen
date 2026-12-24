@@ -5,7 +5,10 @@ Texture2D<float>  CurrLumaQtr : register(t1);
 Texture2D<float2> FlowQtr     : register(t2);
 Texture2D<float4> PriorOccTex : register(t3);
 
+Texture2D<float>  CellTex     : register(t0);
+
 RWTexture2D<unorm float4> OutConfTex : register(u0);
+RWTexture2D<unorm float>  OutCellTex : register(u0);
 
 [numthreads(16, 16, 1)]
 void CSDisocclusion(uint3 dtid : SV_DispatchThreadID)
@@ -183,4 +186,72 @@ void CSDisocclusion(uint3 dtid : SV_DispatchThreadID)
     }
 
     OutConfTex[dtid.xy] = float4(c_prev, c_curr, flow_rel, rel_confetti);
+}
+
+// The flags above judge single texels. In fast fights the motion of a whole area can be noise, and deciding pixel by pixel
+// then leaves shards. The two passes below find such areas, and the warp mixes both frames there instead.
+
+// Pass 1: how bad the motion is in each 16x16 px cell, from 4 points.
+// src_level_size is the size of the flow texture, dst_level_size the number of cells.
+[numthreads(8, 8, 1)]
+void CSMotionCells(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
+        return;
+
+    float2 fsize = float2(full_size);
+    float2 inv_full = 1.0f / fsize;
+    float2 to_flow = float2(src_level_size) * inv_full;
+    int reach = max(1, int(8.0f * to_flow.x + 0.5f));  // 8 px
+    float bad = 0.0f;
+
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        float2 pos = float2(dtid.xy) * 16.0f + float2((k & 1) ? 12.0f : 4.0f, (k & 2) ? 12.0f : 4.0f);
+        int2 p = ClampCoord(int2(pos * to_flow), src_level_size);
+        float2 v = FlowQtr.Load(int3(p, 0));
+
+        // The frames still differ after moving, and moving did not clearly help.
+        float2 p0 = pos - 0.5f * v;
+        float2 p1 = pos + 0.5f * v;
+        float moved = abs(PrevLumaQtr.SampleLevel(LinearClamp, p0 * inv_full, 0.0f)
+                        - CurrLumaQtr.SampleLevel(LinearClamp, p1 * inv_full, 0.0f));
+        float still = abs(PrevLumaQtr.SampleLevel(LinearClamp, pos * inv_full, 0.0f)
+                        - CurrLumaQtr.SampleLevel(LinearClamp, pos * inv_full, 0.0f));
+        bool inside = all(p0 >= 0.0f) && all(p1 >= 0.0f) && all(p0 <= fsize) && all(p1 <= fsize);
+        float mismatch = inside
+            ? saturate((moved - 0.05f) / 0.05f) * saturate((moved / max(still, 0.001f) - 0.30f) / 0.40f)
+            : 0.0f;
+
+        // Three or more motions around one point. A clean edge between two objects has only two.
+        float2 l = FlowQtr.Load(int3(ClampCoord(p + int2(-reach, 0), src_level_size), 0));
+        float2 r = FlowQtr.Load(int3(ClampCoord(p + int2( reach, 0), src_level_size), 0));
+        float2 u = FlowQtr.Load(int3(ClampCoord(p + int2(0, -reach), src_level_size), 0));
+        float2 d = FlowQtr.Load(int3(ClampCoord(p + int2(0,  reach), src_level_size), 0));
+        float chaos = min(
+            min(length(l - r), length(u - d)),
+            min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
+
+        bad += max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+    }
+    OutCellTex[dtid.xy] = 0.25f * bad;
+}
+
+// Pass 2: average over 5x5 cells (80x80 px), so that thin wakes and single edges don't count.
+[numthreads(8, 8, 1)]
+void CSMotionRegions(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
+        return;
+
+    float sum = 0.0f;
+    [unroll]
+    for (int y = -2; y <= 2; ++y)
+    {
+        [unroll]
+        for (int x = -2; x <= 2; ++x)
+            sum += CellTex.Load(int3(ClampCoord(int2(dtid.xy) + int2(x, y), dst_level_size), 0));
+    }
+    OutCellTex[dtid.xy] = saturate((sum / 25.0f - 0.15f) / 0.20f);
 }

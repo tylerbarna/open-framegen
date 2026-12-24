@@ -127,6 +127,8 @@ if(WIN32)
     ofg_validate_cs("flow_pyramid.hlsl" "CSFlowLevelBalanced")
     ofg_validate_cs("flow_pyramid.hlsl" "CSFlowMedian")
     ofg_validate_cs("disocclusion.hlsl" "CSDisocclusion")
+    ofg_validate_cs("disocclusion.hlsl" "CSMotionCells")
+    ofg_validate_cs("disocclusion.hlsl" "CSMotionRegions")
     ofg_validate_cs("hud_mask.hlsl" "CSHudMask")
     ofg_validate_cs("hud_mask.hlsl" "CSHudDilate")
     ofg_validate_cs("warp_composite.hlsl" "CSWarpComposite")
@@ -393,6 +395,8 @@ else()
         flow_level_balanced
         flow_median
         disocclusion
+        motion_cells
+        motion_regions
         hud_mask
         hud_dilate
         warp_composite

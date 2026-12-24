@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FrameParams {
+    uvec2 full_size;
+    uvec2 src_level_size;
+    uvec2 dst_level_size;
+    uint  pyramid_level;
+    float alpha;
+    float cut_mad_thresh;
+    float occ_thresh;
+    float hud_diff_thresh;
+    float hud_edge_thresh;
+    float cut_hist_thresh;
+    uint  quality_mode;
+    float flow_to_luma_scale;
+    float _pad2;
+} params;
+
+layout(binding = 0) uniform sampler2D CellTex;
+layout(binding = 1, r8) uniform writeonly image2D OutCellTex;
+
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+// Averages the cells of motion_cells.comp over 5x5 (80x80 px), so that thin wakes and single edges don't count.
+void main() {
+    uvec2 dtid = gl_GlobalInvocationID.xy;
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    float sum = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x)
+            sum += texelFetch(CellTex, ClampCoord(ivec2(dtid) + ivec2(x, y), params.dst_level_size), 0).r;
+    }
+    imageStore(OutCellTex, ivec2(dtid), vec4(clamp((sum / 25.0 - 0.15) / 0.20, 0.0, 1.0)));
+}

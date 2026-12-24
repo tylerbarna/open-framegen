@@ -702,6 +702,77 @@ kernel void CSDisocclusion(
     OutConfTex.write(float4(c_prev, c_curr, flow_rel, rel_confetti), dtid);
 }
 
+// The flags above judge single texels. In fast fights the motion of a whole area can be noise, and deciding pixel by pixel
+// then leaves shards. The two passes below find such areas, and the warp mixes both frames there instead.
+
+// Pass 1: how bad the motion is in each 16x16 px cell, from 4 points.
+// src_level_size is the size of the flow texture, dst_level_size the number of cells.
+kernel void CSMotionCells(
+    texture2d<float, access::sample> PrevLumaQtr [[texture(0)]],
+    texture2d<float, access::sample> CurrLumaQtr [[texture(1)]],
+    texture2d<float, access::read> FlowQtr [[texture(2)]],
+    texture2d<float, access::write> OutCellTex [[texture(3)]],
+    constant FrameParams& params [[buffer(0)]],
+    uint2 dtid [[thread_position_in_grid]])
+{
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    float2 fsize = float2(params.full_size);
+    float2 inv_full = 1.0f / fsize;
+    float2 to_flow = float2(params.src_level_size) * inv_full;
+    int reach = max(1, int(8.0f * to_flow.x + 0.5f));  // 8 px
+    float bad = 0.0f;
+
+    for (int k = 0; k < 4; ++k) {
+        float2 pos = float2(dtid) * 16.0f + float2((k & 1) ? 12.0f : 4.0f, (k & 2) ? 12.0f : 4.0f);
+        int2 p = int2(ClampCoord(int2(pos * to_flow), params.src_level_size));
+        float2 v = FlowQtr.read(uint2(p)).xy;
+
+        // The frames still differ after moving, and moving did not clearly help.
+        float2 p0 = pos - 0.5f * v;
+        float2 p1 = pos + 0.5f * v;
+        float moved = abs(PrevLumaQtr.sample(kLinearClamp, p0 * inv_full, level(0.0f)).r
+                        - CurrLumaQtr.sample(kLinearClamp, p1 * inv_full, level(0.0f)).r);
+        float still = abs(PrevLumaQtr.sample(kLinearClamp, pos * inv_full, level(0.0f)).r
+                        - CurrLumaQtr.sample(kLinearClamp, pos * inv_full, level(0.0f)).r);
+        bool inside = all(p0 >= 0.0f) && all(p1 >= 0.0f) && all(p0 <= fsize) && all(p1 <= fsize);
+        float mismatch = inside
+            ? saturate((moved - 0.05f) / 0.05f) * saturate((moved / max(still, 0.001f) - 0.30f) / 0.40f)
+            : 0.0f;
+
+        // Three or more motions around one point. A clean edge between two objects has only two.
+        float2 l = FlowQtr.read(ClampCoord(p + int2(-reach, 0), params.src_level_size)).xy;
+        float2 r = FlowQtr.read(ClampCoord(p + int2( reach, 0), params.src_level_size)).xy;
+        float2 u = FlowQtr.read(ClampCoord(p + int2(0, -reach), params.src_level_size)).xy;
+        float2 d = FlowQtr.read(ClampCoord(p + int2(0,  reach), params.src_level_size)).xy;
+        float chaos = min(
+            min(length(l - r), length(u - d)),
+            min(max(length(l - u), length(r - d)), max(length(l - d), length(r - u))));
+
+        bad += max(mismatch, saturate((chaos - 8.0f) / 12.0f));
+    }
+    OutCellTex.write(float4(0.25f * bad), dtid);
+}
+
+// Pass 2: average over 5x5 cells (80x80 px), so that thin wakes and single edges don't count.
+kernel void CSMotionRegions(
+    texture2d<float, access::read> CellTex [[texture(0)]],
+    texture2d<float, access::write> OutCellTex [[texture(1)]],
+    constant FrameParams& params [[buffer(0)]],
+    uint2 dtid [[thread_position_in_grid]])
+{
+    if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
+        return;
+
+    float sum = 0.0f;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x)
+            sum += CellTex.read(ClampCoord(int2(dtid) + int2(x, y), params.dst_level_size)).r;
+    }
+    OutCellTex.write(float4(saturate((sum / 25.0f - 0.15f) / 0.20f)), dtid);
+}
+
 inline float MaxChannelDiff(float3 a, float3 b) {
     float3 d = abs(a - b);
     return max(d.r, max(d.g, d.b));
@@ -1073,6 +1144,7 @@ kernel void CSWarpComposite(
     texture2d<float, access::sample> OccTex [[texture(3)]],
     texture2d<float, access::sample> HudMaskTex [[texture(4)]],
     texture2d<float, access::write> OutTex [[texture(5)]],
+    texture2d<float, access::sample> RegionTex [[texture(6)]],  // 1 where the motion of a whole area is noise
     device const uint* CutFlag [[buffer(0)]],
     constant FrameParams& params [[buffer(1)]],
     uint2 dtid [[thread_position_in_grid]])
@@ -1105,9 +1177,11 @@ kernel void CSWarpComposite(
     float2 conf = occ.xy;
     float flow_rel = occ.z;
     float coh_rel = occ.w;
+    float region_bad = RegionTex.sample(kLinearClamp, uv, level(0.0f)).r;
+    bool mix_only = region_bad > 0.99f;
 
     float2 v = FlowTex.sample(kLinearClamp, uv, level(0.0f)).xy;
-    if (params.quality_mode < 2u && flow_rel > 0.60f && coh_rel > 0.60f) {
+    if (params.quality_mode < 2u && !mix_only && flow_rel > 0.60f && coh_rel > 0.60f) {
         uint2 flsize = uint2(max(FlowTex.get_width(), 1u), max(FlowTex.get_height(), 1u));
         float2 fc = uv * float2(flsize) - 0.5f;
         uint2 f00 = ClampCoord(int2(floor(fc)), flsize);
@@ -1151,7 +1225,7 @@ kernel void CSWarpComposite(
     bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
 
     float4 warped;
-    if (!in0 && !in1) {
+    if (mix_only || (!in0 && !in1)) {
         warped = mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha);
     } else {
         float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1212,6 +1286,7 @@ kernel void CSWarpComposite(
             float still = max(still_d.r, max(still_d.g, still_d.b));
             fade *= saturate((max_cd / max(still, 0.001f) - 0.40f) / 0.40f);
         }
+        fade = max(fade, region_bad);
         if (fade > 0.005f)
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
     }
