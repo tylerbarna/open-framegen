@@ -16,7 +16,7 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 - **Out-of-process capture and overlay:** No `OpenProcess` calls, memory reads/writes, DLL injection, or kernel drivers. Executable matching reads OS process snapshots (`CreateToolhelp32Snapshot` on Windows).
 - **Multi-vendor GPU support:**
   - Universal HLSL `cs_5_0` compute shaders on Windows for AMD Radeon / APUs, Intel Arc / Iris Xe, and older NVIDIA cards (GTX 10-series, GTX 1650).
-  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~0.035 ms` flow pass at `1440p` on RTX 2080).
+  - Optional NVIDIA `NVOFA` acceleration loading driver-resident `nvofapi64.dll` on RTX GPUs (`~1.5 ms` bidirectional flow pass at `1440p` on RTX 2080).
   - Automatic `Quality`, `Balanced`, and `Performance` presets based on GPU architecture and resolution, plus adapter selection for hybrid/Optimus laptops.
 - **Auto-attach and community profiles:** Leave **Title Match** blank with **Auto-attach** enabled to match saved/community profiles, Windows `GameConfigStore` titles, or active borderless-fullscreen apps. Bundled profiles live in `profiles/community/`.
 - **Continuous-phase pacing and VRR:** Supports `120`, `144`, `165`, `240 Hz`, `Auto (Display Hz)`, and arbitrary `1.1x-8.0x` multipliers, with `-3 Hz` VRR Reflex ceiling clamping and `ALLOW_TEARING` FreeSync / G-Sync support.
@@ -64,7 +64,7 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
    - Select a running app from **Window**, pick a saved or `[Community]` **Profile**, or leave **Title Match** blank with **Auto-attach** enabled to detect active games automatically.
    - Choose **Target Rate** (`Auto (Display Hz)`, `120`, `144`, `165`, `240`, `2x`, `3x`, `4x`, or a custom number).
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
-   - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**.
+   - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**. This is the smoothest mode: at `2560x1440`, `60 -> 141 Hz` on an RTX 2080 ran without hitches in short test-pattern sessions, while `60 -> 144 Hz` without VRR slips one refresh about once or twice a second.
    - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
    - Click **Settings...** to configure game auto-detection, startup update checks, tray startup, and per-game kernel anti-cheat allowlist overrides (if desired at your own risk).
    - Click **Updates** (or **Check for Updates...** in the tray menu) to check for newer releases and install SHA-256-verified updates.
@@ -128,12 +128,12 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
 | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `0.035 ms` | `0.280 ms` | `1.031 ms` (`1.314 ms`) |
-| `HLSL` (`Quality`) | `2.343 ms` | `0.256 ms` | `3.208 ms` (`3.545 ms`) |
-| `HLSL` (`Balanced`) | `1.042 ms` | `0.270 ms` | `1.968 ms` (`2.890 ms`) |
-| `HLSL` (`Performance`) | `0.543 ms` | `0.154 ms` | `1.197 ms` (`1.360 ms`) |
+| `NVOFA` (`Quality`) | `1.477 ms` | `0.303 ms` | `2.438 ms` (`2.803 ms`) |
+| `HLSL` (`Quality`) | `1.554 ms` | `0.485 ms` | `2.898 ms` (`8.060 ms`) |
+| `HLSL` (`Balanced`) | `0.642 ms` | `0.689 ms` | `2.393 ms` (`3.086 ms`) |
+| `HLSL` (`Performance`) | `0.307 ms` | `0.155 ms` | `0.957 ms` (`1.149 ms`) |
 
-### Measured `1080p` / `2400x1600` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, RTX 3050 Ti Laptop & Intel Iris Xe)
+### Measured `1080p` / `2400x1600` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, RTX 3050 Ti Laptop & Intel Iris Xe, v0.2.3)
 
 | Adapter | Resolution | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -148,7 +148,7 @@ Run `open-framegen.exe --help` for the complete list of flags.
 | `Intel Iris Xe` | `1920x1080` | `HLSL` (`Performance`) | `1.306 ms` | `0.344 ms` | `2.445 ms` (`2.573 ms`) |
 | `Intel Iris Xe` | `1280x720` | `HLSL` (`Performance`) | `0.651 ms` | `0.149 ms` | `1.156 ms` (`1.233 ms`) |
 
-### Measured `1080p` / `900p` / `720p` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, AMD Radeon 780M)
+### Measured `1080p` / `900p` / `720p` (`60 -> 120 Hz`) Cycle Timings (`ofg-bench.exe`, AMD Radeon 780M, v0.2.3)
 
 | Resolution | Preset | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) |
 | :--- | :--- | :--- | :--- | :--- |

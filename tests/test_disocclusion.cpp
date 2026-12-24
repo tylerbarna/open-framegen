@@ -142,8 +142,8 @@ int main(int argc, char** argv) {
     std::cout << "Disocclusion wake PSNR: OFG=" << wake_psnr_ofg << " dB vs Naive 50/50=" << wake_psnr_naive << " dB\n";
     std::cout << "Leading occlusion PSNR: OFG=" << occ_psnr_ofg << " dB vs Naive 50/50=" << occ_psnr_naive << " dB\n";
 
-    if (wake_psnr_ofg < wake_psnr_naive + 3.0) {
-        std::cerr << "FAIL: Disocclusion wake PSNR did not beat naive 50/50 blend by >= 3 dB\n";
+    if (wake_psnr_ofg < wake_psnr_naive + 10.0) {
+        std::cerr << "FAIL: Disocclusion wake PSNR did not beat naive 50/50 blend by >= 10 dB\n";
         return 1;
     }
     if (occ_psnr_ofg < occ_psnr_naive + 3.0) {

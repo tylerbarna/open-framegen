@@ -96,7 +96,7 @@ SleepResult QpcClock::sleep_until_us_interruptible(
         }
     }
 
-    constexpr uint64_t kSpinMarginUs = 250;
+    constexpr uint64_t kSpinMarginUs = 120;
     while ((now = now_us()) + kSpinMarginUs < target_us) {
         const uint64_t wait_us = (target_us - now) - kSpinMarginUs;
         if (timer_handle_) {
@@ -141,11 +141,13 @@ SleepResult QpcClock::sleep_until_us_interruptible(
     }
 
     const uint64_t spin_start = now_us();
-    while (now_us() < target_us) {
-        if (now_us() - spin_start > 1500ULL) {
+    uint64_t cur = spin_start;
+    while (cur < target_us) {
+        if (cur - spin_start > 1500ULL) {
             break;
         }
         _mm_pause();
+        cur = now_us();
     }
     return SleepResult{SleepWakeReason::DeadlineReached, 0};
 }

@@ -95,10 +95,16 @@ FrameInterpolator::FrameInterpolator(
     throw_if_failed(device_->CreateBuffer(&cut_stg_desc, nullptr, &cut_flag_staging_), "CreateBuffer(cut_flag_staging) failed");
 
     D3D11_QUERY_DESC qd_disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-    throw_if_failed(device_->CreateQuery(&qd_disjoint, &ts_disjoint_), "CreateQuery(disjoint) failed");
     D3D11_QUERY_DESC qd_ts{D3D11_QUERY_TIMESTAMP, 0};
-    for (auto& q : ts_queries_) {
-        throw_if_failed(device_->CreateQuery(&qd_ts, &q), "CreateQuery(timestamp) failed");
+    for (int s = 0; s < kQuerySlots; ++s) {
+        throw_if_failed(device_->CreateQuery(&qd_disjoint, &analysis_queries_[s].disjoint), "CreateQuery(analysis disjoint) failed");
+        for (auto& q : analysis_queries_[s].ts) {
+            throw_if_failed(device_->CreateQuery(&qd_ts, &q), "CreateQuery(analysis timestamp) failed");
+        }
+        throw_if_failed(device_->CreateQuery(&qd_disjoint, &warp_queries_[s].disjoint), "CreateQuery(warp disjoint) failed");
+        for (auto& q : warp_queries_[s].ts) {
+            throw_if_failed(device_->CreateQuery(&qd_ts, &q), "CreateQuery(warp timestamp) failed");
+        }
     }
 }
 
@@ -135,6 +141,12 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     frame_count_ = 0;
     cut_staging_pending_ = false;
     last_timings_ = {};
+    for (auto& aq : analysis_queries_) aq.pending = false;
+    for (auto& wq : warp_queries_) wq.pending = false;
+    analysis_q_write_ = 0;
+    warp_q_write_ = 0;
+    cached_out_tex_.Reset();
+    cached_out_uav_.Reset();
 
     for (auto& r : ring_) {
         r = create_tex2d(width, height, input_format_, D3D11_BIND_SHADER_RESOURCE);
@@ -153,15 +165,16 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     flow_l2_    = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_l1_    = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_final_ = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-    occ_conf_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    occ_conf_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    nvof_occ_   = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_final_8_ = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-    occ_conf_8_   = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    occ_conf_8_   = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_seed_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     hud_mask_   = create_tex2d(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 
     nvof_.shutdown();
     active_backend_ = BackendKind::Hlsl;
-    const QualityPreset nvof_req = (requested_quality_ == QualityPreset::Auto) ? QualityPreset::Balanced : requested_quality_;
+    const QualityPreset nvof_req = (requested_quality_ == QualityPreset::Auto) ? QualityPreset::Quality : requested_quality_;
     if (requested_backend_ != BackendKind::Hlsl) {
         if (nvof_.initialize(device_, context_, width_, height_, cbuffer_.Get(), shader_dir_, nvof_req)) {
             active_backend_ = BackendKind::NvOf;
@@ -207,11 +220,17 @@ void FrameInterpolator::reset_temporal_state() {
     frame_count_ = 0;
     cut_staging_pending_ = false;
     last_timings_ = {};
+    for (auto& aq : analysis_queries_) aq.pending = false;
+    for (auto& wq : warp_queries_) wq.pending = false;
+    analysis_q_write_ = 0;
+    warp_q_write_ = 0;
+    cached_out_tex_.Reset();
+    cached_out_uav_.Reset();
     nvof_.reset_temporal_state();
 }
 
 void FrameInterpolator::update_cb(
-    uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t level, float alpha) {
+    uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t level, float alpha, float pad2) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     throw_if_failed(context_->Map(cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Map(cbuffer) failed");
     auto* cb = static_cast<FrameParamsCB*>(mapped.pData);
@@ -234,7 +253,7 @@ void FrameInterpolator::update_cb(
     cb->flow_to_luma_scale = (active_backend_ == BackendKind::Hlsl && active_quality_ == QualityPreset::Performance)
         ? 0.125f
         : 0.25f;
-    cb->pad2 = 0.0f;
+    cb->pad2 = pad2;
     context_->Unmap(cbuffer_.Get(), 0);
 }
 
@@ -254,19 +273,95 @@ void FrameInterpolator::clear_cs_bindings() {
     context_->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
 }
 
-void FrameInterpolator::stamp(int idx) {
-    if (profiling_enabled_) {
-        context_->End(ts_queries_[idx].Get());
+void FrameInterpolator::stamp_analysis(int slot, int idx) {
+    if (profiling_enabled_ && slot >= 0 && slot < kQuerySlots) {
+        context_->End(analysis_queries_[slot].ts[idx].Get());
     }
 }
 
-double FrameInterpolator::elapsed_ms(int start_idx, int end_idx, uint64_t freq) const {
+bool FrameInterpolator::try_read_analysis_slot(int slot, bool blocking) {
+    auto& aq = analysis_queries_[slot];
+    if (!aq.pending) return false;
+    const UINT flags = blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
+    HRESULT hr = context_->GetData(aq.disjoint.Get(), &disj, sizeof(disj), flags);
+    if (blocking) {
+        while (hr == S_FALSE) {
+            hr = context_->GetData(aq.disjoint.Get(), &disj, sizeof(disj), 0u);
+        }
+    } else if (hr == S_FALSE) {
+        return false;
+    }
+    if (hr != S_OK) {
+        aq.pending = false;
+        return false;
+    }
+    uint64_t t[6]{};
+    for (int i = 0; i < 6; ++i) {
+        HRESULT thr = context_->GetData(aq.ts[i].Get(), &t[i], sizeof(t[i]), flags);
+        if (blocking) {
+            while (thr == S_FALSE) {
+                thr = context_->GetData(aq.ts[i].Get(), &t[i], sizeof(t[i]), 0u);
+            }
+        } else if (thr == S_FALSE) {
+            return false;
+        }
+        if (thr != S_OK) {
+            aq.pending = false;
+            return false;
+        }
+    }
+    aq.pending = false;
+    if (!disj.Disjoint && disj.Frequency > 0) {
+        const double inv_ms = 1000.0 / static_cast<double>(disj.Frequency);
+        auto dt = [&](int a, int b) -> double {
+            return (t[b] > t[a]) ? static_cast<double>(t[b] - t[a]) * inv_ms : 0.0;
+        };
+        last_timings_.copy_ms = dt(0, 1);
+        last_timings_.pass0_pyramid_cut_ms = dt(1, 2);
+        last_timings_.pass1_flow_ms = dt(2, 3);
+        last_timings_.pass2_disocclusion_ms = dt(3, 4);
+        last_timings_.pass3_hud_mask_ms = dt(4, 5);
+    }
+    return true;
+}
+
+bool FrameInterpolator::try_read_warp_slot(int slot, bool blocking) {
+    auto& wq = warp_queries_[slot];
+    if (!wq.pending) return false;
+    const UINT flags = blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
+    HRESULT hr = context_->GetData(wq.disjoint.Get(), &disj, sizeof(disj), flags);
+    if (blocking) {
+        while (hr == S_FALSE) {
+            hr = context_->GetData(wq.disjoint.Get(), &disj, sizeof(disj), 0u);
+        }
+    } else if (hr == S_FALSE) {
+        return false;
+    }
+    if (hr != S_OK) {
+        wq.pending = false;
+        return false;
+    }
     uint64_t t0 = 0;
     uint64_t t1 = 0;
-    while (context_->GetData(ts_queries_[start_idx].Get(), &t0, sizeof(t0), 0) == S_FALSE) {}
-    while (context_->GetData(ts_queries_[end_idx].Get(), &t1, sizeof(t1), 0) == S_FALSE) {}
-    if (t1 <= t0 || freq == 0) return 0.0;
-    return static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq);
+    HRESULT h0 = context_->GetData(wq.ts[0].Get(), &t0, sizeof(t0), flags);
+    if (blocking) {
+        while (h0 == S_FALSE) h0 = context_->GetData(wq.ts[0].Get(), &t0, sizeof(t0), 0u);
+    } else if (h0 == S_FALSE) {
+        return false;
+    }
+    HRESULT h1 = context_->GetData(wq.ts[1].Get(), &t1, sizeof(t1), flags);
+    if (blocking) {
+        while (h1 == S_FALSE) h1 = context_->GetData(wq.ts[1].Get(), &t1, sizeof(t1), 0u);
+    } else if (h1 == S_FALSE) {
+        return false;
+    }
+    wq.pending = false;
+    if (h0 == S_OK && h1 == S_OK && !disj.Disjoint && disj.Frequency > 0 && t1 > t0) {
+        last_timings_.pass4_warp_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(disj.Frequency);
+    }
+    return true;
 }
 
 void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
@@ -281,15 +376,32 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         }
     }
 
+    int qslot = -1;
     if (profiling_enabled_) {
-        context_->Begin(ts_disjoint_.Get());
+        if (!profiling_sync_) {
+            // Drain oldest completed query slots non-blockingly before reusing analysis_q_write_
+            for (int off = 0; off < kQuerySlots; ++off) {
+                try_read_analysis_slot((analysis_q_write_ + off) % kQuerySlots, false);
+            }
+        }
+        if (profiling_sync_ || !analysis_queries_[analysis_q_write_].pending) {
+            qslot = analysis_q_write_;
+            context_->Begin(analysis_queries_[qslot].disjoint.Get());
+        }
     }
-    stamp(0);
+    stamp_analysis(qslot, 0);
     context_->CopyResource(ring_[2].tex.Get(), input_frame);
-    stamp(1);
+    stamp_analysis(qslot, 1);
 
-    // Build luma pyramid for newest frame (slot 1)
-    {
+    // Build luma level 0 (fused with NVOFA R8 luma pack when NVOFA is active)
+    if (active_backend_ == BackendKind::NvOf) {
+        update_cb(width_, height_, luma_pyr_[1][0].w, luma_pyr_[1][0].h, 0u, 0.5f, nvof_.scale_factor());
+        nvof_.pack_frame_luma_and_half(
+            ring_[2].srv.Get(),
+            luma_pyr_[1][0].uav.Get(),
+            luma_pyr_[1][0].w,
+            luma_pyr_[1][0].h);
+    } else {
         update_cb(width_, height_, luma_pyr_[1][0].w, luma_pyr_[1][0].h, 0u, 0.5f);
         ID3D11ShaderResourceView* srvs[] = {ring_[2].srv.Get()};
         ID3D11UnorderedAccessView* uavs[] = {luma_pyr_[1][0].uav.Get()};
@@ -297,31 +409,52 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         dispatch_2d(cs_luma_half_.Get(), luma_pyr_[1][0].w, luma_pyr_[1][0].h);
         clear_cs_bindings();
+    }
 
-        for (int lvl = 1; lvl < 4; ++lvl) {
-            update_cb(
-                luma_pyr_[1][lvl - 1].w, luma_pyr_[1][lvl - 1].h,
-                luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h,
-                static_cast<uint32_t>(lvl), 0.5f);
-            ID3D11ShaderResourceView* s[] = {luma_pyr_[1][lvl - 1].srv.Get()};
-            ID3D11UnorderedAccessView* u[] = {luma_pyr_[1][lvl].uav.Get()};
-            context_->CSSetShaderResources(0, 1, s);
-            context_->CSSetUnorderedAccessViews(0, 1, u, nullptr);
-            dispatch_2d(cs_downsample_2x_.Get(), luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h);
-            clear_cs_bindings();
+    // Launch hardware OFA early (when >= 2 frames exist) so OFA executes in parallel with
+    // luma pyramid downsampling and scene-cut reduction on the 3D/Compute queue.
+    if (active_backend_ == BackendKind::NvOf && frame_count_ >= 1) {
+        stamp_analysis(qslot, 2);
+    }
+    bool nvof_submitted = false;
+    bool prev_frame_was_cut = false;
+    bool can_copy_cut = true;
+    if (active_backend_ == BackendKind::NvOf && frame_count_ >= 1) {
+        if (cut_staging_pending_ && cut_flag_staging_) {
+            D3D11_MAPPED_SUBRESOURCE cut_map{};
+            HRESULT mhr = context_->Map(cut_flag_staging_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &cut_map);
+            if (SUCCEEDED(mhr)) {
+                prev_frame_was_cut = (*static_cast<const uint32_t*>(cut_map.pData) != 0u);
+                context_->Unmap(cut_flag_staging_.Get(), 0);
+                cut_staging_pending_ = false;
+            } else {
+                can_copy_cut = false;
+            }
+        }
+        nvof_submitted = nvof_.submit_execute(frame_count_ == 1 || prev_frame_was_cut);
+        if (!nvof_submitted) {
+            active_backend_ = BackendKind::Hlsl;
         }
     }
 
-    // Pack luma for NVOFA on every frame so prev_r8_ is ready when frame 2 arrives
-    if (active_backend_ == BackendKind::NvOf) {
-        update_cb(width_, height_, width_, height_, 0u, 0.5f);
-        nvof_.pack_frame_luma(ring_[2].srv.Get());
+    // Build luma pyramid levels 1..3 (overlapped with OFA when NVOFA is active)
+    for (int lvl = 1; lvl < 4; ++lvl) {
+        update_cb(
+            luma_pyr_[1][lvl - 1].w, luma_pyr_[1][lvl - 1].h,
+            luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h,
+            static_cast<uint32_t>(lvl), 0.5f);
+        ID3D11ShaderResourceView* s[] = {luma_pyr_[1][lvl - 1].srv.Get()};
+        ID3D11UnorderedAccessView* u[] = {luma_pyr_[1][lvl].uav.Get()};
+        context_->CSSetShaderResources(0, 1, s);
+        context_->CSSetUnorderedAccessViews(0, 1, u, nullptr);
+        dispatch_2d(cs_downsample_2x_.Get(), luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h);
+        clear_cs_bindings();
     }
 
     ++frame_count_;
     if (frame_count_ < 2) {
-        if (profiling_enabled_) {
-            context_->End(ts_disjoint_.Get());
+        if (qslot >= 0) {
+            context_->End(analysis_queries_[qslot].disjoint.Get());
         }
         return;
     }
@@ -342,34 +475,29 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         context_->Dispatch(1u, 1u, 1u);
         clear_cs_bindings();
     }
-    stamp(2);
+    if (!nvof_submitted) {
+        stamp_analysis(qslot, 2);
+    }
 
-    // Pass 1: NVOFA hardware optical flow (or universal HLSL pyramid fallback) -> Median
+    // Pass 1: NVOFA midpoint resolve (or universal HLSL pyramid fallback) -> Median
     bool used_nvof = false;
-    if (active_backend_ == BackendKind::NvOf) {
-        bool prev_frame_was_cut = false;
-        bool can_copy_cut = true;
-        if (cut_staging_pending_ && cut_flag_staging_) {
-            D3D11_MAPPED_SUBRESOURCE cut_map{};
-            HRESULT mhr = context_->Map(cut_flag_staging_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &cut_map);
-            if (SUCCEEDED(mhr)) {
-                prev_frame_was_cut = (*static_cast<const uint32_t*>(cut_map.pData) != 0u);
-                context_->Unmap(cut_flag_staging_.Get(), 0);
-                cut_staging_pending_ = false;
-            } else {
-                can_copy_cut = false;
-            }
-        }
+    if (nvof_submitted) {
         if (can_copy_cut && cut_flag_staging_) {
             context_->CopyResource(cut_flag_staging_.Get(), cut_flag_buf_.Get());
             cut_staging_pending_ = true;
         }
-
-        update_cb(flow_l1_.w, flow_l1_.h, flow_l1_.w, flow_l1_.h, 1u, 0.5f);
-        used_nvof = nvof_.execute(frame_count_ == 2 || prev_frame_was_cut, flow_l1_.uav.Get());
-        if (!used_nvof) {
-            active_backend_ = BackendKind::Hlsl;
-        }
+        update_cb(
+            nvof_.raw_flow_width(), nvof_.raw_flow_height(),
+            flow_l1_.w, flow_l1_.h,
+            1u, 0.5f, nvof_.scale_factor());
+        nvof_.resolve_flow(
+            luma_pyr_[0][1].srv.Get(),
+            luma_pyr_[1][1].srv.Get(),
+            flow_l1_.uav.Get(),
+            flow_l1_.w,
+            flow_l1_.h,
+            nvof_occ_.uav.Get());
+        used_nvof = true;
     }
 
     const bool perf_eighth = (active_backend_ == BackendKind::Hlsl && active_quality_ == QualityPreset::Performance);
@@ -408,25 +536,27 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         dispatch_2d(cs_flow_median_.Get(), active_flow_out.w, active_flow_out.h);
         clear_cs_bindings();
     }
-    stamp(3);
+    stamp_analysis(qslot, 3);
 
     // Pass 2: Disocclusion confidence
     {
-        update_cb(active_flow_out.w, active_flow_out.h, active_occ_out.w, active_occ_out.h, static_cast<uint32_t>(luma_occ_lvl), 0.5f);
+        const bool use_nvof_prior = used_nvof && nvof_.has_bidirectional() && !perf_eighth && nvof_occ_.srv;
+        update_cb(active_flow_out.w, active_flow_out.h, active_occ_out.w, active_occ_out.h, static_cast<uint32_t>(luma_occ_lvl), 0.5f, use_nvof_prior ? 1.0f : 0.0f);
         ID3D11ShaderResourceView* srvs[] = {
             luma_pyr_[0][luma_occ_lvl].srv.Get(),
             luma_pyr_[1][luma_occ_lvl].srv.Get(),
-            active_flow_out.srv.Get()
+            active_flow_out.srv.Get(),
+            use_nvof_prior ? nvof_occ_.srv.Get() : nullptr
         };
         ID3D11UnorderedAccessView* uavs[] = {active_occ_out.uav.Get()};
-        context_->CSSetShaderResources(0, 3, srvs);
+        context_->CSSetShaderResources(0, 4, srvs);
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         dispatch_2d(cs_disocclusion_.Get(), active_occ_out.w, active_occ_out.h);
         clear_cs_bindings();
     }
-    stamp(4);
+    stamp_analysis(qslot, 4);
 
-    // Pass 3: 3-frame static HUD mask + dilation (uses ring_[0]=F_{t-2}, ring_[1]=F_{t-1}, ring_[2]=F_t)
+    // Pass 3: 3-frame static HUD mask + shared-memory dilation (dilation reads only hud_seed_)
     {
         ID3D11ShaderResourceView* prev2_srv = (frame_count_ >= 3) ? ring_[0].srv.Get() : ring_[1].srv.Get();
         update_cb(width_, height_, width_, height_, 0u, 0.5f);
@@ -437,34 +567,40 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         dispatch_2d(cs_hud_mask_.Get(), width_, height_);
         clear_cs_bindings();
 
-        ID3D11ShaderResourceView* srvs_d[] = {prev2_srv, ring_[1].srv.Get(), ring_[2].srv.Get(), hud_seed_.srv.Get()};
+        ID3D11ShaderResourceView* srvs_d[] = {nullptr, nullptr, nullptr, hud_seed_.srv.Get()};
         ID3D11UnorderedAccessView* uavs_d[] = {hud_mask_.uav.Get()};
         context_->CSSetShaderResources(0, 4, srvs_d);
         context_->CSSetUnorderedAccessViews(0, 1, uavs_d, nullptr);
         dispatch_2d(cs_hud_dilate_.Get(), width_, height_);
         clear_cs_bindings();
     }
-    stamp(5);
+    stamp_analysis(qslot, 5);
 
-    if (profiling_enabled_) {
-        context_->End(ts_disjoint_.Get());
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
-        while (context_->GetData(ts_disjoint_.Get(), &disj, sizeof(disj), 0) == S_FALSE) {}
-        if (!disj.Disjoint && disj.Frequency > 0) {
-            last_timings_.copy_ms = elapsed_ms(0, 1, disj.Frequency);
-            last_timings_.pass0_pyramid_cut_ms = elapsed_ms(1, 2, disj.Frequency);
-            last_timings_.pass1_flow_ms = elapsed_ms(2, 3, disj.Frequency);
-            last_timings_.pass2_disocclusion_ms = elapsed_ms(3, 4, disj.Frequency);
-            last_timings_.pass3_hud_mask_ms = elapsed_ms(4, 5, disj.Frequency);
+    if (qslot >= 0) {
+        context_->End(analysis_queries_[qslot].disjoint.Get());
+        analysis_queries_[qslot].pending = true;
+        if (profiling_sync_) {
+            try_read_analysis_slot(qslot, true);
+        } else {
+            analysis_q_write_ = (analysis_q_write_ + 1) % kQuerySlots;
         }
     }
+}
+
+ID3D11UnorderedAccessView* FrameInterpolator::get_or_create_output_uav(ID3D11Texture2D* out_rgba8) {
+    if (!out_rgba8) return nullptr;
+    if (cached_out_tex_.Get() != out_rgba8 || !cached_out_uav_) {
+        cached_out_uav_.Reset();
+        cached_out_tex_ = out_rgba8;
+        throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &cached_out_uav_), "CreateUAV(output) failed");
+    }
+    return cached_out_uav_.Get();
 }
 
 void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
     if (!out_rgba8 || frame_count_ == 0) return;
 
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
-    throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(output) failed");
+    ID3D11UnorderedAccessView* out_uav = get_or_create_output_uav(out_rgba8);
 
     const bool perf_eighth = (active_backend_ == BackendKind::Hlsl && active_quality_ == QualityPreset::Performance);
     const TexView& active_flow = perf_eighth ? flow_final_8_ : flow_final_;
@@ -480,7 +616,7 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
             hud_mask_.srv.Get(),
             cut_flag_srv_.Get()
         };
-        ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {out_uav};
         context_->CSSetShaderResources(0, 6, srvs);
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         dispatch_2d(cs_warp_composite_.Get(), width_, height_);
@@ -488,9 +624,18 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         return;
     }
 
+    int wslot = -1;
     if (profiling_enabled_) {
-        context_->Begin(ts_disjoint_.Get());
-        stamp(5);
+        if (!profiling_sync_) {
+            for (int off = 0; off < kQuerySlots; ++off) {
+                try_read_warp_slot((warp_q_write_ + off) % kQuerySlots, false);
+            }
+        }
+        if (profiling_sync_ || !warp_queries_[warp_q_write_].pending) {
+            wslot = warp_q_write_;
+            context_->Begin(warp_queries_[wslot].disjoint.Get());
+            context_->End(warp_queries_[wslot].ts[0].Get());
+        }
     }
 
     update_cb(width_, height_, width_, height_, 0u, std::clamp(alpha, 0.0f, 1.0f));
@@ -502,19 +647,20 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         hud_mask_.srv.Get(),
         cut_flag_srv_.Get()
     };
-    ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+    ID3D11UnorderedAccessView* uavs[] = {out_uav};
     context_->CSSetShaderResources(0, 6, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     dispatch_2d(cs_warp_composite_.Get(), width_, height_);
     clear_cs_bindings();
 
-    if (profiling_enabled_) {
-        stamp(6);
-        context_->End(ts_disjoint_.Get());
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disj{};
-        while (context_->GetData(ts_disjoint_.Get(), &disj, sizeof(disj), 0) == S_FALSE) {}
-        if (!disj.Disjoint && disj.Frequency > 0) {
-            last_timings_.pass4_warp_ms = elapsed_ms(5, 6, disj.Frequency);
+    if (wslot >= 0) {
+        context_->End(warp_queries_[wslot].ts[1].Get());
+        context_->End(warp_queries_[wslot].disjoint.Get());
+        warp_queries_[wslot].pending = true;
+        if (profiling_sync_) {
+            try_read_warp_slot(wslot, true);
+        } else {
+            warp_q_write_ = (warp_q_write_ + 1) % kQuerySlots;
         }
     }
 }
@@ -554,13 +700,12 @@ void FrameInterpolator::render_fps_overlay(ID3D11Texture2D* out_rgba8, const std
     }
     context_->Unmap(fps_overlay_cbuffer_.Get(), 0);
 
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> out_uav;
-    throw_if_failed(device_->CreateUnorderedAccessView(out_rgba8, nullptr, &out_uav), "CreateUAV(fps_overlay) failed");
+    ID3D11UnorderedAccessView* out_uav = get_or_create_output_uav(out_rgba8);
 
     context_->CSSetShader(cs_fps_overlay_.Get(), nullptr, 0);
     ID3D11Buffer* cbs[] = {fps_overlay_cbuffer_.Get()};
     context_->CSSetConstantBuffers(0, 1, cbs);
-    ID3D11UnorderedAccessView* uavs[] = {out_uav.Get()};
+    ID3D11UnorderedAccessView* uavs[] = {out_uav};
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     context_->Dispatch((box_w + 15u) / 16u, (box_h + 15u) / 16u, 1u);
     clear_cs_bindings();

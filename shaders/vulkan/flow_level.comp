@@ -22,10 +22,19 @@ layout(binding = 1) uniform sampler2D CurrLumaTex;
 layout(binding = 2) uniform sampler2D CoarseFlowTex;
 layout(binding = 3, rg16f) uniform writeonly image2D OutFlowTex;
 
-float EvalPatchCost(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+ivec2 ClampCoord(ivec2 p, uvec2 size) {
+    return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
+}
+
+bool SameFlowCand(vec2 a, vec2 b) {
+    vec2 d = a - b;
+    return dot(d, d) < 0.0625;
+}
+
+float EvalPatchSAD3x3(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
     float cost = 0.0;
-    for (int oy = -2; oy <= 2; ++oy) {
-        for (int ox = -2; ox <= 2; ++ox) {
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
             vec2 p = pos_lvl + vec2(float(ox), float(oy));
             vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
             vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
@@ -34,7 +43,51 @@ float EvalPatchCost(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
             cost += abs(l0 - l1);
         }
     }
-    return cost + 0.0005 * length(v_lvl);
+    return cost;
+}
+
+float EvalPatchSAD17(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+    float cost = EvalPatchSAD3x3(pos_lvl, v_lvl, inv_size);
+    const vec2 kOuter[8] = vec2[8](
+        vec2(-2.0,  0.0), vec2( 2.0,  0.0),
+        vec2( 0.0, -2.0), vec2( 0.0,  2.0),
+        vec2(-2.0, -2.0), vec2( 2.0, -2.0),
+        vec2(-2.0,  2.0), vec2( 2.0,  2.0)
+    );
+    for (int i = 0; i < 8; ++i) {
+        vec2 p = pos_lvl + kOuter[i];
+        vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
+        vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
+        float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
+        float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
+        cost += abs(l0 - l1);
+    }
+    return cost;
+}
+
+float EvalPatchSAD25(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+    float cost = EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
+    const vec2 kMid[8] = vec2[8](
+        vec2(-2.0, -1.0), vec2(-2.0,  1.0),
+        vec2( 2.0, -1.0), vec2( 2.0,  1.0),
+        vec2(-1.0, -2.0), vec2( 1.0, -2.0),
+        vec2(-1.0,  2.0), vec2( 1.0,  2.0)
+    );
+    for (int i = 0; i < 8; ++i) {
+        vec2 p = pos_lvl + kMid[i];
+        vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
+        vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
+        float l0 = textureLod(PrevLumaTex, uv_prev, 0.0).r;
+        float l1 = textureLod(CurrLumaTex, uv_curr, 0.0).r;
+        cost += abs(l0 - l1);
+    }
+    return cost;
+}
+
+float EvalPatchSADFine(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+    return (params.pyramid_level == 1u)
+        ? EvalPatchSAD25(pos_lvl, v_lvl, inv_size)
+        : EvalPatchSAD17(pos_lvl, v_lvl, inv_size);
 }
 
 void main() {
@@ -46,18 +99,116 @@ void main() {
     vec2 inv_size = 1.0 / vec2(params.dst_level_size);
     vec2 pos_lvl = vec2(dtid) + 0.5;
 
-    vec2 pred_lvl = vec2(0.0, 0.0);
-    if (params.pyramid_level < 3u) {
-        pred_lvl = textureLod(CoarseFlowTex, pos_lvl * inv_size, 0.0).xy / level_scale;
+    if (params.pyramid_level >= 3u) {
+        const float mag_reg = 0.0020;
+        vec2 best_v = vec2(0.0, 0.0);
+        float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+
+        for (int sy = -1; sy <= 1; ++sy) {
+            for (int sx = -1; sx <= 1; ++sx) {
+                if (sx == 0 && sy == 0)
+                    continue;
+                vec2 cand = 0.5 * vec2(float(sx), float(sy));
+                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0)
+                    continue;
+                vec2 cand = vec2(float(dx), float(dy));
+                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        vec2 half_center = best_v;
+        float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+        for (int hy = -1; hy <= 1; ++hy) {
+            for (int hx = -1; hx <= 1; ++hx) {
+                if (hx == 0 && hy == 0)
+                    continue;
+                vec2 cand = half_center + 0.5 * vec2(float(hx), float(hy));
+                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + 0.0005 * length(cand);
+                if (c < best_sad) {
+                    best_sad = c;
+                    best_v = cand;
+                }
+            }
+        }
+
+        vec2 out_flow = best_v * level_scale;
+        imageStore(OutFlowTex, ivec2(dtid), vec4(out_flow.x, out_flow.y, 0.0, 1.0));
+        return;
     }
 
-    vec2 best_v = vec2(0.0, 0.0);
-    float best_cost = EvalPatchCost(pos_lvl, best_v, inv_size);
+    ivec2 csize_i = max(textureSize(CoarseFlowTex, 0), ivec2(1, 1));
+    uvec2 csize = uvec2(csize_i);
+    ivec2 c_base = ClampCoord(ivec2(floor(pos_lvl * inv_size * vec2(csize))), csize);
 
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            vec2 cand = pred_lvl + vec2(float(dx), float(dy));
-            float c = EvalPatchCost(pos_lvl, cand, inv_size);
+    vec2 pred_center = texelFetch(CoarseFlowTex, c_base, 0).xy / level_scale;
+    vec2 cands[6];
+    cands[0] = vec2(0.0, 0.0);
+    cands[1] = pred_center;
+    cands[2] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2(-1,  0), csize), 0).xy / level_scale;
+    cands[3] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 1,  0), csize), 0).xy / level_scale;
+    cands[4] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 0, -1), csize), 0).xy / level_scale;
+    cands[5] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 0,  1), csize), 0).xy / level_scale;
+
+    const float mag_reg = (params.pyramid_level == 2u) ? 0.0012 : 0.0002;
+    const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008 : 0.0002;
+
+    vec2 best_v = cands[0];
+    float best_cost = EvalPatchSADFine(pos_lvl, best_v, inv_size) + smooth_reg * length(best_v - pred_center);
+
+    for (int i = 1; i < 6; ++i) {
+        bool dup = false;
+        for (int j = 0; j < i; ++j) {
+            if (SameFlowCand(cands[i], cands[j]))
+                dup = true;
+        }
+        if (!dup) {
+            float c = EvalPatchSADFine(pos_lvl, cands[i], inv_size)
+                    + mag_reg * length(cands[i])
+                    + smooth_reg * length(cands[i] - pred_center);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = cands[i];
+            }
+        }
+    }
+
+    if (params.pyramid_level == 2u && dot(best_v, best_v) > 2.25) {
+        const vec2 kZeroProbe[4] = vec2[4](
+            vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+            vec2( 0.0,  1.0), vec2( 0.0, -1.0)
+        );
+        for (int k = 0; k < 4; ++k) {
+            float c = EvalPatchSADFine(pos_lvl, kZeroProbe[k], inv_size) + mag_reg * length(kZeroProbe[k]);
+            if (c < best_cost) {
+                best_cost = c;
+                best_v = kZeroProbe[k];
+            }
+        }
+    }
+
+    vec2 search_center = best_v;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0)
+                continue;
+            vec2 cand = search_center + vec2(float(dx), float(dy));
+            float c = EvalPatchSADFine(pos_lvl, cand, inv_size)
+                    + mag_reg * length(cand)
+                    + smooth_reg * length(cand - search_center);
             if (c < best_cost) {
                 best_cost = c;
                 best_v = cand;
@@ -66,29 +217,44 @@ void main() {
     }
 
     vec2 half_center = best_v;
+    float best_sad = EvalPatchSADFine(pos_lvl, best_v, inv_size);
     for (int hy = -1; hy <= 1; ++hy) {
         for (int hx = -1; hx <= 1; ++hx) {
             if (hx == 0 && hy == 0)
                 continue;
             vec2 cand = half_center + 0.5 * vec2(float(hx), float(hy));
-            float c = EvalPatchCost(pos_lvl, cand, inv_size);
-            if (c < best_cost) {
-                best_cost = c;
+            float c = EvalPatchSADFine(pos_lvl, cand, inv_size);
+            if (c < best_sad) {
+                best_sad = c;
                 best_v = cand;
             }
         }
     }
 
     if (params.pyramid_level == 1u) {
-        const float h = 0.25;
-        float cx_m = EvalPatchCost(pos_lvl, best_v - vec2(h, 0.0), inv_size);
-        float cx_p = EvalPatchCost(pos_lvl, best_v + vec2(h, 0.0), inv_size);
-        float dx_den = 2.0 * (cx_m - 2.0 * best_cost + cx_p);
+        vec2 qtr_center = best_v;
+        const vec2 kQtrDiamond[4] = vec2[4](
+            vec2( 0.25,  0.0), vec2(-0.25,  0.0),
+            vec2( 0.0,  0.25), vec2( 0.0, -0.25)
+        );
+        for (int q = 0; q < 4; ++q) {
+            vec2 cand = qtr_center + kQtrDiamond[q];
+            float c = EvalPatchSADFine(pos_lvl, cand, inv_size);
+            if (c < best_sad) {
+                best_sad = c;
+                best_v = cand;
+            }
+        }
+
+        const float h = 0.125;
+        float cx_m = EvalPatchSADFine(pos_lvl, best_v - vec2(h, 0.0), inv_size);
+        float cx_p = EvalPatchSADFine(pos_lvl, best_v + vec2(h, 0.0), inv_size);
+        float dx_den = 2.0 * (cx_m - 2.0 * best_sad + cx_p);
         float dx_sub = (dx_den > 1e-5) ? clamp((cx_m - cx_p) / dx_den, -1.0, 1.0) * h : 0.0;
 
-        float cy_m = EvalPatchCost(pos_lvl, best_v - vec2(0.0, h), inv_size);
-        float cy_p = EvalPatchCost(pos_lvl, best_v + vec2(0.0, h), inv_size);
-        float dy_den = 2.0 * (cy_m - 2.0 * best_cost + cy_p);
+        float cy_m = EvalPatchSADFine(pos_lvl, best_v - vec2(0.0, h), inv_size);
+        float cy_p = EvalPatchSADFine(pos_lvl, best_v + vec2(0.0, h), inv_size);
+        float dy_den = 2.0 * (cy_m - 2.0 * best_sad + cy_p);
         float dy_sub = (dy_den > 1e-5) ? clamp((cy_m - cy_p) / dy_den, -1.0, 1.0) * h : 0.0;
 
         best_v += vec2(dx_sub, dy_sub);

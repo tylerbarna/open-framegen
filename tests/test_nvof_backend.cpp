@@ -53,6 +53,58 @@ double compute_interior_psnr(
     return 10.0 * std::log10((255.0 * 255.0) / mse);
 }
 
+std::vector<uint8_t> make_cel_box_over_bg(uint32_t w, uint32_t h, float fg_x, float fg_y) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u);
+    constexpr float kBoxW = 64.0f;
+    constexpr float kBoxH = 80.0f;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const float fx = static_cast<float>(x);
+            const float fy = static_cast<float>(y);
+            float r = 0.25f + 0.18f * std::sin(fx * 0.09f) + 0.14f * std::cos(fy * 0.11f);
+            float g = 0.42f + 0.18f * std::cos(fx * 0.07f + 0.4f) + 0.14f * std::sin(fy * 0.08f);
+            float b = 0.62f + 0.16f * std::sin((fx + fy) * 0.06f);
+            if (fx >= fg_x && fx < fg_x + kBoxW && fy >= fg_y && fy < fg_y + kBoxH) {
+                bool outline = (fx < fg_x + 3.0f || fx >= fg_x + kBoxW - 3.0f ||
+                                fy < fg_y + 3.0f || fy >= fg_y + kBoxH - 3.0f);
+                if (outline) { r = 0.08f; g = 0.07f; b = 0.10f; }
+                else { r = 0.92f; g = 0.48f; b = 0.14f; }
+            }
+            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+            buf[idx + 0] = static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f));
+            buf[idx + 1] = static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f));
+            buf[idx + 2] = static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f));
+            buf[idx + 3] = 255;
+        }
+    }
+    return buf;
+}
+
+double compute_roi_psnr(
+    const std::vector<uint8_t>& img,
+    const std::vector<uint8_t>& gt,
+    uint32_t w,
+    uint32_t x0,
+    uint32_t y0,
+    uint32_t x1,
+    uint32_t y1) {
+    double sse = 0.0;
+    uint64_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                double diff = static_cast<double>(img[idx + c]) - static_cast<double>(gt[idx + c]);
+                sse += diff * diff;
+                ++count;
+            }
+        }
+    }
+    double mse = sse / static_cast<double>(std::max<uint64_t>(1, count));
+    if (mse <= 1e-9) return 99.0;
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -123,6 +175,53 @@ int main(int argc, char** argv) {
     if (mean_epe > 0.75 || psnr < 35.0) {
         std::cerr << "FAIL: NVOFA quality outside bounds\n";
         return 1;
+    }
+
+    // Fast moving foreground box (20 px/frame) occlusion & disocclusion midpoint accuracy check
+    {
+        constexpr float kStartX = 80.0f;
+        constexpr float kBoxY = 80.0f;
+        constexpr float kFastVx = 20.0f;
+        interp.reset_temporal_state();
+
+        auto bf0 = make_cel_box_over_bg(W, H, kStartX, kBoxY);
+        auto bf1 = make_cel_box_over_bg(W, H, kStartX + kFastVx, kBoxY);
+        auto bf2 = make_cel_box_over_bg(W, H, kStartX + 2.0f * kFastVx, kBoxY);
+        auto bgt = make_cel_box_over_bg(W, H, kStartX + 1.5f * kFastVx, kBoxY);
+
+        interp.upload_rgba8(t0.Get(), bf0, W, H);
+        interp.push_frame(t0.Get());
+        interp.upload_rgba8(t1.Get(), bf1, W, H);
+        interp.push_frame(t1.Get());
+        interp.upload_rgba8(t2.Get(), bf2, W, H);
+        interp.push_frame(t2.Get());
+        interp.render_phase(0.5f, out_tex.Get());
+        auto bout = interp.download_rgba8(out_tex.Get(), W, H);
+
+        std::vector<uint8_t> naive_px(bf1.size(), 255);
+        for (size_t i = 0; i < bf1.size(); i += 4) {
+            for (int c = 0; c < 3; ++c) {
+                naive_px[i + c] = static_cast<uint8_t>((static_cast<int>(bf1[i + c]) + static_cast<int>(bf2[i + c])) / 2);
+            }
+        }
+
+        const uint32_t wy0 = static_cast<uint32_t>(kBoxY) + 4;
+        const uint32_t wy1 = static_cast<uint32_t>(kBoxY) + 76;
+        const uint32_t wx0 = static_cast<uint32_t>(kStartX + kFastVx);
+        const uint32_t wx1 = static_cast<uint32_t>(kStartX + 1.5f * kFastVx);
+        const uint32_t ox0 = static_cast<uint32_t>(kStartX + 1.5f * kFastVx + 64.0f);
+        const uint32_t ox1 = static_cast<uint32_t>(kStartX + 2.0f * kFastVx + 64.0f);
+
+        const double wake_nvof = compute_roi_psnr(bout, bgt, W, wx0, wy0, wx1, wy1);
+        const double wake_naive = compute_roi_psnr(naive_px, bgt, W, wx0, wy0, wx1, wy1);
+        const double occ_nvof = compute_roi_psnr(bout, bgt, W, ox0, wy0, ox1, wy1);
+        const double occ_naive = compute_roi_psnr(naive_px, bgt, W, ox0, wy0, ox1, wy1);
+        std::cout << "NVOFA fast-fg (20px) wake=" << wake_nvof << " dB (naive=" << wake_naive
+                  << "), occ=" << occ_nvof << " dB (naive=" << occ_naive << ")\n";
+        if (wake_nvof < wake_naive + 6.0 || occ_nvof < occ_naive + 6.0) {
+            std::cerr << "FAIL: NVOFA midpoint occlusion/disocclusion below threshold\n";
+            return 1;
+        }
     }
     return 0;
 }

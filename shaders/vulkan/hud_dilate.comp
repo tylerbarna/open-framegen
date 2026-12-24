@@ -27,44 +27,68 @@ ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
 }
 
-float MaxChannelDiff(vec3 a, vec3 b) {
-    vec3 d = abs(a - b);
-    return max(d.r, max(d.g, d.b));
-}
+shared uint s_tile[20][20];
 
-bool IsTemporallyStatic(ivec2 p) {
-    ivec2 cp = ClampCoord(p, params.full_size);
-    vec3 c0 = texelFetch(FPrev2Tex, cp, 0).rgb;
-    vec3 c1 = texelFetch(FPrev1Tex, cp, 0).rgb;
-    vec3 c2 = texelFetch(FCurrTex, cp, 0).rgb;
-    return (MaxChannelDiff(c2, c1) < params.hud_diff_thresh) && (MaxChannelDiff(c1, c0) < params.hud_diff_thresh);
+uint DecodeSeedState(float v) {
+    return (v > 0.75) ? 2u : ((v > 0.25) ? 1u : 0u);
 }
 
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
+    uvec2 gtid = gl_LocalInvocationID.xy;
+    uvec2 gid  = gl_WorkGroupID.xy;
+
+    ivec2 group_origin = ivec2(gid) * 16 - ivec2(2, 2);
+    uint flat_id = gtid.y * 16u + gtid.x;
+
+    for (uint pass_idx = 0u; pass_idx < 2u; ++pass_idx) {
+        uint idx = flat_id + pass_idx * 256u;
+        if (idx < 400u) {
+            uint ty = idx / 20u;
+            uint tx = idx - ty * 20u;
+            ivec2 p = ClampCoord(group_origin + ivec2(int(tx), int(ty)), params.full_size);
+            s_tile[ty][tx] = DecodeSeedState(texelFetch(HudSeedTex, p, 0).r);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
         return;
 
     ivec2 px = ivec2(dtid);
-    if (!IsTemporallyStatic(px)) {
-        imageStore(OutHudMask, px, vec4(0.0));
-        return;
-    }
+    uint cx = gtid.x + 2u;
+    uint cy = gtid.y + 2u;
+    uint state = s_tile[cy][cx];
 
-    if (texelFetch(HudSeedTex, px, 0).r > 0.5) {
+    if (state == 2u) {
         imageStore(OutHudMask, px, vec4(1.0));
         return;
     }
 
-    int radius = (params.quality_mode >= 2u) ? 2 : 3;
+    if (state == 0u) {
+        if (params.quality_mode >= 2u) {
+            imageStore(OutHudMask, px, vec4(0.0));
+            return;
+        }
+        uint seed_cnt = 0u;
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                if (ox == 0 && oy == 0) continue;
+                seed_cnt += (s_tile[int(cy) + oy][int(cx) + ox] == 2u) ? 1u : 0u;
+            }
+        }
+        imageStore(OutHudMask, px, vec4(clamp(float(seed_cnt) * 0.40, 0.0, 1.0)));
+        return;
+    }
+
+    int radius = (params.quality_mode >= 2u) ? 1 : 2;
     float best = 0.0;
     for (int oy = -radius; oy <= radius; ++oy) {
         for (int ox = -radius; ox <= radius; ++ox) {
-            ivec2 p = ClampCoord(px + ivec2(ox, oy), params.full_size);
-            float s = texelFetch(HudSeedTex, p, 0).r;
-            if (s > 0.5) {
+            if (s_tile[int(cy) + oy][int(cx) + ox] == 2u) {
                 float dist = sqrt(float(ox * ox + oy * oy));
-                float w = (dist <= 2.25) ? 1.0 : clamp(1.0 - (dist - 2.25) / 1.75, 0.0, 1.0);
+                float w = (dist <= 1.5) ? 1.0 : clamp(1.0 - (dist - 1.5) / 1.5, 0.0, 1.0);
                 best = max(best, w);
             }
         }

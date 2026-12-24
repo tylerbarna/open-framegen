@@ -28,6 +28,11 @@ struct __declspec(uuid("f2cdd966-22ae-5ea1-9596-3a289344c3be")) IOfgGraphicsCapt
     virtual HRESULT __stdcall put_IsBorderRequired(boolean value) = 0;
 };
 
+struct __declspec(uuid("67c0ea62-1f85-5061-925a-239be0ac09cb")) IOfgGraphicsCaptureSession5 : IInspectable {
+    virtual HRESULT __stdcall get_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan* value) = 0;
+    virtual HRESULT __stdcall put_MinUpdateInterval(ABI::Windows::Foundation::TimeSpan value) = 0;
+};
+
 void close_winrt_object(IUnknown* obj) {
     if (!obj) return;
     Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IClosable> closable;
@@ -318,6 +323,15 @@ void WgcCapture::start(HWND target_hwnd, FrameCallback on_frame) {
     Microsoft::WRL::ComPtr<IOfgGraphicsCaptureSession3> session3;
     if (SUCCEEDED(impl_->session.Get()->QueryInterface(__uuidof(IOfgGraphicsCaptureSession3), reinterpret_cast<void**>(session3.GetAddressOf())))) {
         border_suppressed_ = SUCCEEDED(session3->put_IsBorderRequired(FALSE));
+    }
+
+    // Windows 11 24H2+ throttles WGC to one update per ~16.7 ms by default. That rounds up to whole
+    // refreshes, so a 60 FPS game on a 144 Hz display is captured at only 48 FPS. Ask for 1 ms instead.
+    Microsoft::WRL::ComPtr<IOfgGraphicsCaptureSession5> session5;
+    if (SUCCEEDED(impl_->session.Get()->QueryInterface(__uuidof(IOfgGraphicsCaptureSession5), reinterpret_cast<void**>(session5.GetAddressOf())))) {
+        ABI::Windows::Foundation::TimeSpan min_interval{};
+        min_interval.Duration = 10000;  // 100 ns units
+        session5->put_MinUpdateInterval(min_interval);
     }
 
     throw_if_failed(impl_->session->StartCapture(), "StartCapture failed");

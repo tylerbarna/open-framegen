@@ -4,6 +4,27 @@ All notable changes to `open-framegen` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Lost game frames on Windows 11 24H2+ (`src/capture/wgc_capture.cpp`):** Windows Graphics Capture limits updates to one per ~16.7 ms by default, which rounds up to whole refreshes. On a 144 Hz display every game above 48 FPS was captured at 48 FPS. The session now requests a 1 ms minimum interval, so a 60 FPS game is captured at 60 FPS and a 90 FPS game at 90 FPS.
+- **Uneven output with refresh-rounded input (`src/pacing/frame_pacer.cpp`):**
+  - Outputs dropped because the next frame arrived early left a gap in the schedule; `40 -> 120 Hz` on a 144 Hz display hitched about 8 times a second. The slots are now handed back to the pacer.
+  - Input rate is averaged without trimming, so 120 FPS on 144 Hz is no longer misread as 144 FPS (which disabled frame generation).
+  - Generated phases follow a smoothed source timeline instead of raw arrival times, cutting simulated judder by about 70%.
+  - One late cycle no longer pauses frame generation for four input frames; only repeated lateness does.
+- **Overlay (`src/overlay/overlay_window.cpp`):** A frame abandoned after waiting for a swapchain slot keeps that slot, so the next wait cannot block for its full 100 ms timeout.
+
+### Changed
+- **Interpolation quality (HLSL, Vulkan, Metal):** Bidirectional NVOFA with midpoint resolve, wider candidate search in the shader flow, edge-aware flow selection in the warp, and a stricter static-HUD test. Mean PSNR over the four `ofg-bench --eval-scenes` scenes on an RTX 2080 went from `28.6` to `32.6 dB` (`NVOFA`) and from `28.2` to `30.7 dB` (`HLSL`). `NVOFA` costs about `1.4 ms` more per cycle at `1440p`.
+- Known limitation: with shader flow, the leading edge of a fast object over a static background is less accurate than in 0.2.3 in the synthetic `test_disocclusion` case (`17 dB` vs `33 dB`).
+
+### Added
+- Session statistics for achieved output FPS, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
+- `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
+- `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.
+- Deterministic pacing simulation (`tests/pacer_sim.h`) covering 30-120 FPS sources on 120/144 Hz displays.
+
 ## [0.2.3] - 2026-12-15
 
 ### Added

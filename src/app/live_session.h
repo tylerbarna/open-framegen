@@ -36,6 +36,13 @@ struct LiveSessionStats {
     uint64_t presented_frames = 0;
     uint64_t synthesized_frames = 0;
     uint64_t dropped_frames = 0;
+    // Swapchain frame-latency waits that hit their timeout (each one is a visible stall).
+    uint64_t latency_timeouts = 0;
+    // Present-to-present gaps longer than 2.5 output periods.
+    uint64_t hitches = 0;
+    double max_present_gap_ms = 0.0;
+    // Presents per second of un-paused session time; compare with effective_target_hz.
+    double achieved_output_fps = 0.0;
     double p50_present_dt_ms = 0.0;
     double p95_present_dt_ms = 0.0;
     double median_analysis_ms = 0.0;

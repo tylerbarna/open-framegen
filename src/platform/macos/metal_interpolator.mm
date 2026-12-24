@@ -436,9 +436,9 @@ void MetalFrameInterpolator::initialize(uint32_t width, uint32_t height, bool bg
         impl_->flow_l2 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_l1 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_final = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->occ_conf = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->occ_conf = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][1].width), static_cast<uint32_t>(impl_->luma_pyr[0][1].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->flow_final_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        impl_->occ_conf_8 = impl_->make_tex(static_cast<uint32_t>(impl_->luma_pyr[0][2].width), static_cast<uint32_t>(impl_->luma_pyr[0][2].height), MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_seed = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         impl_->hud_mask = impl_->make_tex(width, height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 

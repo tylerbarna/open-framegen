@@ -30,13 +30,28 @@ void FramePacer::reset() {
     clock_initialized_ = false;
     exact_2x_active_ = false;
     overload_cooldown_frames_ = 0;
+    overload_strikes_ = 0;
     recent_dt_us_.clear();
+    anchor_valid_ = false;
 }
 
 void FramePacer::report_gpu_overload(bool overloaded) {
-    if (overloaded) {
+    if (!overloaded) {
+        overload_strikes_ -= std::min<uint32_t>(overload_strikes_, 1u);
+        return;
+    }
+    // One late cycle is just a late cycle; pausing synthesis for it would turn a single missed slot
+    // into several. Back off only when lateness persists.
+    if (++overload_strikes_ >= kOverloadStrikes) {
+        overload_strikes_ = 0;
         overload_cooldown_frames_ = std::max<uint32_t>(overload_cooldown_frames_, 4u);
         clock_initialized_ = false;
+    }
+}
+
+void FramePacer::abandon_from(uint64_t deadline_us) {
+    if (clock_initialized_) {
+        next_present_us_ = std::min(next_present_us_, static_cast<double>(deadline_us));
     }
 }
 
@@ -67,6 +82,7 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
         recent_dt_us_.clear();
         clock_initialized_ = false;
         exact_2x_active_ = false;
+        anchor_valid_ = false;
         if (dt_us >= 2000.0 && dt_us <= 100000.0) {
             t_in_us_ = dt_us;
         }
@@ -75,18 +91,24 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     }
 
     recent_dt_us_.push_back(dt_us);
-    if (recent_dt_us_.size() > 15) {
+    if (recent_dt_us_.size() > kPeriodWindow) {
         recent_dt_us_.pop_front();
     }
+    // Compositor timestamps are rounded to whole refreshes, so e.g. 120 FPS on 144 Hz arrives as a mix
+    // of 1- and 2-refresh intervals. A median or trimmed mean discards the minority interval and
+    // misreads the rate; average everything except true outliers.
     std::vector<double> sorted(recent_dt_us_.begin(), recent_dt_us_.end());
-    std::sort(sorted.begin(), sorted.end());
-    const size_t lo = sorted.size() / 4;
-    const size_t hi = sorted.size() - lo;
+    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+    const double median = sorted[sorted.size() / 2];
     double sum = 0.0;
-    for (size_t i = lo; i < hi; ++i) {
-        sum += sorted[i];
+    size_t kept = 0;
+    for (double d : recent_dt_us_) {
+        if (d >= 0.4 * median && d <= 2.2 * median) {
+            sum += d;
+            ++kept;
+        }
     }
-    t_in_us_ = sum / static_cast<double>(hi - lo);
+    t_in_us_ = sum / static_cast<double>(std::max<size_t>(kept, 1));
 
     const double input_fps = 1000000.0 / std::max(t_in_us_, 100.0);
     const double target_fps = effective_target_fps(cfg_, input_fps);
@@ -112,11 +134,11 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     const bool prev_exact_2x = exact_2x_active_;
     const double dist_half = std::abs(delta_alpha - 0.5);
     if (exact_2x_active_) {
-        if (dist_half > 1e-3) {
+        if (dist_half > 0.0045) {
             exact_2x_active_ = false;
         }
     } else {
-        if (dist_half < 2e-4) {
+        if (dist_half < 0.003) {
             exact_2x_active_ = true;
         }
     }
@@ -129,6 +151,23 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
     const double holdback_us = exact_2x ? (0.5 * t_in_us_) : t_in_us_;
     const double arr_d = static_cast<double>(arrival_us);
 
+    // Recover the source's own cadence from refresh-rounded arrivals: predict, then correct a fraction
+    // of the error. Content phases are computed against this smoothed timeline, not raw arrivals.
+    double prev_anchor_us = arr_d - t_in_us_;
+    double anchor_us = arr_d;
+    if (anchor_valid_) {
+        const double predicted = anchor_us_ + t_in_us_;
+        const double err = arr_d - predicted;
+        if (std::abs(err) < 0.75 * t_in_us_) {
+            prev_anchor_us = anchor_us_;
+            anchor_us = predicted + kAnchorGain * err;
+        }
+    }
+    anchor_us_ = anchor_us;
+    anchor_valid_ = true;
+    const double content_span_us =
+        exact_2x ? t_in_us_ : std::max(anchor_us - prev_anchor_us, 0.25 * t_in_us_);
+
     if (!clock_initialized_) {
         if (exact_2x && !prev_exact_2x && was_initialized) {
             // Previous non-2x window already scheduled up to arr_d; continue smoothly at arr_d + t_out_us.
@@ -138,8 +177,13 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
         }
         clock_initialized_ = true;
     } else {
-        // Only pull forward if capture slipped > 0.25 output periods behind
-        if (arr_d - next_present_us_ > 0.25 * t_out_us) {
+        // Pull forward when capture slips behind, and gently pull back in exact_2x when an
+        // early frame arrives slightly before next_present_us_ so real frames stay anchored at alpha=1.0.
+        const double pull_thresh_us = exact_2x ? (0.02 * t_out_us) : (0.25 * t_out_us);
+        if (arr_d - next_present_us_ > pull_thresh_us) {
+            next_present_us_ = arr_d;
+        } else if (exact_2x && (next_present_us_ - arr_d > pull_thresh_us) &&
+                   (next_present_us_ - arr_d < 0.45 * t_out_us)) {
             next_present_us_ = arr_d;
         }
         // Re-anchor if presentation clock drifted ahead of current input window
@@ -148,11 +192,15 @@ std::vector<ScheduledOutputFrame> FramePacer::on_input_frame(uint64_t arrival_us
         }
     }
 
-    const double window_start_us = arr_d - (t_in_us_ - holdback_us);
-    const double window_end_us = arr_d + holdback_us;
+    // Exact 2x alternates untouched real frames with midpoints, so it stays locked to raw arrivals.
+    const double window_end_us = (exact_2x ? arr_d : anchor_us) + holdback_us;
+    const double window_start_us = window_end_us - content_span_us;
 
     while (next_present_us_ <= window_end_us + 0.05 * t_out_us) {
-        double alpha = std::clamp((next_present_us_ - window_start_us) / t_in_us_, 0.0, 1.0);
+        double alpha = std::clamp((next_present_us_ - window_start_us) / content_span_us, 0.0, 1.0);
+        const double snap_eps = exact_2x ? 0.06 : 0.04;
+        if (alpha >= 1.0 - snap_eps) alpha = 1.0;
+        else if (alpha <= snap_eps) alpha = 0.0;
         uint64_t deadline = std::max(arrival_us, static_cast<uint64_t>(std::llround(next_present_us_)));
         bool passthrough = (alpha >= 0.999) || (alpha <= 0.001);
         out.push_back(ScheduledOutputFrame{deadline, static_cast<float>(alpha), passthrough});

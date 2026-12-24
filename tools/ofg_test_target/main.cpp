@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
     SetDllDirectoryW(L"");
     double seconds = 3.5;
     double fps = 60.0;
+    double jitter_pct = 0.0;
+    int gpu_load = 0;
     int width = 320;
     int height = 240;
     int pos_x = 48;
@@ -74,12 +76,16 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--width PX] [--height PX] [--x PX] [--y PX]\n";
+                std::cout << "Usage: ofg-test-target [--seconds N] [--fps N] [--jitter-pct N] [--gpu-load COPIES] [--width PX] [--height PX] [--x PX] [--y PX]\n";
                 return 0;
             } else if (arg == "--seconds" && i + 1 < argc) {
                 seconds = std::max(0.1, std::stod(argv[++i]));
             } else if (arg == "--fps" && i + 1 < argc) {
                 fps = std::max(1.0, std::stod(argv[++i]));
+            } else if (arg == "--jitter-pct" && i + 1 < argc) {
+                jitter_pct = std::clamp(std::stod(argv[++i]), 0.0, 90.0);
+            } else if (arg == "--gpu-load" && i + 1 < argc) {
+                gpu_load = std::clamp(std::stoi(argv[++i]), 0, 1000);
             } else if (arg == "--width" && i + 1 < argc) {
                 width = std::max(64, std::stoi(argv[++i]));
             } else if (arg == "--height" && i + 1 < argc) {
@@ -167,6 +173,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Optional synthetic GPU load: N full copies of a 4K RGBA16F surface per frame (64 MB each).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> load_tex[2];
+    if (gpu_load > 0) {
+        D3D11_TEXTURE2D_DESC ld{};
+        ld.Width = 3840;
+        ld.Height = 2160;
+        ld.MipLevels = 1;
+        ld.ArraySize = 1;
+        ld.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        ld.SampleDesc.Count = 1;
+        ld.Usage = D3D11_USAGE_DEFAULT;
+        ld.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(device->CreateTexture2D(&ld, nullptr, &load_tex[0])) ||
+            FAILED(device->CreateTexture2D(&ld, nullptr, &load_tex[1]))) {
+            std::cerr << "Failed to create GPU load textures\n";
+            return 1;
+        }
+    }
+
     LARGE_INTEGER freq_li{};
     QueryPerformanceFrequency(&freq_li);
     const uint64_t qpc_freq = freq_li.QuadPart > 0 ? static_cast<uint64_t>(freq_li.QuadPart) : 10000000ULL;
@@ -179,6 +204,7 @@ int main(int argc, char** argv) {
     const uint64_t t0_us = qpc_now_us(qpc_freq);
     const uint64_t frame_period_us = static_cast<uint64_t>(std::llround(1000000.0 / fps));
     uint64_t next_frame_us = t0_us;
+    uint32_t jitter_rng = 0x9E3779B9u;  // fixed seed: runs are repeatable
     int frame = 0;
     MSG msg{};
     while (true) {
@@ -216,10 +242,24 @@ int main(int argc, char** argv) {
         const float white[4] = {0.98f, 0.98f, 0.98f, 1.0f};
         ctx1->ClearView(rtv.Get(), white, hud, 2);
 
+        for (int i = 0; i < gpu_load; ++i) {
+            context->CopyResource(load_tex[(i + 1) & 1].Get(), load_tex[i & 1].Get());
+        }
+
         sc->Present(0, 0);
         ++frame;
 
-        next_frame_us += frame_period_us;
+        uint64_t this_period_us = frame_period_us;
+        if (jitter_pct > 0.0) {
+            // Uniform frame-time jitter of +/- jitter_pct, to mimic a game with uneven pacing.
+            jitter_rng ^= jitter_rng << 13;
+            jitter_rng ^= jitter_rng >> 17;
+            jitter_rng ^= jitter_rng << 5;
+            const double u = static_cast<double>(jitter_rng) / 4294967295.0 * 2.0 - 1.0;
+            this_period_us = static_cast<uint64_t>(
+                static_cast<double>(frame_period_us) * (1.0 + u * jitter_pct / 100.0));
+        }
+        next_frame_us += this_period_us;
         const uint64_t after_us = qpc_now_us(qpc_freq);
         if (after_us > next_frame_us + frame_period_us) {
             next_frame_us = after_us;

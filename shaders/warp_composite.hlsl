@@ -3,19 +3,17 @@
 Texture2D<float4> PrevTex    : register(t0);
 Texture2D<float4> CurrTex    : register(t1);
 Texture2D<float2> FlowTex    : register(t2);
-Texture2D<float2> OccTex     : register(t3);
+Texture2D<float4> OccTex     : register(t3);
 Texture2D<float>  HudMaskTex : register(t4);
 StructuredBuffer<uint> CutFlag : register(t5);
 
 RWTexture2D<unorm float4> OutTex : register(u0);
 
 // 5-tap Catmull-Rom bicubic sampling using bilinear hardware taps
-float4 SampleCatmullRom5Tap(Texture2D<float4> tex, float2 pos_px, uint2 tex_size)
+float4 SampleCatmullRom5Tap(Texture2D<float4> tex, float2 pos_px, float2 inv_size)
 {
-    float2 inv_size = 1.0f / float2(tex_size);
-    float2 sample_pos = pos_px;
-    float2 tc = floor(sample_pos - 0.5f) + 0.5f;
-    float2 f = sample_pos - tc;
+    float2 tc = floor(pos_px - 0.5f) + 0.5f;
+    float2 f = pos_px - tc;
     float2 f2 = f * f;
     float2 f3 = f2 * f;
 
@@ -29,15 +27,50 @@ float4 SampleCatmullRom5Tap(Texture2D<float4> tex, float2 pos_px, uint2 tex_size
     float2 tc0 = (tc - 1.0f) * inv_size;
     float2 tc3 = (tc + 2.0f) * inv_size;
 
-    float4 result = 0.0f;
-    result += tex.SampleLevel(LinearClamp, float2(tc12.x, tc0.y),  0.0f) * (w12.x * w0.y);
-    result += tex.SampleLevel(LinearClamp, float2(tc0.x,  tc12.y), 0.0f) * (w0.x  * w12.y);
-    result += tex.SampleLevel(LinearClamp, float2(tc12.x, tc12.y), 0.0f) * (w12.x * w12.y);
-    result += tex.SampleLevel(LinearClamp, float2(tc3.x,  tc12.y), 0.0f) * (w3.x  * w12.y);
-    result += tex.SampleLevel(LinearClamp, float2(tc12.x, tc3.y),  0.0f) * (w12.x * w3.y);
+    float w_t = w12.x * w0.y;
+    float w_l = w0.x  * w12.y;
+    float w_c = w12.x * w12.y;
+    float w_r = w3.x  * w12.y;
+    float w_b = w12.x * w3.y;
 
-    float norm = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    float4 result = tex.SampleLevel(LinearClamp, float2(tc12.x, tc0.y),  0.0f) * w_t
+                  + tex.SampleLevel(LinearClamp, float2(tc0.x,  tc12.y), 0.0f) * w_l
+                  + tex.SampleLevel(LinearClamp, float2(tc12.x, tc12.y), 0.0f) * w_c
+                  + tex.SampleLevel(LinearClamp, float2(tc3.x,  tc12.y), 0.0f) * w_r
+                  + tex.SampleLevel(LinearClamp, float2(tc12.x, tc3.y),  0.0f) * w_b;
+
+    float norm = w_t + w_l + w_c + w_r + w_b;
     return saturate(result / max(norm, 1e-5f));
+}
+
+float EvalFlowCandErr(float2 pos, float2 v, float2 inv_full, float2 fsize)
+{
+    float2 p0 = pos - alpha * v;
+    float2 p1 = pos + (1.0f - alpha) * v;
+    bool oob0 = (p0.x < 0.5f || p0.y < 0.5f || p0.x > fsize.x - 0.5f || p0.y > fsize.y - 0.5f);
+    bool oob1 = (p1.x < 0.5f || p1.y < 0.5f || p1.x > fsize.x - 0.5f || p1.y > fsize.y - 0.5f);
+    static const float2 kCross[5] = {
+        float2( 0.0f,  0.0f),
+        float2( 1.5f,  0.0f), float2(-1.5f,  0.0f),
+        float2( 0.0f,  1.5f), float2( 0.0f, -1.5f)
+    };
+    float err = 0.0f;
+    [unroll]
+    for (int i = 0; i < 5; ++i)
+    {
+        float3 p = PrevTex.SampleLevel(LinearClamp, (p0 + kCross[i]) * inv_full, 0.0f).rgb;
+        float3 c = CurrTex.SampleLevel(LinearClamp, (p1 + kCross[i]) * inv_full, 0.0f).rgb;
+        float3 d = abs(p - c);
+        err += d.r + d.g + d.b;
+    }
+    float pen = (oob0 ? 0.15f : 0.0f) + (oob1 ? 0.15f : 0.0f);
+    return err * 0.2f + pen;
+}
+
+bool SameCornerFlow(float2 a, float2 b)
+{
+    float2 d = a - b;
+    return dot(d, d) < 0.0625f;
 }
 
 [numthreads(16, 16, 1)]
@@ -60,31 +93,127 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    float2 inv_full = 1.0f / float2(full_size);
+    // Fast path for fully opaque static HUD pixels (skip flow & Catmull-Rom fetches)
+    float hud = HudMaskTex.Load(int3(px, 0));
+    if (hud >= 0.995f)
+    {
+        OutTex[px] = (alpha < 0.5f) ? PrevTex.Load(int3(px, 0)) : CurrTex.Load(int3(px, 0));
+        return;
+    }
+
+    float2 fsize = float2(full_size);
+    float2 inv_full = 1.0f / fsize;
     float2 pos = float2(px) + 0.5f;
     float2 uv = pos * inv_full;
 
-    float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
-    float2 conf = OccTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float4 occ = OccTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float2 conf = occ.xy;
+    float flow_rel = occ.z;
+    float coh_rel = occ.w;
 
-    float4 c0;
-    float4 c1;
-    if (quality_mode >= 2u)
+    float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
+    if (quality_mode < 2u && flow_rel > 0.60f && coh_rel > 0.60f)
     {
-        c0 = PrevTex.SampleLevel(LinearClamp, (pos - alpha * v) * inv_full, 0.0f);
-        c1 = CurrTex.SampleLevel(LinearClamp, (pos + (1.0f - alpha) * v) * inv_full, 0.0f);
+        // Fetch 2x2 neighboring flow vectors via 2 Gather ops instead of 4 Loads + GetDimensions
+        float4 gx = FlowTex.GatherRed(LinearClamp, uv);
+        float4 gy = FlowTex.GatherGreen(LinearClamp, uv);
+        float2 v00 = float2(gx.w, gy.w);
+        float2 v10 = float2(gx.z, gy.z);
+        float2 v01 = float2(gx.x, gy.x);
+        float2 v11 = float2(gx.y, gy.y);
+
+        float2 d0 = v00 - v10;
+        float2 d1 = v01 - v11;
+        float2 d2 = v00 - v01;
+        float2 d3 = v10 - v11;
+        float spread_sq = max(max(dot(d0, d0), dot(d1, d1)), max(dot(d2, d2), dot(d3, d3)));
+        if (spread_sq > 1.0f)
+        {
+            float best_err = EvalFlowCandErr(pos, v, inv_full, fsize) - 0.045f;
+            float e00 = EvalFlowCandErr(pos, v00, inv_full, fsize);
+            if (e00 < best_err) { best_err = e00; v = v00; }
+            if (!SameCornerFlow(v10, v00))
+            {
+                float e10 = EvalFlowCandErr(pos, v10, inv_full, fsize);
+                if (e10 < best_err) { best_err = e10; v = v10; }
+            }
+            if (!SameCornerFlow(v01, v00) && !SameCornerFlow(v01, v10))
+            {
+                float e01 = EvalFlowCandErr(pos, v01, inv_full, fsize);
+                if (e01 < best_err) { best_err = e01; v = v01; }
+            }
+            if (!SameCornerFlow(v11, v00) && !SameCornerFlow(v11, v10) && !SameCornerFlow(v11, v01))
+            {
+                float e11 = EvalFlowCandErr(pos, v11, inv_full, fsize);
+                if (e11 < best_err) { best_err = e11; v = v11; }
+            }
+        }
+    }
+
+    float2 p0 = pos - alpha * v;
+    float2 p1 = pos + (1.0f - alpha) * v;
+    bool in0 = (p0.x >= 0.5f && p0.y >= 0.5f && p0.x <= fsize.x - 0.5f && p0.y <= fsize.y - 0.5f);
+    bool in1 = (p1.x >= 0.5f && p1.y >= 0.5f && p1.x <= fsize.x - 0.5f && p1.y <= fsize.y - 0.5f);
+
+    float4 warped;
+    if (!in0 && !in1)
+    {
+        warped = lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha);
     }
     else
     {
-        c0 = SampleCatmullRom5Tap(PrevTex, pos - alpha * v, full_size);
-        c1 = SampleCatmullRom5Tap(CurrTex, pos + (1.0f - alpha) * v, full_size);
+        float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        if (dot(v, v) < 0.0025f)
+        {
+            c0 = PrevTex.Load(int3(px, 0));
+            c1 = CurrTex.Load(int3(px, 0));
+        }
+        else if (quality_mode >= 2u)
+        {
+            if (in0) c0 = PrevTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f);
+            if (in1) c1 = CurrTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f);
+        }
+        else
+        {
+            if (in0)
+                c0 = (conf.x <= 0.06f) ? PrevTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f)
+                                       : SampleCatmullRom5Tap(PrevTex, p0, inv_full);
+            if (in1)
+                c1 = (conf.y <= 0.06f) ? CurrTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f)
+                                       : SampleCatmullRom5Tap(CurrTex, p1, inv_full);
+        }
+
+        float w0 = in0 ? ((1.0f - alpha) * max(conf.x, 0.05f)) : 0.0f;
+        float w1 = in1 ? (alpha * max(conf.y, 0.05f)) : 0.0f;
+
+        float3 cd = abs(c0.rgb - c1.rgb);
+        float max_cd = max(cd.r, max(cd.g, cd.b));
+        float ambig = saturate((min(conf.x, conf.y) - 0.25f) / 0.50f);
+
+        if (in0 && in1)
+        {
+            float mismatch = saturate((max_cd - 0.18f) / 0.30f);
+            float g = mismatch * ambig;
+            if (g > 0.01f && abs(w1 - w0) > 0.02f)
+            {
+                if (w1 > w0)
+                    w0 *= (1.0f - 0.90f * g);
+                else
+                    w1 *= (1.0f - 0.90f * g);
+            }
+        }
+
+        warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
     }
 
-    float w0 = (1.0f - alpha) * max(conf.x, 0.05f);
-    float w1 = alpha * max(conf.y, 0.05f);
-    float4 warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
-
-    float hud = HudMaskTex.Load(int3(px, 0));
-    float4 ui_src = (alpha < 0.5f) ? PrevTex.Load(int3(px, 0)) : CurrTex.Load(int3(px, 0));
-    OutTex[px] = lerp(warped, ui_src, hud);
+    if (hud > 0.001f)
+    {
+        float4 ui_src = (alpha < 0.5f) ? PrevTex.Load(int3(px, 0)) : CurrTex.Load(int3(px, 0));
+        OutTex[px] = lerp(warped, ui_src, hud);
+    }
+    else
+    {
+        OutTex[px] = warped;
+    }
 }

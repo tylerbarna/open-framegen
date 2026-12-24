@@ -21,7 +21,11 @@ public:
     static double effective_target_fps(const TargetRateConfig& cfg, double input_fps);
 
     void reset();
+    // Call once per input frame. Persistent overload pauses synthesis for a few frames.
     void report_gpu_overload(bool overloaded);
+    // Hand back scheduled outputs that will not be presented, starting at deadline_us, so the next
+    // input window covers that time instead of leaving a gap.
+    void abandon_from(uint64_t deadline_us);
     std::vector<ScheduledOutputFrame> on_input_frame(uint64_t arrival_us, uint64_t capture_ts_us = 0);
 
     double estimated_input_period_us() const { return t_in_us_; }
@@ -40,7 +44,14 @@ private:
     bool clock_initialized_ = false;
     bool exact_2x_active_ = false;
     uint32_t overload_cooldown_frames_ = 0;
+    uint32_t overload_strikes_ = 0;
     std::deque<double> recent_dt_us_;
+    double anchor_us_ = 0.0;  // smoothed arrival time of the newest input frame
+    bool anchor_valid_ = false;
+
+    static constexpr size_t kPeriodWindow = 24;
+    static constexpr uint32_t kOverloadStrikes = 3;
+    static constexpr double kAnchorGain = 0.2;
 };
 
 } // namespace ofg

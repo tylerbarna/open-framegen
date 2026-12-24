@@ -15,15 +15,30 @@ float MaxChannelDiff(float3 a, float3 b)
     return max(d.r, max(d.g, d.b));
 }
 
-bool IsTemporallyStatic(int2 p)
+bool IsTemporallyStatic(int2 p, out float3 out_c2)
 {
     int2 cp = ClampCoord(p, full_size);
     float3 c0 = FPrev2Tex.Load(int3(cp, 0)).rgb;
     float3 c1 = FPrev1Tex.Load(int3(cp, 0)).rgb;
     float3 c2 = FCurrTex.Load(int3(cp, 0)).rgb;
+    out_c2 = c2;
     return (MaxChannelDiff(c2, c1) < hud_diff_thresh) && (MaxChannelDiff(c1, c0) < hud_diff_thresh);
 }
 
+float AxialRidge4(Texture2D<float4> tex, int2 px)
+{
+    float yc = Rec709Luma(tex.Load(int3(px, 0)).rgb);
+    float yl = Rec709Luma(tex.Load(int3(ClampCoord(px + int2(-1,  0), full_size), 0)).rgb);
+    float yr = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 1,  0), full_size), 0)).rgb);
+    float yu = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 0, -1), full_size), 0)).rgb);
+    float yd = Rec709Luma(tex.Load(int3(ClampCoord(px + int2( 0,  1), full_size), 0)).rgb);
+    return max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
+}
+
+// Encodes state in OutHudMask (hud_seed_):
+//   0.0 = moving pixel
+//   0.5 = temporally static non-seed pixel
+//   1.0 = static HUD edge seed
 [numthreads(16, 16, 1)]
 void CSHudMask(uint3 dtid : SV_DispatchThreadID)
 {
@@ -31,14 +46,15 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
         return;
 
     int2 px = int2(dtid.xy);
-    if (!IsTemporallyStatic(px))
+    float3 c2_rgb;
+    if (!IsTemporallyStatic(px, c2_rgb))
     {
         OutHudMask[dtid.xy] = 0.0f;
         return;
     }
 
     // 3x3 Sobel + 1px ridge contrast on FCurr luma (Sobel alone is blind on 1px lines)
-    float yc  = Rec709Luma(FCurrTex.Load(int3(px, 0)).rgb);
+    float yc  = Rec709Luma(c2_rgb);
     float y00 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2(-1, -1), full_size), 0)).rgb);
     float y10 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2( 0, -1), full_size), 0)).rgb);
     float y20 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2( 1, -1), full_size), 0)).rgb);
@@ -50,7 +66,8 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
 
     float gx = (-y00 + y20) + 2.0f * (-y01 + y21) + (-y02 + y22);
     float gy = (-y00 - 2.0f * y10 - y20) + (y02 + 2.0f * y12 + y22);
-    float sobel = 0.25f * sqrt(gx * gx + gy * gy);
+    float grad_len = sqrt(gx * gx + gy * gy);
+    float sobel = 0.25f * grad_len;
     float ridge = max(
         max(max(abs(yc - y10), abs(yc - y12)), max(abs(yc - y01), abs(yc - y21))),
         max(max(abs(yc - y00), abs(yc - y20)), max(abs(yc - y02), abs(yc - y22)))
@@ -59,13 +76,58 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
 
     if (edge < hud_edge_thresh)
     {
-        OutHudMask[dtid.xy] = 0.0f;
+        OutHudMask[dtid.xy] = 0.5f;
         return;
     }
 
-    // Sample outer neighborhood ring in flow field to verify moving background nearby
+    // Require persistent edge contrast across all 3 frames so moving object edges adjacent to
+    // momentarily static background pixels cannot trigger HUD seeds.
+    float prev_edge_min = min(AxialRidge4(FPrev2Tex, px), AxialRidge4(FPrev1Tex, px));
+    if (prev_edge_min < hud_edge_thresh * 0.70f)
+    {
+        OutHudMask[dtid.xy] = 0.5f;
+        return;
+    }
+
     float2 inv_full = 1.0f / float2(full_size);
-    float2 uv = (float2(px) + 0.5f) * inv_full;
+    float2 pos = float2(px) + 0.5f;
+    float2 uv = pos * inv_full;
+
+    // Aperture-problem rejection: a straight moving step edge sliding parallel to local motion
+    // stays temporally constant across frames. Preserve 1px strokes/ridges (crosshairs, glyphs).
+    float2 v_loc = FlowQtrTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float v_loc_len = length(v_loc);
+    if (v_loc_len > 1.25f && grad_len > 1e-4f)
+    {
+        float2 g_dir = float2(gx, gy) / grad_len;
+        float2 v_dir = v_loc / v_loc_len;
+        float align = abs(dot(g_dir, v_dir));
+        if (align < 0.20f)
+        {
+            // Preserve 1-2px thin HUD strokes/borders (crosshairs, glyphs, 2px box frames) which are
+            // brighter or darker than both sides at +/-1px or +/-2px across the edge.
+            float y_u2 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2( 0, -2), full_size), 0)).rgb);
+            float y_d2 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2( 0,  2), full_size), 0)).rgb);
+            float y_l2 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2(-2,  0), full_size), 0)).rgb);
+            float y_r2 = Rec709Luma(FCurrTex.Load(int3(ClampCoord(px + int2( 2,  0), full_size), 0)).rgb);
+            float r_thresh = hud_edge_thresh * 0.45f;
+            bool is_ridge_h = (((yc - y10) * (yc - y12) > 0.0f) && (min(abs(yc - y10), abs(yc - y12)) > r_thresh))
+                           || (((yc - y_u2) * (yc - y_d2) > 0.0f) && (min(abs(yc - y_u2), abs(yc - y_d2)) > r_thresh));
+            bool is_ridge_v = (((yc - y01) * (yc - y21) > 0.0f) && (min(abs(yc - y01), abs(yc - y21)) > r_thresh))
+                           || (((yc - y_l2) * (yc - y_r2) > 0.0f) && (min(abs(yc - y_l2), abs(yc - y_r2)) > r_thresh));
+            if (!is_ridge_h && !is_ridge_v)
+            {
+                float3 prev_warped = FPrev1Tex.SampleLevel(LinearClamp, (pos - v_loc) * inv_full, 0.0f).rgb;
+                if (MaxChannelDiff(c2_rgb, prev_warped) < hud_diff_thresh * 2.0f)
+                {
+                    OutHudMask[dtid.xy] = 0.5f;
+                    return;
+                }
+            }
+        }
+    }
+
+    // Sample outer neighborhood ring in flow field to verify moving background nearby
     static const float2 ring[8] = {
         float2( 16.0f,   0.0f), float2(-16.0f,   0.0f),
         float2(  0.0f,  16.0f), float2(  0.0f, -16.0f),
@@ -73,7 +135,7 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
         float2( 12.0f, -12.0f), float2(-12.0f, -12.0f)
     };
 
-    float max_bg_motion = 0.0f;
+    float max_bg_motion = v_loc_len;
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
@@ -81,40 +143,89 @@ void CSHudMask(uint3 dtid : SV_DispatchThreadID)
         max_bg_motion = max(max_bg_motion, length(v));
     }
 
-    OutHudMask[dtid.xy] = (max_bg_motion > 0.75f) ? 1.0f : 0.0f;
+    OutHudMask[dtid.xy] = (max_bg_motion > 0.85f) ? 1.0f : 0.5f;
+}
+
+// 20x20 shared tile (16x16 workgroup + 2px halo on each side) holds 2-bit state from HudSeedTex:
+//   0 = moving, 1 = static non-seed, 2 = HUD seed
+groupshared uint s_tile[20][20];
+
+uint DecodeSeedState(float v)
+{
+    return (v > 0.75f) ? 2u : ((v > 0.25f) ? 1u : 0u);
 }
 
 [numthreads(16, 16, 1)]
-void CSHudDilate(uint3 dtid : SV_DispatchThreadID)
+void CSHudDilate(
+    uint3 dtid : SV_DispatchThreadID,
+    uint3 gtid : SV_GroupThreadID,
+    uint3 gid  : SV_GroupID)
 {
+    int2 group_origin = int2(gid.xy) * 16 - int2(2, 2);
+    uint flat_id = gtid.y * 16u + gtid.x;
+
+    // 256 threads cooperatively load 400 texels (20x20 tile)
+    [unroll]
+    for (uint pass_idx = 0u; pass_idx < 2u; ++pass_idx)
+    {
+        uint idx = flat_id + pass_idx * 256u;
+        if (idx < 400u)
+        {
+            uint ty = idx / 20u;
+            uint tx = idx - ty * 20u;
+            int2 p = ClampCoord(group_origin + int2(int(tx), int(ty)), full_size);
+            s_tile[ty][tx] = DecodeSeedState(HudSeedTex.Load(int3(p, 0)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (dtid.x >= full_size.x || dtid.y >= full_size.y)
         return;
 
-    int2 px = int2(dtid.xy);
-    if (!IsTemporallyStatic(px))
-    {
-        OutHudMask[dtid.xy] = 0.0f;
-        return;
-    }
+    uint cx = gtid.x + 2u;
+    uint cy = gtid.y + 2u;
+    uint state = s_tile[cy][cx];
 
-    if (HudSeedTex.Load(int3(px, 0)) > 0.5f)
+    if (state == 2u)
     {
         OutHudMask[dtid.xy] = 1.0f;
         return;
     }
 
-    int radius = (quality_mode >= 2u) ? 2 : 3;
+    if (state == 0u)
+    {
+        if (quality_mode >= 2u)
+        {
+            OutHudMask[dtid.xy] = 0.0f;
+            return;
+        }
+        // Protect 1px anti-aliased HUD fringes directly adjacent to static HUD seeds
+        uint seed_cnt = 0u;
+        [unroll]
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            [unroll]
+            for (int ox = -1; ox <= 1; ++ox)
+            {
+                if (ox == 0 && oy == 0) continue;
+                seed_cnt += (s_tile[int(cy) + oy][int(cx) + ox] == 2u) ? 1u : 0u;
+            }
+        }
+        OutHudMask[dtid.xy] = saturate(float(seed_cnt) * 0.40f);
+        return;
+    }
+
+    // Temporally static non-seed pixel: dilate nearby seeds within radius 1 (Perf) or 2 (Quality/Balanced)
+    int radius = (quality_mode >= 2u) ? 1 : 2;
     float best = 0.0f;
     for (int oy = -radius; oy <= radius; ++oy)
     {
         for (int ox = -radius; ox <= radius; ++ox)
         {
-            int2 p = ClampCoord(px + int2(ox, oy), full_size);
-            float s = HudSeedTex.Load(int3(p, 0));
-            if (s > 0.5f)
+            if (s_tile[int(cy) + oy][int(cx) + ox] == 2u)
             {
                 float dist = sqrt(float(ox * ox + oy * oy));
-                float w = (dist <= 2.25f) ? 1.0f : saturate(1.0f - (dist - 2.25f) / 1.75f);
+                float w = (dist <= 1.5f) ? 1.0f : saturate(1.0f - (dist - 1.5f) / 1.5f);
                 best = max(best, w);
             }
         }
