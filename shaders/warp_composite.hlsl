@@ -6,6 +6,7 @@ Texture2D<float2> FlowTex    : register(t2);
 Texture2D<float4> OccTex     : register(t3);
 Texture2D<float>  HudMaskTex : register(t4);
 StructuredBuffer<uint> CutFlag : register(t5);
+StructuredBuffer<uint> FrameScore : register(t7);  // [0] = 1: repeat the last frame
 Texture2D<float4> RegionTex  : register(t6);  // xy / w = motion around a failing area, z = 1 where its own motion is noise, w = trust in xy
 
 RWTexture2D<unorm float4> OutTex : register(u0);
@@ -125,7 +126,7 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    if (alpha <= 0.001f)
+    if (alpha <= 0.001f || FrameScore[0] != 0u)
     {
         OutTex[px] = PrevTex.Load(int3(px, 0));
         return;

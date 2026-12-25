@@ -404,6 +404,10 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
                 ++stats.captured_frames;
                 if (controller) {
                     controller->captured_frames.store(stats.captured_frames);
+                    const auto& score = interp.frame_score_stats();
+                    controller->frame_score.store(score.last_score);
+                    controller->scored_frames.store(score.scored);
+                    controller->repeated_frames.store(score.repeated);
                     if (interp.active_backend() != last_reported_backend) {
                         last_reported_backend = interp.active_backend();
                         controller->set_backend_name(backend_label(last_reported_backend));
@@ -517,7 +521,12 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
                             bypass_active ? "BYPASS" : backend_label(interp.active_backend()),
                             dt_ms,
                             overlay.tearing_enabled() ? " VRR" : "");
-                        interp.render_fps_overlay(out_tex.Get(), hud_buf);
+                        std::string hud_text = hud_buf;
+                        const auto& score = interp.frame_score_stats();
+                        if (interp.shader_params().min_frame_score > 0.0f && score.last_score >= 0.0 && !bypass_active) {
+                            hud_text += " | " + std::to_string(std::llround(score.last_score)) + (score.repeating ? " REP" : "");
+                        }
+                        interp.render_fps_overlay(out_tex.Get(), hud_text);
                     }
 
                     if (!overlay.wait_for_frame_latency(100)) {

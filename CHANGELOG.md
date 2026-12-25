@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Repeat the last frame instead of showing a bad one (Windows, off by default):** Every generated frame gets a score from 0 to 100, the share of the picture whose motion can be trusted. Set a minimum with the **Min. Score** slider in **Test & Tune...** (Advanced), `"min_frame_score"` in `settings.json` or a profile, or `--min-score`. Frames below it are replaced by a repeat of the last real frame. The lab shows the current score and how many frames were repeated, and the FPS overlay shows the score while a minimum is set. Scoring costs about `0.01 ms` per game frame.
+
 ### Changed
 - **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` of pass time per game frame at `1440p` on an RTX 2080. Together with the icon fix below, frame generation now costs a GPU-limited game about `3.2 ms` per frame in `Quality` and `Balanced` and `2.0` in `Performance`, against `2.6`, `2.5` and `1.4` before. In `Performance` the HUD score drops by `0.06 dB`.
 - **HUD icons stay whole (HLSL, Vulkan, Metal):** Moving scenery no longer eats into the solid inside of icons and key caps. It costs about `0.03 ms` per generated frame. Thin text and bars over fast, detailed scenery can still break up.

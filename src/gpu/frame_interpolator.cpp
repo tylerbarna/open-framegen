@@ -64,6 +64,7 @@ FrameInterpolator::FrameInterpolator(
     cs_disocclusion_       = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSDisocclusion");
     cs_motion_cells_       = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSMotionCells");
     cs_motion_regions_     = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSMotionRegions");
+    cs_frame_score_        = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSFrameScore");
     cs_hud_mask_           = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudMask");
     cs_hud_dilate_         = compile_compute_shader(device_, (base / L"hud_mask.hlsl").wstring(), "CSHudDilate");
     cs_warp_composite_     = compile_compute_shader(device_, (base / L"warp_composite.hlsl").wstring(), "CSWarpComposite");
@@ -119,6 +120,17 @@ FrameInterpolator::FrameInterpolator(
     cut_stg_desc.MiscFlags = 0;
     throw_if_failed(device_->CreateBuffer(&cut_stg_desc, nullptr, &cut_flag_staging_), "CreateBuffer(cut_flag_staging) failed");
 
+    const uint32_t score_init[3] = {0u, 0u, 0u};
+    D3D11_SUBRESOURCE_DATA score_data{score_init, 0, 0};
+    cut_desc.ByteWidth = sizeof(score_init);
+    uav_desc.Buffer.NumElements = 3;
+    srv_desc.Buffer.NumElements = 3;
+    cut_stg_desc.ByteWidth = sizeof(score_init);
+    throw_if_failed(device_->CreateBuffer(&cut_desc, &score_data, &score_buf_), "CreateBuffer(score) failed");
+    throw_if_failed(device_->CreateUnorderedAccessView(score_buf_.Get(), &uav_desc, &score_uav_), "CreateUAV(score) failed");
+    throw_if_failed(device_->CreateShaderResourceView(score_buf_.Get(), &srv_desc, &score_srv_), "CreateSRV(score) failed");
+    throw_if_failed(device_->CreateBuffer(&cut_stg_desc, nullptr, &score_staging_), "CreateBuffer(score_staging) failed");
+
     D3D11_QUERY_DESC qd_disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
     D3D11_QUERY_DESC qd_ts{D3D11_QUERY_TIMESTAMP, 0};
     for (int s = 0; s < kQuerySlots; ++s) {
@@ -165,6 +177,10 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
     input_format_ = input_format;
     frame_count_ = 0;
     cut_staging_pending_ = false;
+    score_staging_pending_ = false;
+    score_stats_ = {};
+    const UINT no_score[4] = {0u, 0u, 0u, 0u};
+    context_->ClearUnorderedAccessViewUint(score_uav_.Get(), no_score);
     last_timings_ = {};
     for (auto& aq : analysis_queries_) aq.pending = false;
     for (auto& wq : warp_queries_) wq.pending = false;
@@ -247,6 +263,10 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
 void FrameInterpolator::reset_temporal_state() {
     frame_count_ = 0;
     cut_staging_pending_ = false;
+    score_staging_pending_ = false;
+    score_stats_ = {};
+    const UINT no_score[4] = {0u, 0u, 0u, 0u};
+    context_->ClearUnorderedAccessViewUint(score_uav_.Get(), no_score);
     last_timings_ = {};
     for (auto& aq : analysis_queries_) aq.pending = false;
     for (auto& wq : warp_queries_) wq.pending = false;
@@ -588,6 +608,35 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         context_->CSSetUnorderedAccessViews(0, 1, uavs_r, nullptr);
         dispatch_2d(cs_motion_regions_.Get(), motion_regions_.w, motion_regions_.h, 8u);
         clear_cs_bindings();
+
+        // Score of this frame pair, and whether to repeat the last frame instead of generating
+        update_cb(active_flow_out.w, active_flow_out.h, motion_regions_.w, motion_regions_.h, 0u, 0.5f, cfg_.min_frame_score);
+        ID3D11ShaderResourceView* srvs_s[] = {nullptr, nullptr, nullptr, motion_regions_.srv.Get()};
+        ID3D11UnorderedAccessView* uavs_s[] = {score_uav_.Get()};
+        ID3D11Buffer* cbs_s[] = {cbuffer_.Get()};
+        context_->CSSetShaderResources(0, 4, srvs_s);
+        context_->CSSetUnorderedAccessViews(0, 1, uavs_s, nullptr);
+        context_->CSSetShader(cs_frame_score_.Get(), nullptr, 0);
+        context_->CSSetConstantBuffers(0, 1, cbs_s);
+        context_->Dispatch(1u, 1u, 1u);
+        clear_cs_bindings();
+
+        if (score_staging_pending_) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context_->Map(score_staging_.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+                const auto* v = static_cast<const uint32_t*>(m.pData);
+                score_stats_.repeating = v[0] != 0u;
+                score_stats_.last_score = v[1] / 100.0;
+                ++score_stats_.scored;
+                if (v[0] != 0u) ++score_stats_.repeated;
+                context_->Unmap(score_staging_.Get(), 0);
+                score_staging_pending_ = false;
+            }
+        }
+        if (!score_staging_pending_) {
+            context_->CopyResource(score_staging_.Get(), score_buf_.Get());
+            score_staging_pending_ = true;
+        }
     }
     stamp_analysis(qslot, 4);
 
@@ -651,10 +700,11 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
             active_occ.srv.Get(),
             hud_mask_.srv.Get(),
             cut_flag_srv_.Get(),
-            motion_regions_.srv.Get()
+            motion_regions_.srv.Get(),
+            score_srv_.Get()
         };
         ID3D11UnorderedAccessView* uavs[] = {out_uav};
-        context_->CSSetShaderResources(0, 7, srvs);
+        context_->CSSetShaderResources(0, 8, srvs);
         context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
         clear_cs_bindings();
@@ -683,10 +733,11 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         active_occ.srv.Get(),
         hud_mask_.srv.Get(),
         cut_flag_srv_.Get(),
-        motion_regions_.srv.Get()
+        motion_regions_.srv.Get(),
+        score_srv_.Get()
     };
     ID3D11UnorderedAccessView* uavs[] = {out_uav};
-    context_->CSSetShaderResources(0, 7, srvs);
+    context_->CSSetShaderResources(0, 8, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
     clear_cs_bindings();
@@ -868,6 +919,21 @@ std::vector<uint8_t> FrameInterpolator::download_hud_mask_r8() const {
     }
     context_->Unmap(staging.Get(), 0);
     return out;
+}
+
+double FrameInterpolator::read_frame_score(bool* out_repeating) const {
+    D3D11_BUFFER_DESC desc{};
+    score_staging_->GetDesc(&desc);
+    Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
+    throw_if_failed(device_->CreateBuffer(&desc, nullptr, &staging), "CreateBuffer(score read) failed");
+    context_->CopyResource(staging.Get(), score_buf_.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    throw_if_failed(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m), "Map(score read) failed");
+    const auto* v = static_cast<const uint32_t*>(m.pData);
+    const double score = v[1] / 100.0;
+    if (out_repeating) *out_repeating = v[0] != 0u;
+    context_->Unmap(staging.Get(), 0);
+    return score;
 }
 
 uint32_t FrameInterpolator::read_cut_flag() const {

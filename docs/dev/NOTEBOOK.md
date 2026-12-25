@@ -333,3 +333,33 @@ Now a sample that stands still (under 0.03) and has HUD on three sides is droppe
 - Warp +0.00-0.02 ms, within the scatter.
 - Not worth it: the same test in the normal warp (+0.03-0.05 ms, nothing visible), and filling icons in the mask pass (+0.2 ms per game frame in `Quality`, slightly lower HUD score).
 - Cost to a GPU-limited game, mean of three scenes: NVOFA 1.9 ms, `Quality` 3.2, `Balanced` 3.2, `Performance` 2.0. Measured before the ghost fix.
+
+## 2026-12-24: scoring frames and repeating the last one
+
+Question: can a fast score tell when a generated frame is worse than none? The mean of the motion regions (already computed for the fallback) works: rank correlation with torn blocks 0.91-0.92 in NVOFA, `Quality` and `Performance`, 221 frames from 11 clips. With the share of badly wrong pixels 0.67-0.78.
+
+By distance to the real frame a repeat is almost never better: the generated frame is ahead by 2.8-3.5 dB on average and behind in 10-12 of 221 frames. But that measure punishes a repeat for being late and says little about how tearing looks, so it is a matter of taste: a setting, off by default.
+
+Score = 100 * (1 - mean region), going back to generated frames needs 5 points more. Going back after one good frame, repeated frames / torn blocks left / switches per 100 real frames:
+
+| Minimum | NVOFA | `Quality` | `Performance` |
+| :--- | :--- | :--- | :--- |
+| 40 | 1% / 94% / 2 | 9% / 61% / 10 | 2% / 84% / 3 |
+| 50 | 3% / 85% / 4 | 14% / 49% / 13 | 3% / 82% / 4 |
+| 60 | 9% / 68% / 8 | 22% / 33% / 15 | 6% / 69% / 10 |
+| 70 | 16% / 53% / 10 | 32% / 20% / 14 | 16% / 44% / 14 |
+| 80 | 25% / 37% / 14 | 41% / 12% / 12 | 29% / 20% / 14 |
+
+- The same number means different things per engine. A common scale would be friendlier.
+- The table is for a first rule that went back after one good frame. It left 2-3 single-frame flips per 100 frames, the worst kind of stutter. Going back only after two good frames in a row (**taken**) leaves 0-0.5 and removes more tearing: NVOFA at 60 repeats 13% and removes 43%, `Quality` at 40 13% / 44%, `Performance` at 60 11% / 35%. A wider gap (10 or 15 points) or a fixed hold of 4-6 frames did not do better for the same share of repeats.
+- Repeats land in the fight clips almost only; scrolling, fast pans and running stay at 0% up to 70.
+- Cost about 0.01 ms per real frame. The decision stays on the GPU; the score shown in the app is read back a frame or two late.
+- The built-in test scenes score about 98, so they cannot show the effect. A torn test scene would help.
+
+## 2026-12-25: filling gaps in the HUD mask (not taken)
+
+Faded labels and bars are see-through and the mask catches them in patches, so neighbouring pixels alternate between staying put and moving. Tried in the warp: treat a pixel as HUD where the mask is dense around it (16 samples within 10 x 7 or 16 x 10 px, three thresholds).
+
+- 7 clips, best variant: `Quality` HUD 26.632 -> 26.664, NVOFA 26.772 -> 26.784, whole frame and tearing unchanged.
+- Synthetic scene 2 loses 3.3-4.5 dB HUD, because scenery between HUD parts is frozen too.
+- By eye portraits are a little fuller; labels and the torn scenery around them look the same. What is left there is wrong motion beside the HUD, not the mask.

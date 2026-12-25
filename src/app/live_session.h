@@ -81,6 +81,9 @@ public:
         estimated_input_fps.store(0.0);
         recent_present_dt_ms.store(0.0);
         recent_gpu_ms.store(0.0);
+        frame_score.store(-1.0);
+        scored_frames.store(0);
+        repeated_frames.store(0);
         overlay_paused.store(false);
         bypass_interpolation.store(false);
         no_foreground_gate.store(false);
@@ -164,6 +167,9 @@ public:
     std::atomic<double> estimated_input_fps{0.0};
     std::atomic<double> recent_present_dt_ms{0.0};
     std::atomic<double> recent_gpu_ms{0.0};
+    std::atomic<double> frame_score{-1.0};  // 0 to 100, -1 = none yet
+    std::atomic<uint64_t> scored_frames{0};
+    std::atomic<uint64_t> repeated_frames{0};  // of the scored ones
     std::atomic<bool> overlay_paused{false};
     std::atomic<bool> bypass_interpolation{false};
     std::atomic<bool> no_foreground_gate{false};

@@ -259,6 +259,7 @@ int main(int argc, char** argv) {
         custom.hud_edge_thresh = 0.06f;
         custom.cut_mad_thresh = 0.16f;
         custom.cut_hist_thresh = 0.42f;
+        custom.min_frame_score = 55.0f;
         ofg::apply_shader_params_to_settings(s, custom);
         ASSERT_TRUE(s.hud_strength == "custom", "custom hud_strength tagged");
 
@@ -272,6 +273,7 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(std::abs(resolved.hud_edge_thresh - 0.06f) < 1e-3f, "hud_edge_thresh roundtrip");
         ASSERT_TRUE(std::abs(resolved.cut_mad_thresh - 0.16f) < 1e-3f, "cut_mad_thresh roundtrip");
         ASSERT_TRUE(std::abs(resolved.cut_hist_thresh - 0.42f) < 1e-3f, "cut_hist_thresh roundtrip");
+        ASSERT_TRUE(std::abs(resolved.min_frame_score - 55.0f) < 1e-3f, "min_frame_score roundtrip");
 
         ofg::LiveSessionController ctrl;
         ctrl.set_shader_params(custom);

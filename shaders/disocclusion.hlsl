@@ -304,3 +304,39 @@ void CSMotionRegions(uint3 dtid : SV_DispatchThreadID)
     // Weighted by trust, so that neighbours without a usable motion don't shorten it when the warp interpolates.
     OutCellTex[dtid.xy] = float4(v * use_v, region, use_v);
 }
+
+// Score of the coming generated frames, 0 to 100: the share of the picture whose motion can be trusted. It follows
+// visible tearing closely. Input: the result of CSMotionRegions.
+RWStructuredBuffer<uint> OutScore : register(u0);  // [0] = 1: repeat the last frame instead, [1] = score * 100, [2] = good frames in a row
+groupshared float s_doubt[256];
+
+[numthreads(256, 1, 1)]
+void CSFrameScore(uint3 gtid : SV_GroupThreadID)
+{
+    uint total = dst_level_size.x * dst_level_size.y;
+    float sum = 0.0f;
+    for (uint idx = gtid.x; idx < total; idx += 256u)
+        sum += CellTex.Load(int3(idx % dst_level_size.x, idx / dst_level_size.x, 0)).z;
+    s_doubt[gtid.x] = sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint stride = 128u; stride > 0u; stride >>= 1u)
+    {
+        if (gtid.x < stride)
+            s_doubt[gtid.x] += s_doubt[gtid.x + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (gtid.x == 0u)
+    {
+        float score = 100.0f * saturate(1.0f - s_doubt[0] / float(max(total, 1u)));
+        // _pad2 = lowest score to show, 0 = show all. Going back to generated frames takes 5 points more, twice in a
+        // row: single generated frames between repeats would look like stutter.
+        uint good = (score >= min(_pad2 + 5.0f, 100.0f)) ? min(OutScore[2] + 1u, 2u) : 0u;
+        bool repeating = (OutScore[0] != 0u) ? (good < 2u) : (score < _pad2);
+        OutScore[0] = (_pad2 > 0.0f && repeating) ? 1u : 0u;
+        OutScore[2] = good;
+        OutScore[1] = uint(score * 100.0f + 0.5f);
+    }
+}

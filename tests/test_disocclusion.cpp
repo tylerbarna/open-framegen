@@ -230,6 +230,51 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#ifdef _WIN32
+    // A minimum score above the frame's own repeats the last real frame, and one below it changes nothing.
+    bool repeating = false;
+    const double chaos_score = shader_gpu.interp.read_frame_score(&repeating);
+    const double clean_score = gpu.interp.read_frame_score();
+    std::cout << "Frame score: clean " << clean_score << ", unmatchable patch " << chaos_score << "\n";
+    if (repeating || chaos_score > clean_score - 5.0 || chaos_score < 10.0) {
+        std::cerr << "FAIL: Frame score does not tell a clean frame from a torn one\n";
+        return 1;
+    }
+    for (const double offset : {-3.0, 3.0}) {
+        ofg_test::GpuTestSession picky(force_warp, ofg::BackendKind::Hlsl);
+        ofg::ShaderParamsConfig params{};
+        params.min_frame_score = static_cast<float>(chaos_score + offset);
+        picky.interp.set_shader_params(params);
+        picky.initialize(W, H);
+        auto in = picky.create_input(W, H);
+        auto out = picky.create_output(W, H);
+        for (const auto& frame : chaos) {
+            picky.upload_rgba8(in, frame, W, H);
+            picky.push_frame(in);
+        }
+        picky.render_phase(0.5f, out);
+        const auto px = picky.download_rgba8(out, W, H);
+        if (px != (offset > 0.0 ? chaos[1] : chaos_px)) {
+            std::cerr << "FAIL: Minimum score " << params.min_frame_score << " did not pick the right frame\n";
+            return 1;
+        }
+        picky.render_phase(1.0f, out);
+        if (picky.download_rgba8(out, W, H) != chaos[2]) {
+            std::cerr << "FAIL: A real frame was replaced by a repeat\n";
+            return 1;
+        }
+        // Going back to generated frames takes two good ones in a row.
+        for (const bool expected : {offset > 0.0, false}) {
+            picky.push_frame(in);
+            picky.interp.read_frame_score(&repeating);
+            if (repeating != expected) {
+                std::cerr << "FAIL: Repeating did not end after exactly two good frames\n";
+                return 1;
+            }
+        }
+    }
+#endif
+
     std::cout << "test_disocclusion passed (" << gpu.backend_tag() << ")\n";
     return 0;
 }

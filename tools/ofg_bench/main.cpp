@@ -525,6 +525,7 @@ int wmain(int argc, wchar_t** argv) {
     std::filesystem::path out_dir;
     std::string eval_mode = "gt";
     int save_diag_every = 15;
+    ofg::ShaderParamsConfig shader_cfg{};
     // Keep every Nth frame and rebuild the N - 1 between. 2 only tests the midpoint; 3 tests 1/3 and 2/3.
     int eval_step = 2;
     bool save_frames = false;
@@ -541,7 +542,7 @@ int wmain(int argc, wchar_t** argv) {
                 << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 6 --game-load --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --timing-frames <dir> --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
-                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-step 2] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
+                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-step 2] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--min-score 0-95] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
             return 0;
         }
         else if (arg == L"--version" || arg == L"-v") {
@@ -574,6 +575,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--save-frames") save_frames = true;
         else if (arg == L"--game-load") game_load = true;
         else if (arg == L"--gpu-stress" && i + 1 < argc) gpu_stress = std::max(0, std::stoi(argv[++i]));
+        else if (arg == L"--min-score" && i + 1 < argc) shader_cfg.min_frame_score = std::clamp(std::stof(argv[++i]), 0.0f, 95.0f);
         else if (arg == L"--warp") force_warp = true;
         else if (arg == L"--backend" && i + 1 < argc) {
             std::string b = wide_to_utf8(argv[++i]);
@@ -626,7 +628,7 @@ int wmain(int argc, wchar_t** argv) {
                 CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)),
                 "CoCreateInstance(WICImagingFactory) failed");
 
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), shader_cfg, {}, backend, quality);
             interp.initialize(width, height);
             interp.set_profiling_enabled(true);
 
@@ -766,7 +768,7 @@ int wmain(int argc, wchar_t** argv) {
             LoadedImage first_img = load_image_rgba_wic(wic.Get(), files[0]);
             width = first_img.width;
             height = first_img.height;
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), shader_cfg, {}, backend, quality);
             interp.initialize(width, height);
             interp.set_profiling_enabled(true);
 
@@ -849,7 +851,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
                     return 1;
                 }
-                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct\n";
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct,score,repeated\n";
             }
 
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
@@ -946,7 +948,10 @@ int wmain(int argc, wchar_t** argv) {
                         csv << ',' << third << ',' << two_thirds << ',';
                         if (has_ui) csv << ui_psnr;
                         // Very high when the recording stored the same frame twice: nothing to interpolate, so skip those rows.
-                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << ',' << torn_pct << '\n';
+                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << ',' << torn_pct;
+                        bool repeating = false;
+                        const double score = interp.read_frame_score(&repeating);
+                        csv << ',' << score << ',' << (repeating ? 1 : 0) << '\n';
                     }
                 }
                 if (csv.is_open()) csv_prev = std::move(curr_even.rgba);
@@ -1013,7 +1018,7 @@ int wmain(int argc, wchar_t** argv) {
             LoadedImage first_img = load_image_rgba_wic(wic.Get(), files[0]);
             width = first_img.width;
             height = first_img.height;
-            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
+            ofg::FrameInterpolator interp(ctx.device(), ctx.context(), shader_cfg, {}, backend, quality);
             interp.initialize(width, height);
             interp.set_profiling_enabled(true);
 
@@ -1106,7 +1111,7 @@ int wmain(int argc, wchar_t** argv) {
             height = timing_imgs[0].height;
         }
 
-        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), {}, {}, backend, quality);
+        ofg::FrameInterpolator interp(ctx.device(), ctx.context(), shader_cfg, {}, backend, quality);
         interp.initialize(width, height);
         interp.set_profiling_enabled(true);
 

@@ -99,6 +99,7 @@ void print_help() {
         << "  --adapter <idx|name>    GPU adapter selection: auto (default), adapter index, or name substring\n"
         << "  --capture <mode>        Capture backend: auto (default), wgc, or dxgi\n"
         << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
+        << "  --min-score <0-95>      Repeat the last frame when a generated one scores lower (default 0 = never)\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / FreeSync / G-Sync)\n"
         << "  --show-fps              Draw compact on-screen FPS / backend / frame-time HUD\n"
@@ -285,6 +286,14 @@ int wmain(int argc, wchar_t** argv) {
                 } else {
                     throw std::runtime_error("Invalid --hud value: " + h);
                 }
+            } else if (arg == "--min-score" && i + 1 < argc) {
+                const std::string& v = args_u8[++i];
+                char* end = nullptr;
+                const double score = std::strtod(v.c_str(), &end);
+                if (end == v.c_str() || *end != '\0' || !(score >= 0.0 && score <= 95.0)) {
+                    throw std::runtime_error("Invalid --min-score value (0 to 95): " + v);
+                }
+                cfg.shader.min_frame_score = static_cast<float>(score);
             } else {
                 throw std::runtime_error("Unknown or incomplete argument: " + arg);
             }

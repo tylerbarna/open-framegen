@@ -72,6 +72,17 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
+#### Skipping bad frames
+Fast fights and full-screen effects can tear generated frames. With a minimum score, OpenFrameGen repeats the last real frame instead: no tearing, but motion is less smooth while it lasts. It is off by default and currently works on Windows only.
+
+Set it with the **Min. Score** slider in **Test & Tune...** > **Advanced**, or with `--min-score`. Turn on the FPS overlay to see the score in your game (`REP` = repeating). Scores depend on the engine, so start from these values, measured on 11 clips with mostly action scenes:
+
+| Engine | Start with | Frames repeated | Tearing removed |
+| :--- | :--- | :--- | :--- |
+| `NVOFA` (`Quality`) | `60` | `13%` | `43%` |
+| `HLSL` (`Quality`) | `40` | `13%` | `44%` |
+| `HLSL` (`Performance`) | `60` | `11%` | `35%` |
+
 Settings and per-window profiles are saved locally in `%APPDATA%\OpenFrameGen\settings.json`.
 
 ### CLI (`open-framegen.exe`)
