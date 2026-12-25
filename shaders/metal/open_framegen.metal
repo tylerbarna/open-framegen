@@ -1253,6 +1253,17 @@ inline bool IsInsideHud(texture2d<float, access::sample> HudMaskTex, int2 px, ui
     return found.x + found.y + found.z + found.w >= 3u;
 }
 
+// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
+inline float OutsideIcon(texture2d<float, access::sample> PrevTex, texture2d<float, access::sample> CurrTex,
+                         texture2d<float, access::sample> HudMaskTex, float2 p, float2 inv_full, uint2 full_size)
+{
+    float3 d = abs(PrevTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb - CurrTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb);
+    float result = 1.0f;
+    if (max(d.r, max(d.g, d.b)) < 0.03f)
+        result = IsInsideHud(HudMaskTex, int2(p), full_size) ? 0.0f : 1.0f;
+    return result;
+}
+
 kernel void CSWarpComposite(
     texture2d<float, access::sample> PrevTex [[texture(0)]],
     texture2d<float, access::sample> CurrTex [[texture(1)]],
@@ -1352,14 +1363,24 @@ kernel void CSWarpComposite(
             float rw0 = (all(r0 >= 0.0f) && all(r0 <= fsize)) ? (1.0f - params.alpha) : 0.0f;
             float rw1 = (all(r1 >= 0.0f) && all(r1 <= fsize)) ? params.alpha : 0.0f;
             // Keep HUD pixels out of the scenery.
-            rw0 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r0 * inv_full, level(0.0f)).r, 0.02f);
-            rw1 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r1 * inv_full, level(0.0f)).r, 0.02f);
-            float4 moved = (rw0 * PrevTex.sample(kLinearClamp, r0 * inv_full, level(0.0f))
-                          + rw1 * CurrTex.sample(kLinearClamp, r1 * inv_full, level(0.0f))) / max(rw0 + rw1, 1e-5f);
+            float offered = rw0 + rw1;
+            rw0 *= 1.0f - HudMaskTex.sample(kLinearClamp, r0 * inv_full, level(0.0f)).r;
+            rw1 *= 1.0f - HudMaskTex.sample(kLinearClamp, r1 * inv_full, level(0.0f)).r;
+            float4 m0 = PrevTex.sample(kLinearClamp, r0 * inv_full, level(0.0f));
+            float4 m1 = CurrTex.sample(kLinearClamp, r1 * inv_full, level(0.0f));
+            // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
+            float3 md = abs(m0.rgb - m1.rgb);
+            if (max(md.r, max(md.g, md.b)) > 0.06f) {
+                rw0 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r0, inv_full, params.full_size);
+                rw1 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r1, inv_full, params.full_size);
+            }
+            float4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5f);
+            // The less of the two samples is left, the less there is to move: go back to the plain mix.
+            float usable = saturate(1.5f * (rw0 + rw1) / max(offered, 1e-5f) - 0.5f);
             // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
             float3 pd = abs(PrevTex.read(dtid).rgb - CurrTex.read(dtid).rgb);
             float changed = saturate((max(pd.r, max(pd.g, pd.b)) - 0.02f) / 0.04f);
-            calm = mix(calm, moved, (rw0 + rw1 > 0.0f) ? region.w * changed : 0.0f);
+            calm = mix(calm, moved, region.w * changed * usable);
         }
     }
 

@@ -99,6 +99,17 @@ bool IsInsideHud(int2 px)
     return found.x + found.y + found.z + found.w >= 3u;
 }
 
+// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
+float OutsideIcon(float2 p, float2 inv_full)
+{
+    float3 d = abs(PrevTex.SampleLevel(LinearClamp, p * inv_full, 0.0f).rgb - CurrTex.SampleLevel(LinearClamp, p * inv_full, 0.0f).rgb);
+    float result = 1.0f;
+    [branch]
+    if (max(d.r, max(d.g, d.b)) < 0.03f)
+        result = IsInsideHud(int2(p)) ? 0.0f : 1.0f;
+    return result;
+}
+
 // Group size must match kWarpGroup in frame_interpolator.cpp.
 [numthreads(8, 8, 1)]
 void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
@@ -202,14 +213,26 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
             float rw0 = (all(r0 >= 0.0f) && all(r0 <= fsize)) ? (1.0f - alpha) : 0.0f;
             float rw1 = (all(r1 >= 0.0f) && all(r1 <= fsize)) ? alpha : 0.0f;
             // Keep HUD pixels out of the scenery.
-            rw0 *= max(1.0f - HudMaskTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f), 0.02f);
-            rw1 *= max(1.0f - HudMaskTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f), 0.02f);
-            float4 moved = (rw0 * PrevTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f)
-                          + rw1 * CurrTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f)) / max(rw0 + rw1, 1e-5f);
+            float offered = rw0 + rw1;
+            rw0 *= 1.0f - HudMaskTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f);
+            rw1 *= 1.0f - HudMaskTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f);
+            float4 m0 = PrevTex.SampleLevel(LinearClamp, r0 * inv_full, 0.0f);
+            float4 m1 = CurrTex.SampleLevel(LinearClamp, r1 * inv_full, 0.0f);
+            // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
+            float3 md = abs(m0.rgb - m1.rgb);
+            [branch]
+            if (max(md.r, max(md.g, md.b)) > 0.06f)
+            {
+                rw0 *= OutsideIcon(r0, inv_full);
+                rw1 *= OutsideIcon(r1, inv_full);
+            }
+            float4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5f);
+            // The less of the two samples is left, the less there is to move: go back to the plain mix.
+            float usable = saturate(1.5f * (rw0 + rw1) / max(offered, 1e-5f) - 0.5f);
             // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
             float3 pd = abs(PrevTex.Load(int3(px, 0)).rgb - CurrTex.Load(int3(px, 0)).rgb);
             float changed = saturate((max(pd.r, max(pd.g, pd.b)) - 0.02f) / 0.04f);
-            calm = lerp(calm, moved, (rw0 + rw1 > 0.0f) ? region.w * changed : 0.0f);
+            calm = lerp(calm, moved, region.w * changed * usable);
         }
     }
 

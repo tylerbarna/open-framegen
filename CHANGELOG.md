@@ -7,8 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` per game frame at `1440p` on an RTX 2080. In `Performance` the HUD score drops by `0.07 dB`.
+- **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` of pass time per game frame at `1440p` on an RTX 2080. Together with the icon fix below, frame generation now costs a GPU-limited game about `3.2 ms` per frame in `Quality` and `Balanced` and `2.0` in `Performance`, against `2.6`, `2.5` and `1.4` before. In `Performance` the HUD score drops by `0.06 dB`.
 - **HUD icons stay whole (HLSL, Vulkan, Metal):** Moving scenery no longer eats into the solid inside of icons and key caps. It costs about `0.03 ms` per generated frame. Thin text and bars over fast, detailed scenery can still break up.
+- **No more ghost icons (all backends):** Where no motion fits, the scenery beside a HUD icon could show a shifted copy of it. Samples from the solid inside of an icon are now left out.
 
 ## [0.3.0] - 2026-12-24
 

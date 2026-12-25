@@ -322,3 +322,14 @@ RTX 2080, 7 action clips, `Quality`, whole frame / HUD dB:
 - 11 clips, HUD: `Quality` 28.247 -> 28.293, `Balanced` 28.215 -> 28.254, `Performance` 26.083 -> 26.256, NVOFA 28.604 -> 28.636.
 - Warp +0.03-0.04 ms per generated frame. Two thirds of that is reading the two frames once more. Splitting the test into nested branches made it slower (+0.07-0.09).
 - Left: a few dots beside labels, and one frame of a scrolling menu lost 0.37 dB (35.8 -> 35.4).
+
+## 2026-12-24: ghost copies of icons
+
+Beside a key cap there were shifted copies of it. Coloring pixels by code path showed that they come from the fallback that moves both frames along with their surroundings, not from the normal warp. Its HUD check used the mask, which has edges only, with a 2% floor that let a lone HUD sample through at full strength.
+
+Now a sample that stands still (under 0.03) and has HUD on three sides is dropped, and the fallback returns to the plain mix as samples are lost.
+
+- 11 clips, whole frame / HUD: `Quality` 27.967 / 28.293 -> 27.969 / 28.305, `Balanced` 27.894 / 28.254 -> 27.896 / 28.266, `Performance` 27.439 / 26.256 -> 27.439 / 26.263, NVOFA 28.727 / 28.636 -> 28.730 / 28.650. No frame moved by more than 0.2 dB in `Quality` or NVOFA.
+- Warp +0.00-0.02 ms, within the scatter.
+- Not worth it: the same test in the normal warp (+0.03-0.05 ms, nothing visible), and filling icons in the mask pass (+0.2 ms per game frame in `Quality`, slightly lower HUD score).
+- Cost to a GPU-limited game, mean of three scenes: NVOFA 1.9 ms, `Quality` 3.2, `Balanced` 3.2, `Performance` 2.0. Measured before the ghost fix.
