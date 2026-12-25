@@ -300,3 +300,25 @@ RTX 2080, `Quality`, 7 action clips, mean dB (whole frame / worst synthetic scen
 - By eye the gain is far larger than the numbers. Even the worst frames by score look much better: sharp but slightly off in time costs more dB than a double image.
 - Flow pass +0.12-0.15 ms per real frame on game frames (first version +0.30). Cost to the game, old / new / new / old: `Quality` 2.19 / 2.71 / 2.90 / 2.82, `Performance` 1.39 / 1.50 / 1.74 / 1.56.
 - New weak spot: HUD icons that the mask misses lose pixels to scenery that now moves correctly.
+
+## 2026-12-24: keeping HUD icons whole
+
+The mask marks HUD edges and grows them by 2 px, so the inside of a larger icon is not covered. It used to hide behind wrong motion; with correct motion the scenery is drawn through it.
+
+Rule in the warp: keep a pixel whose change between the frames is under 15% (fading out by 35%) of what the warp wants to change, if the mask is found in 3 of 4 directions within 30 px.
+
+RTX 2080, 7 action clips, `Quality`, whole frame / HUD dB:
+
+| Variant | Shader flow | NVOFA |
+| :--- | :--- | :--- |
+| Before | 26.792 / 26.573 | 27.474 / 26.712 |
+| Keep every unchanged pixel, no surroundings test | 26.595 / 26.582 | 27.139 / 26.700 |
+| Unchanged = under 0.02 | 26.799 / 26.602 | 27.481 / 26.730 |
+| Unchanged = relative (**taken**, acting above 0.08) | 26.801 / 26.618 | 27.487 / 26.753 |
+| Relative, 5 steps up to 22 px | 26.801 / 26.613 | 27.486 / 26.750, small bites remain |
+
+- The surroundings test is needed: sky does not change either while a pillar crosses it between the frames.
+- A fixed limit misses slightly see-through icons, which change a little with the scene.
+- 11 clips, HUD: `Quality` 28.247 -> 28.293, `Balanced` 28.215 -> 28.254, `Performance` 26.083 -> 26.256, NVOFA 28.604 -> 28.636.
+- Warp +0.03-0.04 ms per generated frame. Two thirds of that is reading the two frames once more. Splitting the test into nested branches made it slower (+0.07-0.09).
+- Left: a few dots beside labels, and one frame of a scrolling menu lost 0.37 dB (35.8 -> 35.4).

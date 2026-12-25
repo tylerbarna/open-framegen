@@ -1238,6 +1238,21 @@ inline float4 CompositeStationaryHud(float4 p_px, float4 c_px, float alpha, floa
     return mix(ui_near, mix(p_px, c_px, alpha), trans_t);
 }
 
+// True where HUD edges surround this pixel: the mask is found in at least three of four directions.
+inline bool IsInsideHud(texture2d<float, access::sample> HudMaskTex, int2 px, uint2 full_size)
+{
+    const int kSteps[7] = { 3, 5, 8, 12, 17, 23, 30 };
+    const int2 kDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    uint4 found = uint4(0u, 0u, 0u, 0u);
+    for (int s = 0; s < 7; ++s) {
+        for (int d = 0; d < 4; ++d) {
+            if (HudMaskTex.read(ClampCoord(px + kDirs[d] * kSteps[s], full_size)).r > 0.5f)
+                found[d] = 1u;
+        }
+    }
+    return found.x + found.y + found.z + found.w >= 3u;
+}
+
 kernel void CSWarpComposite(
     texture2d<float, access::sample> PrevTex [[texture(0)]],
     texture2d<float, access::sample> CurrTex [[texture(1)]],
@@ -1416,6 +1431,17 @@ kernel void CSWarpComposite(
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
         warped = mix(warped, calm, region_bad);
     }
+
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    float3 here = PrevTex.read(dtid).rgb;
+    float3 hd = abs(CurrTex.read(dtid).rgb - here);
+    float3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0f - saturate((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01f) - 0.15f) / 0.20f);
+    if (keep > hud && wanted > 0.08f)
+        hud = IsInsideHud(HudMaskTex, int2(dtid), params.full_size) ? keep : hud;
 
     if (hud > 0.001f) {
         float4 ui_src = CompositeStationaryHud(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha, params.hud_diff_thresh);

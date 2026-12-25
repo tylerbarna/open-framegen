@@ -71,7 +71,7 @@ All passes share texture contracts so `NVOFA` and the three `HLSL` quality prese
 - **Pass 1B (`src/gpu/nvof_backend.cpp`, `shaders/nvof_convert.hlsl`):** Uses `NV_OF_MODE_OPTICALFLOW` on a `4x4` grid (`S10.5` fixed-point) on supported NVIDIA GPUs (Turing `TU10x` and newer, excluding `TU117`). Probes `nvCreateOpticalFlowD3D11` and `NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES` directly so GTX 10-series and GTX 1650 GPUs fall back cleanly to HLSL.
 - **Pass 2 (`shaders/disocclusion.hlsl`):** Multi-span flow divergence and warp-asymmetry check producing directional occlusion weights `(c_prev, c_curr)`. `CSMotionCells` and `CSMotionRegions` then rate the motion in `16x16` px cells and mark areas where it is noise; Pass 4 mixes both frames there, moved along with the surrounding motion where that fits better.
 - **Pass 3 (`shaders/hud_mask.hlsl`):** 3-frame temporal stationarity (constant colour, or for see-through HUD a constant edge) + running edge average over about 12 frames for HUD over busy scenery + Sobel/ridge edge detector + neighborhood motion check + morphological dilation with seed early-out.
-- **Pass 4 (`shaders/warp_composite.hlsl`):** Phase-`alpha` Catmull-Rom 5-tap bicubic (or bilinear in `Performance`) warp with occlusion weighting and nearest-in-time static HUD compositing, plus optional VRAM-resident `fps_overlay.hlsl` telemetry pill.
+- **Pass 4 (`shaders/warp_composite.hlsl`):** Phase-`alpha` Catmull-Rom 5-tap bicubic (or bilinear in `Performance`) warp with occlusion weighting and nearest-in-time static HUD compositing (the unchanged inside of an icon counts as HUD when mask pixels surround it), plus optional VRAM-resident `fps_overlay.hlsl` telemetry pill.
 
 ---
 

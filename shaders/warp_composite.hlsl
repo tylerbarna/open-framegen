@@ -80,6 +80,25 @@ float4 CompositeStationaryHud(float4 p_px, float4 c_px)
     return lerp(ui_near, lerp(p_px, c_px, alpha), trans_t);
 }
 
+// True where HUD edges surround this pixel: the mask is found in at least three of four directions.
+bool IsInsideHud(int2 px)
+{
+    static const int kSteps[7] = { 3, 5, 8, 12, 17, 23, 30 };
+    static const int2 kDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    uint4 found = uint4(0u, 0u, 0u, 0u);
+    [loop]
+    for (int s = 0; s < 7; ++s)
+    {
+        [unroll]
+        for (int d = 0; d < 4; ++d)
+        {
+            if (HudMaskTex.Load(int3(ClampCoord(px + kDirs[d] * kSteps[s], full_size), 0)) > 0.5f)
+                found[d] = 1u;
+        }
+    }
+    return found.x + found.y + found.z + found.w >= 3u;
+}
+
 // Group size must match kWarpGroup in frame_interpolator.cpp.
 [numthreads(8, 8, 1)]
 void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
@@ -289,6 +308,18 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
             warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), fade);
         warped = lerp(warped, calm, region_bad);
     }
+
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    float3 here = PrevTex.Load(int3(px, 0)).rgb;
+    float3 hd = abs(CurrTex.Load(int3(px, 0)).rgb - here);
+    float3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0f - saturate((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01f) - 0.15f) / 0.20f);
+    [branch]
+    if (keep > hud && wanted > 0.08f)
+        hud = IsInsideHud(int2(px)) ? keep : hud;
 
     if (hud > 0.001f)
     {

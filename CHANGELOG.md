@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` per game frame at `1440p` on an RTX 2080. HUD icons the mask misses can lose a few pixels to the scenery moving behind them; in `Performance` the HUD score drops by `0.24 dB`.
+- **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` per game frame at `1440p` on an RTX 2080. In `Performance` the HUD score drops by `0.07 dB`.
+- **HUD icons stay whole (HLSL, Vulkan, Metal):** Moving scenery no longer eats into the solid inside of icons and key caps. It costs about `0.03 ms` per generated frame. Thin text and bars over fast, detailed scenery can still break up.
 
 ## [0.3.0] - 2026-12-24
 

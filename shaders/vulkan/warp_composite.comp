@@ -89,6 +89,20 @@ vec4 CompositeStationaryHud(vec4 p_px, vec4 c_px) {
     return mix(ui_near, mix(p_px, c_px, params.alpha), trans_t);
 }
 
+// True where HUD edges surround this pixel: the mask is found in at least three of four directions.
+bool IsInsideHud(ivec2 px) {
+    const int kSteps[7] = int[7](3, 5, 8, 12, 17, 23, 30);
+    const ivec2 kDirs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    uvec4 found = uvec4(0u, 0u, 0u, 0u);
+    for (int s = 0; s < 7; ++s) {
+        for (int d = 0; d < 4; ++d) {
+            if (texelFetch(HudMaskTex, clamp(px + kDirs[d] * kSteps[s], ivec2(0), ivec2(params.full_size) - 1), 0).r > 0.5)
+                found[d] = 1u;
+        }
+    }
+    return found.x + found.y + found.z + found.w >= 3u;
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
@@ -252,6 +266,17 @@ void main() {
             warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
         warped = mix(warped, calm, region_bad);
     }
+
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    vec3 here = texelFetch(PrevTex, px, 0).rgb;
+    vec3 hd = abs(texelFetch(CurrTex, px, 0).rgb - here);
+    vec3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0 - clamp((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01) - 0.15) / 0.20, 0.0, 1.0);
+    if (keep > hud && wanted > 0.08)
+        hud = IsInsideHud(px) ? keep : hud;
 
     if (hud > 0.001) {
         vec4 ui_src = CompositeStationaryHud(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0));
