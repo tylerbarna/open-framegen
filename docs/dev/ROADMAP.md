@@ -23,6 +23,7 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Ghost copies of HUD icons and bars in the scenery | Done where the frames are moved along with their surroundings, and near the screen edge. Faint flecks, small labels and pulsing icons can still leave a copy |
 | HUD icons nibbled by moving scenery | Done for solid icons. Open for thin text and health bars over fast, detailed scenery |
 | Scenery tearing beside HUD elements | On hold. Borrowing motion from further away and a search that ignores HUD brought no visible gain; what is left happens in extreme turns only |
+| Narrow or nearby objects doubled when they move fast against the scenery | Open. Cause known: halfway, the scenery behind fits as well as the object. A search that starts from the frames gained nothing in simulation, so this waits for the small network |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |
 

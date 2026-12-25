@@ -477,3 +477,51 @@ Not taken:
 - Requiring HUD edges on both sides: no better, up to +0.06 ms, and a test scene loses 2.4 dB in the HUD.
 - The same check for pulsing or see-through icons when both samples are on screen: no visible change, +0.015 to +0.05 ms.
 - Keeping everything between two HUD edges in place, so that bars stay whole: HUD +0.14 dB in `Performance`, but -0.02 to -0.03 dB in the picture elsewhere and up to -1.8 dB on single frames, with no visible gain in the crops. The holes in solid bars remain open.
+
+## 2026-12-25: what is left to fix, measured
+
+**Where hidden frames really sit.** Matching each hidden frame against both neighbours gives its position between them. It clusters at 1/3, 1/2 and 2/3 (plus repeats at 0 and 1, which the scores already skip). Instead of the best of three phases, take the phase that belongs to the measured position. That leaves 180 frames, 82 of them true middles.
+
+| True position, dB | v0.3.0 | #15 | Now |
+| :--- | :--- | :--- | :--- |
+| `NVOFA` | 28.286 | 28.298 | 28.309 |
+| `Quality` | 26.574 | 27.232 | 27.538 |
+| `Performance` | 26.212 | 26.862 | 27.223 |
+
+Earlier decisions stand: the wide search and last-frame motion still gain, protecting whole bars still loses. **The default NVIDIA mode has hardly improved since 0.3.0.**
+
+**What the bad blocks are** (NVIDIA mode, 76 true middles, 32x32 px blocks off by more than 8/255, share of their error):
+
+| Share | Kind |
+| :--- | :--- |
+| 26% | Right picture, up to 24 px out of place. Hardly visible |
+| 4% | One straight motion fits both frames: a better search could fix it |
+| 35% | Found in one of the two frames only (covered or uncovered, turning, effects) |
+| 28% | Found in neither (effects, large changes) |
+| 7% | Flat, cannot tell |
+
+So a better motion search has little left to give in the average. The 4% are clearly visible though: a pillar, a person near the camera and parts of a map come out as see-through doubles.
+
+**Why they double.** Halfway, a narrow object has left its old place and not reached its new one, so the scenery behind it fits both frames perfectly there. The match error cannot tell the two apart, and the slower motion wins the tie.
+
+Tried in NVIDIA mode, none taken:
+
+- Fewer votes for the wide search repair (12, 6 or 3 of 25 instead of 19): almost no change in the pictures. It searches at the halfway position too, so it runs into the same tie.
+- Let the object that covers the other win the tie, judged by where the hardware sees the scenery vanish: no change. For these objects the forward and backward motion disagree, so the object's motion is never offered.
+- Also offer motion found in one direction only if the picture confirms it: no visible gain, and a test scene loses 2.7 dB.
+
+**Searching from the frames instead of from the halfway position** (simulated on the 76 true middles at 1/4 size, no shader written): look for each block of the frame before in the frame after and the other way round, keep what agrees, carry it to the halfway position, and put objects in front that are narrower than their own shift.
+
+| Version | Mean gain | Area replaced |
+| :--- | :--- | :--- |
+| 40 px patches, only forward/backward agreement | -0.42 dB | 2.95% |
+| and only where the object is missing from our picture | -0.39 dB | 0.88% |
+| and 12 of 49 neighbours agree, clearly missing | -0.06 dB | 0.12% |
+| looser match, 20 of 49 neighbours | -0.01 dB | 0.06% |
+| 72 px patches, 12 of 49 neighbours | -0.00 dB | 0.05% |
+| 72 px patches, looser match, 20 of 49 neighbours | +0.004 dB | 0.04% |
+| the same, three times better than standing still | +0.002 dB | 0.02% |
+
+The first version does put the pillar in the right place, but only in pieces, and wrong pieces turn up elsewhere. The strict ones leave the pillar and the person doubled. Not built.
+
+**Matching patches has reached its limit here.** What is left needs an idea of what belongs to one object, which is what a small trained network could add, or a different choice for places that cannot be matched: a see-through mix of both frames (now) or one sharp frame that does not move.
