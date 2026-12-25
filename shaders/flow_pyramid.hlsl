@@ -4,9 +4,10 @@ Texture2D<float2> PrevLumaTex   : register(t0);
 Texture2D<float2> CurrLumaTex   : register(t1);
 Texture2D<float2> CoarseFlowTex : register(t2);
 Texture2D<float2> FlowInTex     : register(t0);
-Texture2D<float2> LastFlowTex   : register(t3);
+Texture2D<float2> LastFlowTex   : register(t3);  // the last frame's motion, or the flow hardware's for this frame
 
 RWTexture2D<float2> OutFlowTex  : register(u0);
+RWTexture2D<unorm float4> OutOccTex : register(u1);
 
 // Difference of LumaChroma features.
 float FeatureDiff(float2 a, float2 b)
@@ -86,13 +87,244 @@ float EvalPatchSparse(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
-// Motion of the last frame at this place, in full-size pixels.
+// Motion in LastFlowTex at this place, in full-size pixels.
 float2 LastMotion(float2 uv)
 {
     uint w = 1u;
     uint h = 1u;
     LastFlowTex.GetDimensions(w, h);
     return LastFlowTex.Load(int3(ClampCoord(int2(floor(uv * float2(uint2(w, h)))), uint2(w, h)), 0));
+}
+
+// Shared by the 64 threads that search for one texel of the 1/32 level
+groupshared uint s_go;
+groupshared uint s_near;
+groupshared uint s_far;
+groupshared uint s_known;
+
+// Cost in the high bits and index in the low ones, so that a plain minimum finds the best candidate.
+uint PackCost(float cost, uint index)
+{
+    return (uint(min(cost, 31.0f) * 65536.0f) << 10u) | index;
+}
+
+float2 WideCandidate(uint index, int2 reach)
+{
+    uint across = uint(2 * reach.x + 1);
+    return float2(float(index % across) - float(reach.x), float(index / across) - float(reach.y));
+}
+
+// 1/32 level: finds motion of up to 384 px sideways and 256 px up or down, for fast camera turns. The next level only
+// takes it as a suggestion. One group per texel: there are few texels with hundreds of candidates each, so threads that
+// tried them one after another would leave most of the GPU waiting.
+[numthreads(64, 1, 1)]
+void CSFlowWide(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    float level_scale = float(1u << (pyramid_level + 1u));
+    float2 inv_size = 1.0f / float2(dst_level_size);
+    float2 pos_lvl = float2(gid.xy) + 0.5f;
+
+    // Nothing to search where standing still fits.
+    if (gi == 0u)
+    {
+        s_near = 0xFFFFFFFFu;
+        s_far = 0xFFFFFFFFu;
+        s_known = 0u;
+        s_go = (EvalPatchSAD17(pos_lvl, float2(0.0f, 0.0f), inv_size) > 0.4f) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Within the reach of the next level first. Where that fits, the wide search is not needed.
+    const int2 near_reach = int2(3, 3);
+    const int2 far_reach = int2(12, 8);
+    bool go = s_go != 0u;
+    [branch]
+    if (go && gi < 49u)
+    {
+        float2 cand = WideCandidate(gi, near_reach);
+        InterlockedMin(s_near, PackCost(EvalPatchSparse(pos_lvl, cand, inv_size) + 0.0038f * length(cand), gi));
+    }
+    // The flow hardware's own result, if there is one: where it fits, there is nothing to repair.
+    [branch]
+    if (go && gi == 49u && _pad2 > 0.5f)
+    {
+        float2 known = LastMotion(pos_lvl * inv_size) / level_scale;
+        if (EvalPatchSparse(pos_lvl, known, inv_size) < 0.7f)
+            InterlockedAdd(s_known, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint near_best = s_near;
+    bool is_known = s_known != 0u;
+    bool search_far = go && !is_known && float(near_best >> 10u) > 0.5f * 65536.0f;
+    [branch]
+    if (search_far)
+    {
+        uint best = 0xFFFFFFFFu;
+        [unroll]
+        for (uint n = 0u; n < 7u; ++n)
+        {
+            uint index = gi + 64u * n;
+            float2 cand = WideCandidate(min(index, 424u), far_reach);
+            best = min(best, PackCost(EvalPatchSparse(pos_lvl, cand, inv_size) + 0.0038f * length(cand), min(index, 424u)));
+        }
+        InterlockedMin(s_far, best);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gi == 0u)
+    {
+        float2 best_v = float2(0.0f, 0.0f);
+        [branch]
+        if (is_known)
+        {
+            best_v = LastMotion(pos_lvl * inv_size) / level_scale;
+        }
+        else if (go)
+        {
+            uint far_best = s_far;
+            best_v = (search_far && (far_best >> 10u) < (near_best >> 10u))
+                ? WideCandidate(far_best & 1023u, far_reach)
+                : WideCandidate(near_best & 1023u, near_reach);
+            float best_cost = EvalPatchSAD17(pos_lvl, best_v, inv_size);
+            float2 center = best_v;
+            [unroll]
+            for (uint q = 0u; q < 8u; ++q)
+            {
+                uint k = (q < 4u) ? q : q + 1u;
+                float2 cand = center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < best_cost)
+                {
+                    best_cost = c;
+                    best_v = cand;
+                }
+            }
+        }
+        OutFlowTex[gid.xy] = best_v * level_scale;
+    }
+}
+
+static const float kNoRescue = 30000.0f;  // stands for "keep what the hardware found"
+
+// NVIDIA flow only, 1/8: the wide motion where it fits clearly better than what the hardware found, else kNoRescue.
+// Group size must match kFlowGroup in frame_interpolator.cpp.
+[numthreads(8, 8, 1)]
+void CSFlowRescue(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
+        return;
+
+    float level_scale = float(1u << (pyramid_level + 1u));
+    float2 inv_size = 1.0f / float2(dst_level_size);
+    float2 pos_lvl = float2(dtid.xy) + 0.5f;
+    float2 uv = pos_lvl * inv_size;
+    float2 result = float2(kNoRescue, kNoRescue);
+
+    uint ww = 1u;
+    uint wh = 1u;
+    CoarseFlowTex.GetDimensions(ww, wh);
+    uint2 wsize = uint2(ww, wh);
+    int2 w_base = int2(floor(uv * float2(wsize)));
+    float2 wide = CoarseFlowTex.Load(int3(ClampCoord(w_base, wsize), 0));
+    // The hardware handles motion of up to 64 px well by itself.
+    [branch]
+    if (dot(wide, wide) >= 4096.0f)
+    {
+        // The same vote as in CSFlowLevel: the blocks around must agree, to within 32 px
+        float votes = 0.0f;
+        [unroll]
+        for (int g = 0; g < 25; ++g)
+        {
+            float2 e = CoarseFlowTex.Load(int3(ClampCoord(w_base + int2(g % 5 - 2, g / 5 - 2), wsize), 0)) - wide;
+            votes += (dot(e, e) <= 1024.0f) ? 1.0f : 0.0f;
+        }
+        float now = min(EvalPatchSAD17(pos_lvl, LastMotion(uv) / level_scale, inv_size), EvalPatchSAD17(pos_lvl, float2(0.0f, 0.0f), inv_size));
+        float limit = min(0.9f * now, now - 0.15f);
+        [branch]
+        if (votes >= 19.0f && limit > 0.0f)
+        {
+            float2 center = wide / level_scale;
+            float2 best_v = center;
+            float best = 1e9f;
+            [loop]
+            for (int y = -2; y <= 2; ++y)
+            {
+                [unroll]
+                for (int x = -2; x <= 2; ++x)
+                {
+                    float2 cand = center + float2(float(x), float(y));
+                    float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                    if (c < best)
+                    {
+                        best = c;
+                        best_v = cand;
+                    }
+                }
+            }
+            center = best_v;
+            [unroll]
+            for (uint q = 0u; q < 8u; ++q)
+            {
+                uint k = (q < 4u) ? q : q + 1u;
+                float2 cand = center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < best)
+                {
+                    best = c;
+                    best_v = cand;
+                }
+            }
+            if (best < limit)
+                result = best_v * level_scale;
+        }
+    }
+    OutFlowTex[dtid.xy] = result;
+}
+
+// NVIDIA flow only, 1/4: refines the rescued motion and writes it over the hardware's. Leaves everything else alone.
+// Group size must match kFlowGroup in frame_interpolator.cpp.
+[numthreads(8, 8, 1)]
+void CSFlowRescueFine(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= dst_level_size.x || dtid.y >= dst_level_size.y)
+        return;
+
+    float level_scale = float(1u << (pyramid_level + 1u));
+    float2 inv_size = 1.0f / float2(dst_level_size);
+    float2 pos_lvl = float2(dtid.xy) + 0.5f;
+    uint cw = 1u;
+    uint ch = 1u;
+    CoarseFlowTex.GetDimensions(cw, ch);
+    uint2 csize = uint2(cw, ch);
+    float2 rescue = CoarseFlowTex.Load(int3(ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize), 0));
+    [branch]
+    if (rescue.x < kNoRescue * 0.5f)
+    {
+        float2 best_v = rescue / level_scale;
+        float best = EvalPatchSAD17(pos_lvl, best_v, inv_size);
+        float step = 1.0f;
+        [unroll]
+        for (int i = 0; i < 3; ++i)
+        {
+            float2 center = best_v;
+            [unroll]
+            for (uint q = 0u; q < 8u; ++q)
+            {
+                uint k = (q < 4u) ? q : q + 1u;
+                float2 cand = center + step * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < best)
+                {
+                    best = c;
+                    best_v = cand;
+                }
+            }
+            step *= 0.5f;
+        }
+        OutFlowTex[dtid.xy] = best_v * level_scale;
+        OutOccTex[dtid.xy] = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
 }
 
 // Group size must match kFlowGroup in frame_interpolator.cpp.
@@ -239,7 +471,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         };
         float2 uv = pos_lvl * inv_size;
         float2 to_uv = 1.0f / float2(full_size);
-        bool from_last = false;
+        bool refine = false;
         float last_limit = min(0.9f * best_sad, best_sad - 0.15f);
         [loop]
         for (int t = 0; t < 5; ++t)
@@ -256,19 +488,55 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
                     last_limit = c;
                     best_sad = c;
                     best_v = cand;
-                    from_last = true;
+                    refine = true;
                 }
             }
         }
+        // Motion beyond the reach of this level, from the 1/32 search. That fast is nearly always the camera, so most of
+        // the 5x5 blocks around must report the same motion, to within 2 texels. A lookalike stands alone.
+        float wide_limit = min(0.9f * best_sad, best_sad - 0.15f);
         [branch]
-        if (from_last)
+        if (wide_limit > 0.0f)
         {
-            float2 last_center = best_v;
+            uint ww = 1u;
+            uint wh = 1u;
+            CoarseFlowTex.GetDimensions(ww, wh);
+            uint2 wsize = uint2(ww, wh);
+            int2 w_base = int2(floor(uv * float2(wsize)));
+            float2 wide[25];
+            [unroll]
+            for (int f = 0; f < 25; ++f)
+                wide[f] = CoarseFlowTex.Load(int3(ClampCoord(w_base + int2(f % 5 - 2, f / 5 - 2), wsize), 0)) / level_scale;
+
+            static const int kCenterAndSides[5] = { 12, 11, 13, 7, 17 };
+            [unroll]
+            for (int w = 0; w < 5; ++w)
+            {
+                float2 cand = wide[kCenterAndSides[w]];
+                float votes = 0.0f;
+                [unroll]
+                for (int g = 0; g < 25; ++g)
+                    votes += (dot(wide[g] - cand, wide[g] - cand) <= 4.0f) ? 1.0f : 0.0f;
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (votes >= 19.0f && c < wide_limit)
+                {
+                    wide_limit = c;
+                    best_sad = c;
+                    best_v = cand;
+                    refine = true;
+                }
+            }
+        }
+
+        [branch]
+        if (refine)
+        {
+            float2 refine_center = best_v;
             [unroll]
             for (uint q = 0u; q < 8u; ++q)
             {
                 uint k = (q < 4u) ? q : q + 1u;
-                float2 cand = last_center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float2 cand = refine_center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
                 float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
                 if (c < best_sad)
                 {

@@ -140,10 +140,10 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.83 ms` | `0.30 ms` | `2.79 ms` (`4.25 ms`) | `3.8 ms` | `1.9 ms` |
-| `HLSL` (`Quality`) | `0.56 ms` | `0.32 ms` | `1.56 ms` (`2.04 ms`) | `2.0 ms` | `3.2 ms` |
-| `HLSL` (`Balanced`) | `0.44 ms` | `0.32 ms` | `1.49 ms` (`1.90 ms`) | `1.8 ms` | `3.2 ms` |
-| `HLSL` (`Performance`) | `0.24 ms` | `0.21 ms` | `0.94 ms` (`1.23 ms`) | `1.1 ms` | `2.0 ms` |
+| `NVOFA` (`Quality`) | `1.88 ms` | `0.31 ms` | `2.87 ms` (`3.89 ms`) | `4.0 ms` | `2.4 ms` |
+| `HLSL` (`Quality`) | `0.72 ms` | `0.32 ms` | `1.73 ms` (`2.21 ms`) | `2.0 ms` | `3.5 ms` |
+| `HLSL` (`Balanced`) | `0.60 ms` | `0.32 ms` | `1.70 ms` (`2.07 ms`) | `1.9 ms` | `3.5 ms` |
+| `HLSL` (`Performance`) | `0.40 ms` | `0.21 ms` | `1.11 ms` (`1.45 ms`) | `1.2 ms` | `2.2 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).

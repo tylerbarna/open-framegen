@@ -59,6 +59,9 @@ FrameInterpolator::FrameInterpolator(
     cs_downsample_2x_      = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSDownsample2x");
     cs_scene_cut_          = compile_compute_shader(device_, (base / L"pyramid_cut.hlsl").wstring(), "CSSceneCut");
     cs_flow_level_         = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowLevel");
+    cs_flow_wide_          = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowWide");
+    cs_flow_rescue_        = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowRescue");
+    cs_flow_rescue_fine_   = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowRescueFine");
     cs_flow_level_balanced_= compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowLevelBalanced");
     cs_flow_median_        = compile_compute_shader(device_, (base / L"flow_pyramid.hlsl").wstring(), "CSFlowMedian");
     cs_disocclusion_       = compile_compute_shader(device_, (base / L"disocclusion.hlsl").wstring(), "CSDisocclusion");
@@ -195,13 +198,14 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
 
     uint32_t lw = div_ceil_2(width);
     uint32_t lh = div_ceil_2(height);
-    for (int lvl = 0; lvl < 4; ++lvl) {
+    for (int lvl = 0; lvl < 5; ++lvl) {
         luma_pyr_[0][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
         luma_pyr_[1][lvl] = create_tex2d(lw, lh, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
         lw = div_ceil_2(lw);
         lh = div_ceil_2(lh);
     }
 
+    flow_l4_    = create_tex2d(luma_pyr_[0][4].w, luma_pyr_[0][4].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_l3_    = create_tex2d(luma_pyr_[0][3].w, luma_pyr_[0][3].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_l2_    = create_tex2d(luma_pyr_[0][2].w, luma_pyr_[0][2].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     flow_l1_    = create_tex2d(luma_pyr_[0][1].w, luma_pyr_[0][1].h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
@@ -399,7 +403,7 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     if (frame_count_ > 0) {
         std::swap(ring_[0], ring_[1]);
         std::swap(ring_[1], ring_[2]);
-        for (int lvl = 0; lvl < 4; ++lvl) {
+        for (int lvl = 0; lvl < 5; ++lvl) {
             std::swap(luma_pyr_[0][lvl], luma_pyr_[1][lvl]);
         }
     }
@@ -465,8 +469,8 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         }
     }
 
-    // Build luma pyramid levels 1..3 (overlapped with OFA when NVOFA is active)
-    for (int lvl = 1; lvl < 4; ++lvl) {
+    // Build luma pyramid levels 1..4 (overlapped with OFA when NVOFA is active).
+    for (int lvl = 1; lvl < 5; ++lvl) {
         update_cb(
             luma_pyr_[1][lvl - 1].w, luma_pyr_[1][lvl - 1].h,
             luma_pyr_[1][lvl].w, luma_pyr_[1][lvl].h,
@@ -509,6 +513,17 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
 
     // Pass 1: NVOFA midpoint resolve (or universal HLSL pyramid fallback) -> Median
     bool used_nvof = false;
+    auto run_flow_pass = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, ID3D11ShaderResourceView* other_flow, TexView& out_flow,
+                             ID3D11ComputeShader* shader, ID3D11UnorderedAccessView* out_occ = nullptr) {
+        update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f, used_nvof ? 1.0f : 0.0f);
+        ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv, other_flow};
+        ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get(), out_occ};
+        context_->CSSetShaderResources(0, 4, srvs);
+        context_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+        dispatch_2d(shader, out_flow.w, out_flow.h, (lvl == 4) ? 1u : kFlowGroup);  // the wide search uses a group per texel
+        clear_cs_bindings();
+    };
+
     if (nvof_submitted) {
         if (can_copy_cut && cut_flag_staging_) {
             context_->CopyResource(cut_flag_staging_.Get(), cut_flag_buf_.Get());
@@ -526,6 +541,12 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
             flow_l1_.h,
             nvof_occ_.uav.Get());
         used_nvof = true;
+
+        // The flow hardware loses very fast camera turns. Search for them ourselves, and repair its result where that
+        // fits clearly better.
+        run_flow_pass(4, nullptr, flow_l1_.srv.Get(), flow_l4_, cs_flow_wide_.Get());
+        run_flow_pass(2, flow_l4_.srv.Get(), flow_l1_.srv.Get(), flow_l2_, cs_flow_rescue_.Get());
+        run_flow_pass(1, flow_l2_.srv.Get(), nullptr, flow_l1_, cs_flow_rescue_fine_.Get(), nvof_occ_.uav.Get());
     }
 
     const bool perf_eighth = (active_backend_ == BackendKind::Hlsl && active_quality_ == QualityPreset::Performance);
@@ -534,15 +555,10 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
         // Not overwritten until the median below, so it still holds the last frame's motion.
         ID3D11ShaderResourceView* last_flow = (frame_count_ > 2) ? (perf_eighth ? flow_final_8_ : flow_final_).srv.Get() : nullptr;
         auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow, ID3D11ComputeShader* shader) {
-            update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
-            ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv, last_flow};
-            ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
-            context_->CSSetShaderResources(0, 4, srvs);
-            context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-            dispatch_2d(shader, out_flow.w, out_flow.h, kFlowGroup);
-            clear_cs_bindings();
+            run_flow_pass(lvl, coarse_srv, last_flow, out_flow, shader);
         };
-        run_flow_lvl(3, nullptr, flow_l3_, cs_flow_level_.Get());
+        run_flow_lvl(4, nullptr, flow_l4_, cs_flow_wide_.Get());
+        run_flow_lvl(3, flow_l4_.srv.Get(), flow_l3_, cs_flow_level_.Get());
         run_flow_lvl(2, flow_l3_.srv.Get(), flow_l2_, cs_flow_level_.Get());
         if (!perf_eighth) {
             ID3D11ComputeShader* lvl1_cs = (active_quality_ == QualityPreset::Balanced)

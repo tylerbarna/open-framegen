@@ -150,6 +150,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_luma_half_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_downsample_2x_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_scene_cut_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_wide_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_rescue_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_rescue_fine_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_balanced_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_median_;
@@ -164,9 +167,10 @@ private:
 
     // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)
     TexView ring_[3];
-    TexView luma_pyr_[2][4]; // levels 0..3 -> 1/2, 1/4, 1/8, 1/16
+    TexView luma_pyr_[2][5]; // levels 0..4 -> 1/2, 1/4, 1/8, 1/16, 1/32
 
     // Motion & mask buffers
+    TexView flow_l4_;     // 1/32
     TexView flow_l3_;     // 1/16
     TexView flow_l2_;     // 1/8
     TexView flow_l1_;     // 1/4 raw

@@ -407,3 +407,47 @@ Not taken:
 - Every second position in the wide search, then refine: another -0.03 ms at best, but fast synthetic scenes fall from 33 to 26 dB.
 - No wide search at all, last frame's motion only: -0.05 ms, but single frames lose up to 2.5 dB.
 - Last frame's motion before the wide search: +0.04 dB on 7 clips, but on all 11 `Performance` loses 0.09 dB in the HUD and 0.2 dB on a menu clip. **Check on all clips before believing a gain this small.**
+
+## 2026-12-25: finer search levels, and motion beyond 96 px
+
+**Unrolling the finer levels** (`1/8`, `1/4`) like the coarsest one: no gain, -1% to +8% flow time. They have enough pixels to keep the GPU busy.
+
+**The worst frames** (20 of them hold a third of all torn blocks) turned out to be double images of the whole screen: 250-350 px of motion per frame, against a reach of 96 px. Fix: a `1/32` level with a search of +/-12 x +/-8 texels, offered to `1/16` as extra candidates. `Quality`, 11 clips, baseline 28.067:
+
+| Variant | Image | Note |
+| :--- | :--- | :--- |
+| Must be clearly better, no vote | lower (7 clips: -0.12) | Many false matches; two test scenes lose 10 dB |
+| 9 of 25 blocks agree | 28.091 | One test scene still fails |
+| 14 of 25 | 28.175 | 17 frames worse by over 0.3 dB |
+| 19 of 25 (**taken**) | 28.176 | 7 worse, 11 better, best +3.0 |
+
+Making it cheap (flow time `Quality` / `Performance`, 0.63 / 0.27 without it):
+
+| Variant | Flow ms | Image |
+| :--- | :--- | :--- |
+| 17-point patch, +/-12 x +/-12 | 0.99 / 0.64 | 28.176 |
+| 9-point patch | 0.83 / 0.47 | 28.177 |
+| and +/-8 vertically, near search first (**taken**) | 0.74 / 0.37 | 28.171 |
+| near search counts as good up to 0.8 instead of 0.5 | 0.72 / 0.36 | 28.152, the best frame loses 1.5 dB again |
+| every second block only | 0.75 / 0.40 | 28.134 |
+
+- Final, all presets: `Quality` 28.171, `Balanced` 28.106, `Performance` 27.670; HUD -0.01 / -0.01 / -0.05.
+- Cost to the game against main, alternating: +0.2 to +0.3 ms. That puts `Quality` at about 3.8 ms on a warm GPU, further above the 3 ms goal.
+- **The score hides most of this gain.** The two frames that lose most (-0.9 dB) look far better: a sharp picture a few pixels off scores below a see-through double. Look at the pictures.
+- New test: 200 px per frame on a random texture. Exact with the wide search, 17 dB without.
+- fxc gives up on 25 unrolled candidates (over 100 s). Blocks of 5 compile fine.
+- Still doubled: small fast objects (creatures, people walking past), since the vote only trusts large areas.
+
+## 2026-12-25: very fast turns with NVIDIA flow, and a cheaper wide search
+
+NVIDIA flow follows most fast turns by itself. At about 260 px per frame (map pan) it breaks into three overlapping copies; in the synthetic test 320 px gives 16 dB. Fix: run the `1/32` search after the hardware, refine at `1/8` and `1/4`, and overwrite only where that fits clearly better.
+
+- 11 clips: 28.730 -> 28.741 dB, HUD 28.650 -> 28.655, torn 0.263 -> 0.258. One of 221 frames gains clearly (+1.4 dB, broken to readable), none loses more than 0.1.
+- Also for motion under 64 px: not taken, a synthetic scene lost 3.6 dB.
+
+**Where the time went:** the extra passes cost next to nothing by themselves, the search does. 3600 texels with 425 candidates each, one after another, is the same waiting problem as at `1/16`. Now one thread group per texel: 64 threads share the candidates and keep the best with `InterlockedMin`.
+
+- Added flow time in `Quality` 0.07-0.10 -> 0.05-0.06 ms, identical picture on all clips.
+- Skipping texels where the hardware's motion fits (cost under 0.7): added flow time with NVIDIA about 0.1 -> 0.06 ms, same quality. With 1.2 the map pan loses 1.0 dB.
+- Skipping where the last frame's motion fits, for the shader modes: no time saved, -0.03 dB. Not taken.
+- Cost to the game, alternating with the build before the wide search: NVIDIA +0.17 ms.
