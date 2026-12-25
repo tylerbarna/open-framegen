@@ -71,6 +71,22 @@ float EvalPatchSAD17(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
     return cost;
 }
 
+// Every other point of a 5x5 patch: enough to rank far candidates.
+float EvalPatchSparse(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
+    float cost = 0.0;
+    for (int oy = -2; oy <= 2; oy += 2) {
+        for (int ox = -2; ox <= 2; ox += 2) {
+            vec2 p = pos_lvl + vec2(float(ox), float(oy));
+            vec2 uv_prev = (p - 0.5 * v_lvl) * inv_size;
+            vec2 uv_curr = (p + 0.5 * v_lvl) * inv_size;
+            vec2 l0 = textureLod(PrevLumaTex, uv_prev, 0.0).rg;
+            vec2 l1 = textureLod(CurrLumaTex, uv_curr, 0.0).rg;
+            cost += FeatureDiff(l0, l1);
+        }
+    }
+    return cost;
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.dst_level_size.x || dtid.y >= params.dst_level_size.y)
@@ -81,16 +97,16 @@ void main() {
     vec2 pos_lvl = vec2(dtid) + 0.5;
 
     if (params.pyramid_level >= 3u) {
-        const float mag_reg = 0.0020;
+        const float mag_reg = 0.0038;
         vec2 best_v = vec2(0.0, 0.0);
-        float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+        float best_cost = EvalPatchSAD17(pos_lvl, best_v, inv_size);
 
         for (int sy = -1; sy <= 1; ++sy) {
             for (int sx = -1; sx <= 1; ++sx) {
                 if (sx == 0 && sy == 0)
                     continue;
                 vec2 cand = 0.5 * vec2(float(sx), float(sy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -103,7 +119,7 @@ void main() {
                 if (dx == 0 && dy == 0)
                     continue;
                 vec2 cand = vec2(float(dx), float(dy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -112,16 +128,48 @@ void main() {
         }
 
         vec2 half_center = best_v;
-        float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+        float best_sad = EvalPatchSAD17(pos_lvl, best_v, inv_size);
         for (int hy = -1; hy <= 1; ++hy) {
             for (int hx = -1; hx <= 1; ++hx) {
                 if (hx == 0 && hy == 0)
                     continue;
                 vec2 cand = half_center + 0.5 * vec2(float(hx), float(hy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + 0.0005 * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + 0.0010 * length(cand);
                 if (c < best_sad) {
                     best_sad = c;
                     best_v = cand;
+                }
+            }
+        }
+
+        // Fast motion: look up to 6 texels (96 px) away. A far match must be clearly better than the near
+        // one, or repeating patterns would jump by a period. Where the near match is good, none can be.
+        float far_limit = min(0.7 * best_sad, best_sad - 0.8);
+        if (far_limit > 0.0) {
+            float far_cost = 1e9;
+            vec2 far_center = vec2(0.0, 0.0);
+            for (int fy = -6; fy <= 6; ++fy) {
+                for (int fx = -6; fx <= 6; ++fx) {
+                    if (max(abs(fx), abs(fy)) <= 2)
+                        continue;
+                    vec2 cand = vec2(float(fx), float(fy));
+                    float c = EvalPatchSparse(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                    if (c < far_cost) {
+                        far_cost = c;
+                        far_center = cand;
+                    }
+                }
+            }
+
+            best_sad = far_limit;
+            for (int ry = -1; ry <= 1; ++ry) {
+                for (int rx = -1; rx <= 1; ++rx) {
+                    vec2 cand = far_center + 0.5 * vec2(float(rx), float(ry));
+                    float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                    if (c < best_sad) {
+                        best_sad = c;
+                        best_v = cand;
+                    }
                 }
             }
         }
@@ -136,13 +184,18 @@ void main() {
     ivec2 c_base = ClampCoord(ivec2(floor(pos_lvl * inv_size * vec2(csize))), csize);
 
     vec2 pred_center = texelFetch(CoarseFlowTex, c_base, 0).xy / level_scale;
-    vec2 cands[6];
+    // Four direct neighbours. The 1/8 level adds four from three texels (48 px) away, so a good vector can
+    // reach a spot where the coarse search found a lookalike.
+    const ivec2 kNear[8] = ivec2[8](
+        ivec2(-1,  0), ivec2( 1,  0), ivec2( 0, -1), ivec2( 0,  1),
+        ivec2(-3,  0), ivec2( 3,  0), ivec2( 0, -3), ivec2( 0,  3)
+    );
+    int num_cands = (params.pyramid_level == 2u) ? 10 : 6;
+    vec2 cands[10];
     cands[0] = vec2(0.0, 0.0);
     cands[1] = pred_center;
-    cands[2] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2(-1,  0), csize), 0).xy / level_scale;
-    cands[3] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 1,  0), csize), 0).xy / level_scale;
-    cands[4] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 0, -1), csize), 0).xy / level_scale;
-    cands[5] = texelFetch(CoarseFlowTex, ClampCoord(c_base + ivec2( 0,  1), csize), 0).xy / level_scale;
+    for (int n = 0; n < 8; ++n)
+        cands[n + 2] = texelFetch(CoarseFlowTex, ClampCoord(c_base + kNear[n], csize), 0).xy / level_scale;
 
     const float mag_reg = (params.pyramid_level == 2u) ? 0.0012 : 0.0002;
     const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008 : 0.0002;
@@ -151,7 +204,7 @@ void main() {
     float best_sad = EvalPatchSAD17(pos_lvl, best_v, inv_size);  // without the penalties
     float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
-    for (int i = 1; i < 6; ++i) {
+    for (int i = 1; i < num_cands; ++i) {
         bool dup = false;
         for (int j = 0; j < i; ++j) {
             if (SameFlowCand(cands[i], cands[j]))

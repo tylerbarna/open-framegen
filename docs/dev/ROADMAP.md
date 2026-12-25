@@ -18,7 +18,8 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Fade instead of shredding where motion can't be matched | Done, now for whole areas: a third to a half fewer torn blocks. They become soft double images, not correct ones |
 | Keep the background steady behind fast effects | Done: failing areas move along with their surroundings, so only the effect itself is doubled |
 | Find the right motion in fast fights | Not possible by searching: even the best match over the whole neighbourhood is worse than a plain mix. This needs the network in part 3 |
-| Close the gap between shader flow and NVIDIA flow | Open. Shader flow fails on twice as much of the screen, so part of that motion can be found |
+| Close the gap between shader flow and NVIDIA flow | A bit over a third closed by a wider coarse search (28.72 against 27.51 -> 27.96 dB). Next: use the last frame's motion as a starting point |
+| HUD icons nibbled by moving scenery | Open. More visible now that the scenery behind them moves correctly |
 | Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |

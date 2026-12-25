@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Much sharper fast motion without NVIDIA flow (HLSL, Vulkan, Metal):** The shader motion search now looks up to `96 px` further out at its coarsest step and compares larger patches there. Quick camera turns that came out as a blurry double image are now mostly sharp. On 11 recorded clips `Quality` gains `0.46 dB`, `Balanced` `0.45` and `Performance` `0.42`, a bit over a third of the distance to NVIDIA flow. It adds about `0.15 ms` per game frame at `1440p` on an RTX 2080. HUD icons the mask misses can lose a few pixels to the scenery moving behind them; in `Performance` the HUD score drops by `0.24 dB`.
+
 ## [0.3.0] - 2026-12-24
 
 Better looking generated frames, steadier output, and a fix for an uninstaller that could delete your own files. On seven clips of recorded action gameplay the generated frames average `25.2 dB` with NVIDIA flow, up from `22.7 dB` in 0.2.3 (PSNR against the real frame, RTX 2080). Not yet tested in a live game session.

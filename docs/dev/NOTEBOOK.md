@@ -273,3 +273,30 @@ The best match is a lookalike, not the same thing. The last row is an upper limi
 - Tried on the RTX 2080 desktop: a build calling itself 0.2.2 found the published release in the background; the real script turned that install into 0.3.0 and reopened it in the tray; with one shader file locked it put 0.2.2 back and reopened that. Not tried: the download and the Inno installer path as one unattended run, which needs a release newer than the installed one.
 - The CI machine starts tests from PowerShell 7, and Windows PowerShell 5.1 inherits its module path. `Expand-Archive` then comes from the wrong version and fails. The script unpacks with .NET now.
 - `PrintWindow` with the display off leaves out random child controls. Compare with the old build before blaming a layout.
+
+## 2026-12-24: wider coarse search for the shader flow
+
+Shader flow failed on twice as much of the screen as NVIDIA flow. Cause: its reach. The 1/16 level looked +-2 texels (40 px) and compared 3x3 patches; a quick camera turn moves 100 px and more between the frames of our test.
+
+RTX 2080, `Quality`, 7 action clips, mean dB (whole frame / worst synthetic scene, the repeating grid):
+
+| Variant at 1/16 | Clips | Grid |
+| :--- | :--- | :--- |
+| Before: 3x3 patch, +-2 | 26.329 | 30.41 |
+| 3x3, +-4 / +-6 | 26.389 / 26.313 | 21.04 / 20.81 |
+| 17-point patch, +-2 | 26.425 | 33.92 |
+| 17-point, +-4 / +-6 | 26.715 / 26.721 | 21.46 / 20.91 |
+| +-6, far match needs 0.7 of the near cost | 26.812 | 21.19 |
+| The same, and at least 0.8 lower (sum over 17 points) | 26.725 | 33.91 |
+| Plus four vectors from three texels away at the 1/8 level | 26.751 | 33.95 |
+| Plus a sparse 9-point patch for the first look, skipped where it cannot win (**taken**) | 26.792 | 33.95 |
+| Every other far position only | 26.803 | 27.25 |
+| +-8 | 26.838 | 23.98 |
+
+- The minimum gain matters: at 1/16 the grid has nearly no contrast, so "30% better" is noise there.
+- No gain: removing the patch mean, against flashes and fog (26.13-26.28); a vector median of the coarse neighbours as the smoothness target (0.00).
+- All 11 clips, before -> after: `Quality` 27.508 -> 27.964 dB, HUD 28.222 -> 28.247, bad pixels 11.95 -> 11.06%, torn 0.248 -> 0.233%. `Balanced` 27.449 -> 27.894. `Performance` 26.996 -> 27.420, but HUD 26.323 -> 26.083. NVOFA is at 28.720.
+- `Quality` frames more than 0.2 dB better / worse, of 221: 70 / 14.
+- By eye the gain is far larger than the numbers. Even the worst frames by score look much better: sharp but slightly off in time costs more dB than a double image.
+- Flow pass +0.12-0.15 ms per real frame on game frames (first version +0.30). Cost to the game, old / new / new / old: `Quality` 2.19 / 2.71 / 2.90 / 2.82, `Performance` 1.39 / 1.50 / 1.74 / 1.56.
+- New weak spot: HUD icons that the mask misses lose pixels to scenery that now moves correctly.

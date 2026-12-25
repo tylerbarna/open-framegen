@@ -130,9 +130,9 @@ Run `open-framegen.exe --help` for the complete list of flags.
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `NVOFA` (`Quality`) | `1.86 ms` | `0.28 ms` | `2.78 ms` (`3.90 ms`) | `3.7 ms` | `2.1 ms` |
-| `HLSL` (`Quality`) | `0.54 ms` | `0.33 ms` | `1.56 ms` (`1.93 ms`) | `1.7 ms` | `2.6 ms` |
-| `HLSL` (`Balanced`) | `0.37 ms` | `0.34 ms` | `1.41 ms` (`1.77 ms`) | `1.6 ms` | `2.5 ms` |
-| `HLSL` (`Performance`) | `0.16 ms` | `0.18 ms` | `0.81 ms` (`1.36 ms`) | `0.9 ms` | `1.4 ms` |
+| `HLSL` (`Quality`) | `0.61 ms` | `0.32 ms` | `1.63 ms` (`2.45 ms`) | `1.9 ms` | `2.9 ms` |
+| `HLSL` (`Balanced`) | `0.44 ms` | `0.33 ms` | `1.47 ms` (`1.82 ms`) | `1.7 ms` | `2.8 ms` |
+| `HLSL` (`Performance`) | `0.23 ms` | `0.18 ms` | `0.87 ms` (`1.16 ms`) | `1.0 ms` | `1.5 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).

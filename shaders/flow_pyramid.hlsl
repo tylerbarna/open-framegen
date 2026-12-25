@@ -64,6 +64,27 @@ float EvalPatchSAD17(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
+// Every other point of a 5x5 patch: enough to rank far candidates.
+float EvalPatchSparse(float2 pos_lvl, float2 v_lvl, float2 inv_size)
+{
+    float cost = 0.0f;
+    [unroll]
+    for (int oy = -2; oy <= 2; oy += 2)
+    {
+        [unroll]
+        for (int ox = -2; ox <= 2; ox += 2)
+        {
+            float2 p = pos_lvl + float2(float(ox), float(oy));
+            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+            float2 l0 = PrevLumaTex.SampleLevel(LinearClamp, uv_prev, 0.0f);
+            float2 l1 = CurrLumaTex.SampleLevel(LinearClamp, uv_curr, 0.0f);
+            cost += FeatureDiff(l0, l1);
+        }
+    }
+    return cost;
+}
+
 // Group size must match kFlowGroup in frame_interpolator.cpp.
 [numthreads(8, 8, 1)]
 void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
@@ -78,12 +99,12 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 
     if (pyramid_level >= 3u)
     {
-        // Coarsest 1/16 level: 3x3 patch (48x48 full-res px).
+        // Coarsest 1/16 level: 17 points of a 5x5 patch (80x80 full-res px). A 3x3 patch finds too many lookalikes.
         // Probe +/-0.5 texel (+/-8 px) in initial search so mid-speed periodic patterns
         // do not alias onto +/-2 texel (+/-32 px) shifts.
-        const float mag_reg = 0.0020f;
+        const float mag_reg = 0.0038f;
         float2 best_v = float2(0.0f, 0.0f);
-        float best_cost = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+        float best_cost = EvalPatchSAD17(pos_lvl, best_v, inv_size);
 
         [loop]
         for (int sy = -1; sy <= 1; ++sy)
@@ -94,7 +115,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
                 if (sx == 0 && sy == 0)
                     continue;
                 float2 cand = 0.5f * float2(float(sx), float(sy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost)
                 {
                     best_cost = c;
@@ -110,7 +131,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
                 if (dx == 0 && dy == 0)
                     continue;
                 float2 cand = float2(float(dx), float(dy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost)
                 {
                     best_cost = c;
@@ -120,7 +141,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         }
 
         float2 half_center = best_v;
-        float best_sad = EvalPatchSAD3x3(pos_lvl, best_v, inv_size);
+        float best_sad = EvalPatchSAD17(pos_lvl, best_v, inv_size);
         [loop]
         for (int hy = -1; hy <= 1; ++hy)
         {
@@ -130,7 +151,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
                 if (hx == 0 && hy == 0)
                     continue;
                 float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-                float c = EvalPatchSAD3x3(pos_lvl, cand, inv_size) + 0.0005f * length(cand);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size) + 0.0010f * length(cand);
                 if (c < best_sad)
                 {
                     best_sad = c;
@@ -139,11 +160,55 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
+        // Fast motion: look up to 6 texels (96 px) away. A far match must be clearly better than the near
+        // one, or repeating patterns would jump by a period. Where the near match is good, none can be.
+        float far_limit = min(0.7f * best_sad, best_sad - 0.8f);
+        [branch]
+        if (far_limit > 0.0f)
+        {
+            float far_cost = 1e9f;
+            float2 far_center = float2(0.0f, 0.0f);
+            [loop]
+            for (int fy = -6; fy <= 6; ++fy)
+            {
+                [loop]
+                for (int fx = -6; fx <= 6; ++fx)
+                {
+                    if (max(abs(fx), abs(fy)) <= 2)
+                        continue;
+                    float2 cand = float2(float(fx), float(fy));
+                    float c = EvalPatchSparse(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                    if (c < far_cost)
+                    {
+                        far_cost = c;
+                        far_center = cand;
+                    }
+                }
+            }
+
+            best_sad = far_limit;
+            [loop]
+            for (int ry = -1; ry <= 1; ++ry)
+            {
+                [loop]
+                for (int rx = -1; rx <= 1; ++rx)
+                {
+                    float2 cand = far_center + 0.5f * float2(float(rx), float(ry));
+                    float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                    if (c < best_sad)
+                    {
+                        best_sad = c;
+                        best_v = cand;
+                    }
+                }
+            }
+        }
+
         OutFlowTex[dtid.xy] = best_v * level_scale;
         return;
     }
 
-    // Discrete 5-neighbor coarse candidate propagation (preserves sharp object boundaries)
+    // Discrete coarse candidate propagation (preserves sharp object boundaries)
     uint cw = 1u;
     uint ch = 1u;
     CoarseFlowTex.GetDimensions(cw, ch);
@@ -151,13 +216,19 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     int2 c_base = ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize);
 
     float2 pred_center = CoarseFlowTex.Load(int3(c_base, 0)) / level_scale;
-    float2 cands[6];
+    // Four direct neighbours. The 1/8 level adds four from three texels (48 px) away, so a good vector can
+    // reach a spot where the coarse search found a lookalike.
+    static const int2 kNear[8] = {
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3)
+    };
+    const int num_cands = (pyramid_level == 2u) ? 10 : 6;
+    float2 cands[10];
     cands[0] = float2(0.0f, 0.0f);
     cands[1] = pred_center;
-    cands[2] = CoarseFlowTex.Load(int3(ClampCoord(c_base + int2(-1,  0), csize), 0)) / level_scale;
-    cands[3] = CoarseFlowTex.Load(int3(ClampCoord(c_base + int2( 1,  0), csize), 0)) / level_scale;
-    cands[4] = CoarseFlowTex.Load(int3(ClampCoord(c_base + int2( 0, -1), csize), 0)) / level_scale;
-    cands[5] = CoarseFlowTex.Load(int3(ClampCoord(c_base + int2( 0,  1), csize), 0)) / level_scale;
+    [unroll]
+    for (int n = 0; n < 8; ++n)
+        cands[n + 2] = CoarseFlowTex.Load(int3(ClampCoord(c_base + kNear[n], csize), 0)) / level_scale;
 
     const float mag_reg = (pyramid_level == 2u) ? 0.0012f : 0.0002f;
     const float smooth_reg = (pyramid_level == 2u) ? 0.0008f : 0.0002f;
@@ -167,7 +238,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
     float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
     [loop]
-    for (int i = 1; i < 6; ++i)
+    for (int i = 1; i < num_cands; ++i)
     {
         bool dup = false;
         [loop]

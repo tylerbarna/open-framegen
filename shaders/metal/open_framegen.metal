@@ -219,6 +219,28 @@ inline float EvalPatchSAD17(
     return cost;
 }
 
+// Every other point of a 5x5 patch: enough to rank far candidates.
+inline float EvalPatchSparse(
+    texture2d<float, access::sample> PrevLumaTex,
+    texture2d<float, access::sample> CurrLumaTex,
+    float2 pos_lvl,
+    float2 v_lvl,
+    float2 inv_size)
+{
+    float cost = 0.0f;
+    for (int oy = -2; oy <= 2; oy += 2) {
+        for (int ox = -2; ox <= 2; ox += 2) {
+            float2 p = pos_lvl + float2(float(ox), float(oy));
+            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+            float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+            float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+            cost += FeatureDiff(l0, l1);
+        }
+    }
+    return cost;
+}
+
 kernel void CSFlowLevel(
     texture2d<float, access::sample> PrevLumaTex [[texture(0)]],
     texture2d<float, access::sample> CurrLumaTex [[texture(1)]],
@@ -235,16 +257,16 @@ kernel void CSFlowLevel(
     float2 pos_lvl = float2(dtid) + 0.5f;
 
     if (params.pyramid_level >= 3u) {
-        const float mag_reg = 0.0020f;
+        const float mag_reg = 0.0038f;
         float2 best_v = float2(0.0f, 0.0f);
-        float best_cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+        float best_cost = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
 
         for (int sy = -1; sy <= 1; ++sy) {
             for (int sx = -1; sx <= 1; ++sx) {
                 if (sx == 0 && sy == 0)
                     continue;
                 float2 cand = 0.5f * float2(float(sx), float(sy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -257,7 +279,7 @@ kernel void CSFlowLevel(
                 if (dx == 0 && dy == 0)
                     continue;
                 float2 cand = float2(float(dx), float(dy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -266,16 +288,48 @@ kernel void CSFlowLevel(
         }
 
         float2 half_center = best_v;
-        float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+        float best_sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
         for (int hy = -1; hy <= 1; ++hy) {
             for (int hx = -1; hx <= 1; ++hx) {
                 if (hx == 0 && hy == 0)
                     continue;
                 float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + 0.0005f * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + 0.0010f * length(cand);
                 if (c < best_sad) {
                     best_sad = c;
                     best_v = cand;
+                }
+            }
+        }
+
+        // Fast motion: look up to 6 texels (96 px) away. A far match must be clearly better than the near
+        // one, or repeating patterns would jump by a period. Where the near match is good, none can be.
+        float far_limit = min(0.7f * best_sad, best_sad - 0.8f);
+        if (far_limit > 0.0f) {
+            float far_cost = 1e9f;
+            float2 far_center = float2(0.0f, 0.0f);
+            for (int fy = -6; fy <= 6; ++fy) {
+                for (int fx = -6; fx <= 6; ++fx) {
+                    if (max(abs(fx), abs(fy)) <= 2)
+                        continue;
+                    float2 cand = float2(float(fx), float(fy));
+                    float c = EvalPatchSparse(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                    if (c < far_cost) {
+                        far_cost = c;
+                        far_center = cand;
+                    }
+                }
+            }
+
+            best_sad = far_limit;
+            for (int ry = -1; ry <= 1; ++ry) {
+                for (int rx = -1; rx <= 1; ++rx) {
+                    float2 cand = far_center + 0.5f * float2(float(rx), float(ry));
+                    float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+                    if (c < best_sad) {
+                        best_sad = c;
+                        best_v = cand;
+                    }
                 }
             }
         }
@@ -289,13 +343,18 @@ kernel void CSFlowLevel(
     int2 c_base = int2(ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize));
 
     float2 pred_center = CoarseFlowTex.read(uint2(c_base)).xy / level_scale;
-    float2 cands[6];
+    // Four direct neighbours. The 1/8 level adds four from three texels (48 px) away, so a good vector can
+    // reach a spot where the coarse search found a lookalike.
+    const int2 kNear[8] = {
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3)
+    };
+    const int num_cands = (params.pyramid_level == 2u) ? 10 : 6;
+    float2 cands[10];
     cands[0] = float2(0.0f, 0.0f);
     cands[1] = pred_center;
-    cands[2] = CoarseFlowTex.read(ClampCoord(c_base + int2(-1,  0), csize)).xy / level_scale;
-    cands[3] = CoarseFlowTex.read(ClampCoord(c_base + int2( 1,  0), csize)).xy / level_scale;
-    cands[4] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0, -1), csize)).xy / level_scale;
-    cands[5] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0,  1), csize)).xy / level_scale;
+    for (int n = 0; n < 8; ++n)
+        cands[n + 2] = CoarseFlowTex.read(ClampCoord(c_base + kNear[n], csize)).xy / level_scale;
 
     const float mag_reg = (params.pyramid_level == 2u) ? 0.0012f : 0.0002f;
     const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008f : 0.0002f;
@@ -304,7 +363,7 @@ kernel void CSFlowLevel(
     float best_sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);  // without the penalties
     float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
-    for (int i = 1; i < 6; ++i) {
+    for (int i = 1; i < num_cands; ++i) {
         bool dup = false;
         for (int j = 0; j < i; ++j) {
             if (SameFlowCand(cands[i], cands[j]))
