@@ -33,24 +33,24 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 - **GPU:** Any Direct3D 11.0+ GPU (AMD, NVIDIA, or Intel)
 - **Runtime:** Zero external dependencies (release binaries statically link the MSVC runtime)
 
-**Option A: Windows Installer (`OpenFrameGen-v0.2.3-win64-Setup.exe`)**
-1. Download `OpenFrameGen-v0.2.3-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
+**Option A: Windows Installer (`OpenFrameGen-v0.3.0-win64-Setup.exe`)**
+1. Download `OpenFrameGen-v0.3.0-win64-Setup.exe` from the [Releases](https://github.com/tylerbarna/open-framegen/releases) page.
 2. Run the installer (installs per-user to `%LOCALAPPDATA%\Programs\OpenFrameGen` without requiring administrator privileges).
 3. Launch **OpenFrameGen** from the Start Menu.
 
-**Option B: Portable ZIP Archive (`open-framegen-v0.2.3-win64.zip`)**
-1. Download and extract `open-framegen-v0.2.3-win64.zip` to any folder.
+**Option B: Portable ZIP Archive (`open-framegen-v0.3.0-win64.zip`)**
+1. Download and extract `open-framegen-v0.3.0-win64.zip` to any folder.
 2. Run `OpenFrameGen.exe` directly for portable use, **or** run `Install.ps1` in PowerShell to install to `%LOCALAPPDATA%\Programs\OpenFrameGen`, add a Start Menu shortcut, and add `open-framegen.exe` to your user `PATH`:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install.ps1
    ```
    To uninstall later, run `Uninstall.ps1` in the install folder (or remove via **Windows Settings -> Installed apps**).
 
-### macOS (`open-framegen-v0.2.3-macos-arm64.tar.gz`)
+### macOS (`open-framegen-v0.3.0-macos-arm64.tar.gz`)
 - **Requirements:** Apple Silicon macOS with Metal + ScreenCaptureKit (grant **Screen & System Audio Recording** in System Settings when capturing windows) and `curl`/`tar` for updates.
 - Extract the archive and run `./OpenFrameGen` (Cocoa GUI) or `./open-framegen --check` (CLI). Settings live in `~/Library/Application Support/OpenFrameGen/settings.json`.
 
-### Linux (`open-framegen-v0.2.3-linux-x86_64.tar.gz`)
+### Linux (`open-framegen-v0.3.0-linux-x86_64.tar.gz`)
 - **Requirements:** Vulkan 1.2+ driver (`vulkan-icd-loader`), X11 or XWayland session (`libX11`, `libXext`, `libXrandr`, optional `libXcomposite` for offscreen window capture), and GTK3 (`libgtk-3-0`) for the desktop GUI (`open-framegen` CLI runs headless or without GTK3).
 - Extract the archive and run `./OpenFrameGen` (GTK3 GUI) or `./open-framegen --check` (CLI). Settings live in `$XDG_CONFIG_HOME/open-framegen/settings.json` (`~/.config/open-framegen/settings.json`).
 
@@ -66,8 +66,9 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
    - Leave **Engine** and **Quality** on `Auto` (or pick `Balanced` / `Performance` on integrated GPUs & handhelds).
    - On FreeSync / G-Sync displays, enable **VRR Reflex Ceiling (-3 Hz)** and **Allow Tearing**. This was the smoothest mode in our tests: a 5-minute `60 -> 141 Hz` session on an RTX 2080 averaged `138.6 FPS` with about one hitch every 6 seconds. Without VRR, output also depends on the Windows compositor, which on the same PC paused for about `20 ms` several times in 10 seconds even with no overlay running.
    - Click **Test & Tune...** to verify monitor refresh rate, VRR tearing, GPU/CPU timing, and tune HUD/ghosting thresholds against built-in 2D/3D test scenes.
-   - Click **Settings...** to configure game auto-detection, startup update checks, tray startup, and per-game kernel anti-cheat allowlist overrides (if desired at your own risk).
+   - Click **Settings...** to configure game auto-detection, automatic updates, tray startup, and per-game kernel anti-cheat allowlist overrides (if desired at your own risk).
    - Click **Updates** (or **Check for Updates...** in the tray menu) to check for newer releases and install SHA-256-verified updates.
+   - On Windows, OpenFrameGen can keep itself up to date. **Settings...** and the tray menu have two switches, both off by default: **check automatically** (at startup and daily, with a notification) and **install automatically**, which waits until no session is running, restarts the app, and restores the old version if copying the portable ZIP files fails.
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
@@ -128,10 +129,10 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.80 ms` | `0.27 ms` | `2.77 ms` (`4.07 ms`) | `3.6 ms` | `2.4 ms` |
-| `HLSL` (`Quality`) | `0.53 ms` | `0.31 ms` | `1.51 ms` (`2.11 ms`) | `1.6 ms` | `3.0 ms` |
-| `HLSL` (`Balanced`) | `0.36 ms` | `0.33 ms` | `1.37 ms` (`1.96 ms`) | `1.5 ms` | `2.8 ms` |
-| `HLSL` (`Performance`) | `0.16 ms` | `0.16 ms` | `0.79 ms` (`1.32 ms`) | `0.8 ms` | `1.4 ms` |
+| `NVOFA` (`Quality`) | `1.86 ms` | `0.28 ms` | `2.78 ms` (`3.90 ms`) | `3.7 ms` | `2.1 ms` |
+| `HLSL` (`Quality`) | `0.54 ms` | `0.33 ms` | `1.56 ms` (`1.93 ms`) | `1.7 ms` | `2.6 ms` |
+| `HLSL` (`Balanced`) | `0.37 ms` | `0.34 ms` | `1.41 ms` (`1.77 ms`) | `1.6 ms` | `2.5 ms` |
+| `HLSL` (`Performance`) | `0.16 ms` | `0.18 ms` | `0.81 ms` (`1.36 ms`) | `0.9 ms` | `1.4 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).

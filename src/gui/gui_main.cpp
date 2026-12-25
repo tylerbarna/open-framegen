@@ -77,6 +77,10 @@ constexpr UINT kTrayCmdCheckUpdates = 2003;
 constexpr UINT kTrayCmdExit = 2004;
 constexpr UINT kTrayCmdAutoUpdateCheck = 2005;
 constexpr UINT kTrayCmdSettings = 2006;
+constexpr UINT kTrayCmdAutoInstall = 2007;
+
+constexpr uint64_t kUpdateCheckIntervalMs = 24ull * 60 * 60 * 1000;
+constexpr uint64_t kUpdateRetryIntervalMs = 30ull * 60 * 1000;
 
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -180,6 +184,12 @@ struct GuiState {
     std::atomic<bool> auto_attach_suppressed{false};
     std::atomic<bool> update_check_running{false};
     bool update_check_interactive = false;
+    bool update_apply_unattended = false;
+    // A background check found something; act on it once nothing is running.
+    bool update_result_pending = false;
+    uint64_t next_update_check_ms = 0;
+    std::string notified_update_version;
+    std::atomic<bool> closing{false};
     ofg::UpdateCheckResult last_update_result{};
     ofg::UpdateApplyResult last_update_apply{};
     std::thread update_thread;
@@ -967,6 +977,9 @@ void open_settings_dialog(GuiState* st, const std::string& suggested_anticheat_e
         st->app_icon,
         st->settings,
         [st](const ofg::UserSettings& updated) {
+            if (updated.auto_install_updates && !st->settings.auto_install_updates) {
+                st->next_update_check_ms = 0;
+            }
             st->settings = updated;
             apply_settings_to_ui(st, st->settings);
             if (!st->self_test_mode) {
@@ -1060,7 +1073,12 @@ void show_tray_menu(GuiState* st) {
         menu,
         MF_STRING | (st->settings.check_updates_on_startup ? MF_CHECKED : MF_UNCHECKED),
         kTrayCmdAutoUpdateCheck,
-        L"Check for Updates on Startup");
+        L"Check for Updates Automatically");
+    AppendMenuW(
+        menu,
+        MF_STRING | (st->settings.auto_install_updates ? MF_CHECKED : MF_UNCHECKED),
+        kTrayCmdAutoInstall,
+        L"Install Updates Automatically");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
     SetForegroundWindow(st->hwnd);
@@ -1371,8 +1389,22 @@ bool is_registered_game_exe(const GuiState* st, const std::wstring& exe_name) {
     return std::binary_search(st->registered_game_exes.begin(), st->registered_game_exes.end(), needle);
 }
 
+// The updater stops these to replace them, so an automatic update waits for them.
+bool cli_tools_running() {
+    for (const auto& exe : ofg::snapshot_running_exe_names()) {
+        const std::wstring name = to_lower_w_gui(exe);
+        if (name == L"open-framegen.exe" || name == L"ofg-bench.exe") return true;
+    }
+    return false;
+}
+
 void start_update_check(GuiState* st, bool interactive) {
-    if (!st || st->self_test_mode || st->update_check_running.load()) {
+    if (!st || st->self_test_mode) {
+        return;
+    }
+    if (st->update_check_running.load()) {
+        // A click during a background check turns it into one that answers.
+        st->update_check_interactive = st->update_check_interactive || interactive;
         return;
     }
     if (st->update_thread.joinable()) {
@@ -1400,6 +1432,88 @@ void start_update_check(GuiState* st, bool interactive) {
     });
 }
 
+void start_update_install(GuiState* st, bool unattended) {
+    if (!st || st->update_check_running.load()) {
+        return;
+    }
+    if (st->update_thread.joinable()) {
+        st->update_thread.join();
+    }
+    st->update_check_running.store(true);
+    st->update_apply_unattended = unattended;
+    if (st->btn_updates) {
+        EnableWindow(st->btn_updates, FALSE);
+        InvalidateRect(st->btn_updates, nullptr, FALSE);
+    }
+    st->info_notice =
+        L"Downloading and verifying update v" + utf8_to_wide(st->last_update_result.latest_version) + L"...";
+    update_status_text(st);
+
+    ofg::UnattendedUpdate opts{};
+    if (unattended) {
+        opts.enabled = true;
+        opts.relaunch_minimized = !IsWindowVisible(st->hwnd) || IsIconic(st->hwnd);
+        opts.ready = [st]() {
+            return !st->closing.load() && !st->session_running.load() && !cli_tools_running();
+        };
+    }
+    const ofg::UpdateCheckResult res_copy = st->last_update_result;
+    HWND gui_hwnd = st->hwnd;
+    st->update_thread = std::thread([st, res_copy, gui_hwnd, opts]() {
+        st->last_update_apply = ofg::download_and_apply_update(res_copy, true, opts);
+        st->update_check_running.store(false);
+        if (gui_hwnd && IsWindow(gui_hwnd)) {
+            PostMessageW(gui_hwnd, kWmUpdateApplyDone, 0, 0);
+        }
+    });
+}
+
+void show_update_notification(GuiState* st) {
+    if (!st->tray_added) return;
+    NOTIFYICONDATAW nid = st->tray_nid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    const std::wstring text =
+        L"Version " + utf8_to_wide(st->last_update_result.latest_version) + L" is available. Click to see what's new.";
+    lstrcpynW(nid.szInfoTitle, L"OpenFrameGen update", ARRAYSIZE(nid.szInfoTitle));
+    lstrcpynW(nid.szInfo, text.c_str(), ARRAYSIZE(nid.szInfo));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// Runs from the poll timer while no session, Settings or Test & Tune window is open.
+void run_background_updates(GuiState* st) {
+    if (!st->settings.check_updates_on_startup || st->update_check_running.load()) {
+        return;
+    }
+    // A dialog (which disables this window) may still be showing the last result.
+    if (!IsWindowEnabled(st->hwnd)) {
+        return;
+    }
+    if (st->update_result_pending) {
+        const auto action = ofg::decide_auto_update(
+            st->last_update_result,
+            st->settings.auto_install_updates,
+            st->settings.last_auto_update_version,
+            st->notified_update_version);
+        if (action == ofg::AutoUpdateAction::Install) {
+            if (!cli_tools_running()) {
+                st->update_result_pending = false;
+                start_update_install(st, true);
+            }
+            return;
+        }
+        st->update_result_pending = false;
+        if (action == ofg::AutoUpdateAction::Notify) {
+            st->notified_update_version = st->last_update_result.latest_version;
+            show_update_notification(st);
+        }
+        return;
+    }
+    if (GetTickCount64() >= st->next_update_check_ms) {
+        start_update_check(st, false);
+    }
+}
+
 void handle_update_check_done(GuiState* st) {
     if (!st) return;
     if (st->update_thread.joinable()) {
@@ -1411,6 +1525,7 @@ void handle_update_check_done(GuiState* st) {
     }
 
     const auto& res = st->last_update_result;
+    st->next_update_check_ms = GetTickCount64() + (res.success ? kUpdateCheckIntervalMs : kUpdateRetryIntervalMs);
     if (!res.success) {
         if (st->update_check_interactive) {
             std::wstring msg = L"Could not check for updates.\n\n" + utf8_to_wide(res.error);
@@ -1434,11 +1549,13 @@ void handle_update_check_done(GuiState* st) {
     st->info_notice = L"Update available: v" + utf8_to_wide(res.latest_version);
     update_status_text(st);
     if (!st->update_check_interactive) {
+        st->update_result_pending = true;
         return;
     }
+    st->update_result_pending = false;
+    st->notified_update_version = res.latest_version;
 
-    const bool can_self_update =
-        !res.sha256_url.empty() && (!res.installer_url.empty() || !res.zip_url.empty());
+    const bool can_self_update = ofg::can_self_update(res);
 
     std::wstring content =
         L"A newer release is available: v" + utf8_to_wide(res.latest_version) +
@@ -1477,29 +1594,7 @@ void handle_update_check_done(GuiState* st) {
     int clicked = 0;
     if (SUCCEEDED(TaskDialogIndirect(&tdc, &clicked, nullptr, nullptr))) {
         if (clicked == kBtnInstall) {
-            if (st->update_check_running.load()) {
-                return;
-            }
-            if (st->update_thread.joinable()) {
-                st->update_thread.join();
-            }
-            st->update_check_running.store(true);
-            if (st->btn_updates) {
-                EnableWindow(st->btn_updates, FALSE);
-                InvalidateRect(st->btn_updates, nullptr, FALSE);
-            }
-            st->info_notice = L"Downloading and verifying update v" + utf8_to_wide(res.latest_version) + L"...";
-            update_status_text(st);
-
-            const ofg::UpdateCheckResult res_copy = res;
-            HWND gui_hwnd = st->hwnd;
-            st->update_thread = std::thread([st, res_copy, gui_hwnd]() {
-                st->last_update_apply = ofg::download_and_apply_update(res_copy, true);
-                st->update_check_running.store(false);
-                if (gui_hwnd && IsWindow(gui_hwnd)) {
-                    PostMessageW(gui_hwnd, kWmUpdateApplyDone, 0, 0);
-                }
-            });
+            start_update_install(st, false);
         } else if (clicked == kBtnOpenWeb) {
             const std::string safe_url = ofg::sanitize_release_page_url(res.release_url);
             ShellExecuteW(nullptr, L"open", utf8_to_wide(safe_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1517,7 +1612,18 @@ void handle_update_apply_done(GuiState* st) {
         InvalidateRect(st->btn_updates, nullptr, FALSE);
     }
     if (st->last_update_apply.launched) {
+        if (st->update_apply_unattended) {
+            st->settings.last_auto_update_version = st->last_update_result.latest_version;
+        }
         PostMessageW(st->hwnd, WM_CLOSE, 0, 0);
+    } else if (st->last_update_apply.deferred) {
+        st->info_notice.clear();
+        st->update_result_pending = true;
+        update_status_text(st);
+    } else if (st->update_apply_unattended) {
+        // Tried again with the next daily check.
+        st->info_notice = L"Automatic update failed: " + utf8_to_wide(st->last_update_apply.error);
+        update_status_text(st);
     } else {
         std::wstring err_w = L"Failed to apply update:\n\n" + utf8_to_wide(st->last_update_apply.error);
         st->last_error = L"Update failed: " + utf8_to_wide(st->last_update_apply.error);
@@ -1782,8 +1888,12 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RegisterHotKey(hwnd, kPanicHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
             add_tray_icon(st);
             SetTimer(hwnd, kTimerPoll, 500, nullptr);
-            if (st->settings.check_updates_on_startup) {
-                start_update_check(st, false);
+            if (!st->settings.last_auto_update_version.empty() &&
+                st->settings.last_auto_update_version == OFG_VERSION_STRING) {
+                st->settings.last_auto_update_version.clear();
+                ofg::save_user_settings(st->settings_path, st->settings);
+                st->info_notice = L"Updated to v" + utf8_to_wide(OFG_VERSION_STRING) + L".";
+                update_status_text(st);
             }
         } else {
             SetTimer(hwnd, kTimerSelfTest, 600, nullptr);
@@ -2085,13 +2195,31 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             start_update_check(st, true);
         } else if (id == kTrayCmdAutoUpdateCheck) {
             st->settings.check_updates_on_startup = !st->settings.check_updates_on_startup;
+            if (!st->settings.check_updates_on_startup) {
+                st->settings.auto_install_updates = false;
+            }
             if (!st->self_test_mode) {
                 ofg::save_user_settings(st->settings_path, st->settings);
             }
             st->last_error.clear();
             st->info_notice = st->settings.check_updates_on_startup
-                ? L"Enabled automatic update check on startup."
-                : L"Disabled automatic update check on startup.";
+                ? L"Checking for updates at startup and daily."
+                : L"Automatic update checks are off.";
+            update_status_text(st);
+        } else if (id == kTrayCmdAutoInstall) {
+            st->settings.auto_install_updates = !st->settings.auto_install_updates;
+            if (st->settings.auto_install_updates) {
+                st->settings.check_updates_on_startup = true;
+                // Also covers a version that was only announced so far.
+                st->next_update_check_ms = 0;
+            }
+            if (!st->self_test_mode) {
+                ofg::save_user_settings(st->settings_path, st->settings);
+            }
+            st->last_error.clear();
+            st->info_notice = st->settings.auto_install_updates
+                ? L"Updates install automatically when no session is running."
+                : L"Updates are no longer installed automatically.";
             update_status_text(st);
         } else if (id == kTrayCmdExit) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -2119,7 +2247,11 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case kWmTrayIcon:
         if (st) {
-            if (lp == WM_LBUTTONDBLCLK) {
+            if (lp == NIN_BALLOONUSERCLICK) {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+                start_update_check(st, true);
+            } else if (lp == WM_LBUTTONDBLCLK) {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
@@ -2293,6 +2425,9 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->registered_game_exes = ofg::query_registered_game_exes();
                 }
                 try_auto_attach(st);
+                if (!st->session_running.load()) {
+                    run_background_updates(st);
+                }
             }
             return 0;
         }
@@ -2300,6 +2435,7 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CLOSE:
         if (st) {
+            st->closing.store(true);
             if (!st->self_test_mode) {
                 ofg::save_user_settings(st->settings_path, read_settings_from_ui(st));
             }

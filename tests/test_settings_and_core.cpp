@@ -85,6 +85,8 @@ int main() {
         s.show_fps_overlay = true;
         s.start_minimized = true;
         s.check_updates_on_startup = true;
+        s.auto_install_updates = true;
+        s.last_auto_update_version = "0.9.1";
 
         ofg::WindowProfile p1{};
         p1.name = "Short";
@@ -124,6 +126,9 @@ int main() {
                     "remove_allowed_anticheat_game removes normalized entry");
         ASSERT_TRUE(ofg::add_allowed_anticheat_game(loaded, "GenshinImpact.exe"), "restore allowed game for remaining assertions");
         ASSERT_TRUE(loaded.show_fps_overlay && loaded.start_minimized && loaded.check_updates_on_startup, "hud/minimized/updates flags roundtrip");
+        ASSERT_TRUE(loaded.auto_install_updates && loaded.last_auto_update_version == "0.9.1", "automatic update settings roundtrip");
+        ASSERT_TRUE(!ofg::UserSettings{}.check_updates_on_startup && !ofg::UserSettings{}.auto_install_updates,
+                    "no network access unless the user opts in");
         ASSERT_TRUE(loaded.profiles.size() == 2, "profiles count");
 
         const auto* matched = ofg::find_matching_profile(loaded, "Sample Game - DX11");
@@ -597,6 +602,25 @@ int main() {
         ASSERT_TRUE(ofg::compare_semver(v020, ofg::parse_semver("0.2.0")) == 0, "0.2.0 == 0.2.0");
         ASSERT_TRUE(!ofg::parse_semver("invalid").valid, "invalid semver rejected");
 
+        {
+            using Action = ofg::AutoUpdateAction;
+            ofg::UpdateCheckResult u{};
+            u.success = true;
+            u.update_available = true;
+            u.latest_version = "0.4.0";
+            u.zip_url = "zip";
+            u.sha256_url = "sha";
+            ASSERT_TRUE(ofg::decide_auto_update(u, true, "", "") == Action::Install, "installs a new version");
+            ASSERT_TRUE(ofg::decide_auto_update(u, true, "0.3.9", "0.4.0") == Action::Install, "installs one it only announced");
+            ASSERT_TRUE(ofg::decide_auto_update(u, true, "0.4.0", "") == Action::Notify, "does not repeat a failed install");
+            ASSERT_TRUE(ofg::decide_auto_update(u, false, "", "") == Action::Notify, "announces without auto-install");
+            ASSERT_TRUE(ofg::decide_auto_update(u, false, "", "0.4.0") == Action::None, "announces a version once");
+            u.sha256_url.clear();
+            ASSERT_TRUE(ofg::decide_auto_update(u, true, "", "") == Action::Notify, "never installs without a checksum");
+            u.update_available = false;
+            ASSERT_TRUE(ofg::decide_auto_update(u, true, "", "") == Action::None, "nothing to do when up to date");
+        }
+
         ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://github.com/tylerbarna/open-framegen/releases/download/v0.3.0/app.zip"), "github.com allowed");
         ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://api.github.com/repos/tylerbarna/open-framegen/releases/latest"), "api.github.com repo allowed");
         ASSERT_TRUE(ofg::is_trusted_github_asset_url("https://objects.githubusercontent.com/some/path"), "objects.githubusercontent.com allowed");
@@ -813,8 +837,8 @@ int main() {
         ASSERT_TRUE(zip_ps.find("$env:OFG_UPDATE_ASSET_PATH") != std::string::npos, "portable script reads env/param without path interpolation");
         ASSERT_TRUE(zip_ps.find("Stop-Process -Force") != std::string::npos, "portable script stops sibling processes");
         ASSERT_TRUE(zip_ps.find("'ofg-bench'") != std::string::npos, "portable script includes ofg-bench");
-        ASSERT_TRUE(zip_ps.find("Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force") != std::string::npos,
-                    "portable script uses -LiteralPath for Expand-Archive");
+        ASSERT_TRUE(zip_ps.find("ZipFile]::ExtractToDirectory($pkg, $ext)") != std::string::npos,
+                    "portable script unpacks without a PowerShell module");
         ASSERT_TRUE(zip_ps.find("Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n") != std::string::npos,
                     "portable script keeps Copy-Item -LiteralPath terminating on error");
         ASSERT_TRUE(zip_ps.find("MessageBox]::Show") != std::string::npos && zip_ps.find("exit 1") != std::string::npos,
@@ -823,6 +847,86 @@ int main() {
         const std::string setup_ps = ofg::build_update_helper_script(true, false);
         ASSERT_TRUE(setup_ps.find("$proc.ExitCode -ne 0") != std::string::npos, "installer script checks exit code");
         ASSERT_TRUE(setup_ps.find("MessageBox]::Show") == std::string::npos, "non-GUI CLI update skips MessageBox");
+
+        const std::string quiet_zip = ofg::build_update_helper_script(false, true, true, true);
+        ASSERT_TRUE(quiet_zip.find("MessageBox]::Show") == std::string::npos, "unattended update shows no dialog");
+        ASSERT_TRUE(quiet_zip.find("-ArgumentList '--minimized'") != std::string::npos, "unattended update returns to the tray");
+        ASSERT_TRUE(zip_ps.find("--minimized") == std::string::npos, "clicked update reopens the window");
+        ASSERT_TRUE(ofg::build_update_helper_script(true, true, true, true).find("'/VERYSILENT','/SUPPRESSMSGBOXES'") != std::string::npos,
+                    "unattended installer is silent");
+
+        // Run the real portable update script: once cleanly, once with a locked file, which must
+        // leave the old version complete.
+        for (const bool locked : {false, true}) {
+            const std::filesystem::path root = std::filesystem::temp_directory_path() / (locked ? L"ofg_upd_[l]'k" : L"ofg_upd_[o]'k");
+            const std::filesystem::path app = root / L"app", pkg = root / L"pkg", stage = root / L"stage";
+            std::filesystem::remove_all(root, ec);
+            for (const auto& d : {app / L"shaders", pkg / L"shaders", pkg / L"zz_new", stage}) std::filesystem::create_directories(d, ec);
+            auto put = [](const std::filesystem::path& p, const char* text) { std::ofstream(p, std::ios::binary | std::ios::trunc) << text; };
+            auto get = [](const std::filesystem::path& p) {
+                std::ifstream f(p, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(f), {});
+            };
+            for (const wchar_t* f : {L"a.txt", L"shaders/m.cso", L"z.txt"}) {
+                put(app / f, "old");
+                put(pkg / f, "new");
+            }
+            put(app / L"mine.txt", "mine");
+            put(pkg / L"added.txt", "new");
+            put(pkg / L"zz_new/n.txt", "new");
+
+            // The real process list would stop other tests running beside this one.
+            std::string script = ofg::build_update_helper_script(false, false, true, false);
+            const std::string names = "@('OpenFrameGen', 'open-framegen', 'ofg-bench')";
+            const size_t at = script.find(names);
+            ASSERT_TRUE(at != std::string::npos, "process list in portable script");
+            script.replace(at, names.size(), "@('ofg-no-such-process')");
+            // As when started from PowerShell 7: a module this PowerShell cannot use comes first.
+            std::filesystem::create_directories(root / L"mods/Microsoft.PowerShell.Archive", ec);
+            put(root / L"mods/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psm1",
+                "function Expand-Archive { throw 'wrong module' }\n");
+            put(stage / L"apply.ps1", ("\xEF\xBB\xBF" + script).c_str());
+            put(stage / L"run.ps1",
+                "\xEF\xBB\xBF$ErrorActionPreference='Stop'\n"
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+                "$r = Split-Path -Parent $PSScriptRoot\n"
+                "[System.IO.Compression.ZipFile]::CreateFromDirectory(\"$r\\pkg\", \"$r\\stage\\u.zip\")\n"
+                "$env:PSModulePath=\"$r\\mods;$env:PSModulePath\"\n"
+                "$env:OFG_UPDATE_CALLER_PID='0'; $env:OFG_UPDATE_ASSET_PATH=\"$r\\stage\\u.zip\"\n"
+                "$env:OFG_UPDATE_INSTALL_DIR=\"$r\\app\"; $env:OFG_UPDATE_STAGE_DIR=\"$r\\stage\"\n"
+                "& \"$PSScriptRoot\\apply.ps1\"\nexit $LASTEXITCODE\n");
+
+            HANDLE lock = INVALID_HANDLE_VALUE;
+            if (locked) {
+                lock = CreateFileW((app / L"z.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                ASSERT_TRUE(lock != INVALID_HANDLE_VALUE, "lock a file of the old version");
+            }
+            wchar_t sys[MAX_PATH]{};
+            GetSystemDirectoryW(sys, MAX_PATH);
+            const std::filesystem::path shell = std::filesystem::path(sys) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+            std::wstring line = ofg::build_powershell_file_command_line(shell, stage / L"run.ps1");
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            ASSERT_TRUE(CreateProcessW(shell.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, root.c_str(), &si, &pi) != FALSE,
+                        "run the update script");
+            const DWORD waited = WaitForSingleObject(pi.hProcess, 45000);
+            DWORD code = 99;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+            const char* want = locked ? "old" : "new";
+            const bool files_ok = get(app / L"a.txt") == want && get(app / L"shaders/m.cso") == want && get(app / L"z.txt") == want;
+            const bool added_ok = std::filesystem::exists(app / L"added.txt") != locked && std::filesystem::exists(app / L"zz_new/n.txt") != locked;
+            const bool mine_ok = get(app / L"mine.txt") == "mine";
+            const std::string log = get(stage / L"update.log");
+            std::filesystem::remove_all(root, ec);
+            if (waited != WAIT_OBJECT_0 || !files_ok || !added_ok) std::cerr << "exit " << code << "\n" << log << "\n";
+            ASSERT_TRUE(waited == WAIT_OBJECT_0 && (code == 0) == !locked, "update script exit code");
+            ASSERT_TRUE(files_ok && added_ok, locked ? "failed update restores the old version" : "update replaces and adds files");
+            ASSERT_TRUE(mine_ok, "update leaves other files alone");
+        }
 
         // PowerShell 5.1 end-to-end check with curly apostrophes (U+2018/U+2019), ASCII ', and [ ] brackets
         {

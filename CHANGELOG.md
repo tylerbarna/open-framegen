@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+Better looking generated frames, steadier output, and a fix for an uninstaller that could delete your own files. On seven clips of recorded action gameplay the generated frames average `25.2 dB` with NVIDIA flow, up from `22.7 dB` in 0.2.3 (PSNR against the real frame, RTX 2080). Not yet tested in a live game session.
+
 ### Fixed
 - **`Uninstall.ps1` deleted everything in its folder:** It removed the whole install folder, including files that were not OpenFrameGen's. Running it from a ZIP extracted straight into, say, Downloads would have emptied Downloads. It now removes only files OpenFrameGen ships, and folders only when they end up empty. **Affects 0.2.3 and earlier.**
 - **Lost game frames on Windows 11 24H2+ (`src/capture/wgc_capture.cpp`):** Windows Graphics Capture limits updates to one per ~16.7 ms by default, which rounds up to whole refreshes. On a 144 Hz display every game above 48 FPS was captured at 48 FPS. The session now requests a 1 ms minimum interval, so a 60 FPS game is captured at 60 FPS and a 90 FPS game at 90 FPS.
@@ -20,32 +24,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`ofg-bench` could hang:** Now and then a GPU timer result never arrives, and the benchmark waited for it forever on a full CPU core. It now gives up after 2 seconds and says so. Live sessions never waited this way.
 - **Display changes:** Moving the game to a monitor with another refresh rate, or changing the display mode, now updates the target rate and VRR limit within about a second. Previously the rate was read once at start.
 - **Clear errors for unsupported GPUs:** Vulkan enables and checks for `shaderStorageImageExtendedFormats`; Metal checks that kernels accept `16x16` threadgroups.
+- **Updating from PowerShell 7:** `--update` failed to unpack the portable ZIP when the app was started from PowerShell 7. **Affects 0.2.3 and earlier:** if it fails, start the update from the app or `cmd`.
 
 ### Changed
-- **Interpolation quality (HLSL, Vulkan, Metal):** Bidirectional NVOFA with midpoint resolve, wider candidate search in the shader flow, edge-aware flow selection in the warp, and a stricter static-HUD test. Mean PSNR over the four `ofg-bench --eval-scenes` scenes on an RTX 2080 went from `28.6` to `32.6 dB` (`NVOFA`) and from `28.2` to `31.0 dB` (`HLSL`). `NVOFA` costs about `1.4 ms` more per cycle at `1440p`.
-- **Colour-aware motion search (HLSL, Vulkan, Metal):** Shader flow now matches brightness plus a red-blue difference instead of brightness alone, so it no longer loses an object whose brightness matches the background. In `test_disocclusion` the leading edge of a fast object went from `17` to `32 dB`; the evaluation scenes stay level or improve slightly, with no measurable cost on an RTX 2080. `NVOFA` is unaffected.
-- **See-through HUD (HLSL, Vulkan, Metal):** Outlines, labels and round buttons that let the scene show through are now recognised by edges that stay put, not only by constant colour, and HUD pixels are no longer pulled into the scenery next to them. On recorded gameplay the HUD area improves by `0.1-1.8 dB`, for about `0.06 ms` per cycle at `1440p` on an RTX 2080. Labels over fast, detailed scenery can still break up.
-- **Calmer picture when motion can't be matched (HLSL, Vulkan, Metal):** Spinning characters, flames and flashes used to break into coloured fragments. Those areas now fade between the two real frames, but only where moving the frames made them agree no better than leaving them in place. See-through HUD also mixes both frames instead of taking the nearer one.
-- **Better hardware flow at `1440p` and `4K` (NVOFA, `Quality`):** The driver's "medium" level is now chosen by the size the flow runs at (half resolution above `1080p`), not the frame size. It adds about `0.7 ms` at `1440p` and `1.7 ms` at `4K` on an RTX 2080. `Balanced` keeps the faster level.
-- Together, on 11 clips of recorded gameplay: whole frame `27.93 -> 28.60 dB` and HUD area `27.64 -> 28.30 dB` with NVOFA, `26.86 -> 27.16 dB` and `26.93 -> 27.61 dB` with shader flow (`Balanced`). Every clip improves.
-- **HUD over busy scenery (HLSL, Vulkan, Metal; `Quality` and `Balanced`):** The HUD mask now also averages edges over about 12 frames. HUD stays put and adds up, scenery cancels out, so labels and portraits over fast, detailed scenery are recognised where three frames were not enough. A HUD that disappears is released on the next frame. The HUD area gains `0.14 dB` (NVOFA) and `0.20 dB` (`Balanced`) on average over 11 gameplay clips; a scrolling menu loses `0.2-0.3 dB`. Costs `0.04 ms` per game frame at `1440p` on an RTX 2080 and 4 bytes of VRAM per pixel.
-- **Cheaper shader motion search (HLSL, Vulkan, Metal; `Quality`):** It compares 17 points per candidate at the finest level instead of 25 and tries fewer half-pixel steps. On an RTX 2080 at `1440p` with game frames the search went from about `1.34` to `0.81 ms` and the full cycle from `2.74` to `2.25 ms`. Scores on 11 recorded clips are unchanged; a synthetic repeating grid loses about 0.5 dB. `Balanced` is about 4% faster in this pass with identical output.
-- `ofg-bench --timing-frames <dir>` times each pass on real frames. The built-in test pattern is easier than a game.
-- `ofg-bench --game-load` measures how much a GPU-limited game slows down while frames are generated. NVIDIA flow has longer pass times than shader flow but costs the game less: about `2.0` against `3.3 ms` per game frame (`Quality`, `1440p`, RTX 2080).
-- The HUD pass skips screen tiles without any HUD, and `Performance` no longer pays for the edge checks it does not use. Identical output. On an RTX 2080 at `1440p` the pass went from `0.225` to `0.150 ms` in `Performance` and from `0.242` to `0.215 ms` in `Quality` with NVOFA (HLSL).
-- The warp pass skips flow candidates that cannot win, with identical output. On Intel Iris Xe at `1080p` `Balanced`, the pass went from `1.78` to `1.32 ms` and the full cycle from `5.89` to `4.97 ms` (0.2.3: `5.13 ms`).
-- `CSFlowLevel` compiles in about 2 seconds with `fxc` instead of 43, with identical output on the evaluation scenes. This speeds up builds and start-up when a precompiled shader is missing.
+Figures are for an RTX 2080 at `1440p` unless noted, on game frames.
+
+- **Better motion (HLSL, Vulkan, Metal):** Bidirectional NVOFA with midpoint resolve, wider candidate search in the shader flow, and edge-aware flow selection in the warp.
+- **Colour-aware motion search (HLSL, Vulkan, Metal):** Shader flow matches brightness plus a red-blue difference, so it no longer loses an object whose brightness matches the background. In `test_disocclusion` the leading edge of a fast object went from `17` to `32 dB`.
+- **No more shards in fast action (HLSL, Vulkan, Metal):** Where the motion of a whole area is noise (spinning characters, flames, flashes), the picture used to break into hard-edged fragments. Such areas now mix the two real frames, moved along with their surroundings where that fits better. On 11 recorded clips this alone leaves about half as many torn blocks. The effect itself shows as a soft double image, and a few coloured flecks can appear next to HUD elements.
+- **See-through HUD (HLSL, Vulkan, Metal):** Outlines, labels and round buttons that let the scene show through are recognised by edges that stay put, not only by constant colour, and HUD pixels are no longer pulled into the scenery next to them.
+- **HUD over busy scenery (HLSL, Vulkan, Metal; `Quality` and `Balanced`):** The HUD mask also averages edges over about 12 frames, so labels and portraits over fast, detailed scenery are recognised. It uses 4 bytes of VRAM per pixel. The faintest labels can still break up, and scrolling menus lose `0.2-0.3 dB`.
+- **Better hardware flow at `1440p` and `4K` (NVOFA, `Quality`):** The driver's "medium" level is chosen by the size the flow runs at, not the frame size. It adds about `0.7 ms` at `1440p` and `1.7 ms` at `4K`. `Balanced` keeps the faster level.
+- **Cheaper shader motion search and warp (HLSL, Vulkan, Metal):** With practically the same scores, the `Quality` search went from about `1.34` to `0.55 ms` during development and the warp from `0.41` to about `0.33 ms` per generated frame. A full cycle takes about `3.7 ms` with NVOFA, `1.7 ms` in `Quality`, `1.6 ms` in `Balanced` and `0.9 ms` in `Performance`.
+- **Cheaper HUD pass (HLSL):** It skips screen tiles without any HUD, and `Performance` no longer pays for edge checks it does not use.
+- `CSFlowLevel` compiles in about 2 seconds with `fxc` instead of 43. This speeds up builds and start-up when a precompiled shader is missing.
 - The GUI explains in plain words why a session stopped and shows the average output FPS.
 - CTest tests time out after 120 seconds.
 
 ### Added
+- **Automatic updates (Windows):** Settings and the tray menu have two new switches, both off by default. One checks GitHub Releases at startup and once a day and shows a notification. The other also installs the update when no session or command-line tool is running, then restarts the app where it was. A version is tried only once this way, so a failing update cannot loop.
+- Portable updates put the old version back if a file cannot be replaced, and the app restarts after a failed update.
 - `tests/test_installer.ps1`, run in CI: installs and uninstalls the release package and checks that other files survive.
 - `ofg-test-target --lifecycle`, which moves (to a second monitor if there is one), resizes, minimizes, hides, freezes and unfocuses the test window.
 - Session statistics for achieved output FPS, pauses, display rate, driver-reset recoveries, hitches, longest present gap, and swapchain latency timeouts. Medians alone hid stalls.
-- `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images.
+- `ofg-bench --eval-scenes` / `--eval-frames` quality evaluation with diagnostic images. `--eval-step N` tests moments other than the midpoint.
+- `ofg-bench --game-load` measures how much a GPU-limited game slows down while frames are generated: about `2.1 ms` per game frame with NVOFA, `2.6` in `Quality`, `2.5` in `Balanced` and `1.4` in `Performance`. Repeats differ by up to about `0.8 ms`.
+- `ofg-bench --timing-frames <dir>` times each pass on real frames. The built-in test pattern is easier than a game.
 - `ofg-test-target --jitter-pct` and `--gpu-load` for repeatable uneven-pacing and busy-GPU tests.
 - `ofg-test-target --frame-times FILE` replays recorded frame times, and `ofg-bench --eval-csv FILE` writes per-frame scores, for testing against recorded gameplay.
-- `ofg-bench` keeps the GPU busy between timed cycles (`--gpu-stress 6` by default). An idle GPU lowers its clocks, which made passes read up to four times too slow at `4K`. `--eval-csv` also records sharpness relative to the real frame.
+- `ofg-bench` keeps the GPU busy between timed cycles (`--gpu-stress 6` by default). An idle GPU lowers its clocks, which made passes read up to four times too slow at `4K`. `--eval-csv` also records sharpness relative to the real frame and the share of torn blocks.
 - Deterministic pacing simulation (`tests/pacer_sim.h`) covering 30-120 FPS sources on 120/144 Hz displays.
 
 ## [0.2.3] - 2026-12-15
