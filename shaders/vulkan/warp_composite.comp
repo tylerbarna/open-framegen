@@ -89,6 +89,29 @@ vec4 CompositeStationaryHud(vec4 p_px, vec4 c_px) {
     return mix(ui_near, mix(p_px, c_px, params.alpha), trans_t);
 }
 
+// True where HUD edges surround this pixel: the mask is found in at least three of four directions.
+bool IsInsideHud(ivec2 px) {
+    const int kSteps[7] = int[7](3, 5, 8, 12, 17, 23, 30);
+    const ivec2 kDirs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    uvec4 found = uvec4(0u, 0u, 0u, 0u);
+    for (int s = 0; s < 7; ++s) {
+        for (int d = 0; d < 4; ++d) {
+            if (texelFetch(HudMaskTex, clamp(px + kDirs[d] * kSteps[s], ivec2(0), ivec2(params.full_size) - 1), 0).r > 0.5)
+                found[d] = 1u;
+        }
+    }
+    return found.x + found.y + found.z + found.w >= 3u;
+}
+
+// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
+float OutsideIcon(vec2 p, vec2 inv_full) {
+    vec3 d = abs(textureLod(PrevTex, p * inv_full, 0.0).rgb - textureLod(CurrTex, p * inv_full, 0.0).rgb);
+    float result = 1.0;
+    if (max(d.r, max(d.g, d.b)) < 0.03)
+        result = IsInsideHud(ivec2(p)) ? 0.0 : 1.0;
+    return result;
+}
+
 void main() {
     uvec2 dtid = gl_GlobalInvocationID.xy;
     if (dtid.x >= params.full_size.x || dtid.y >= params.full_size.y)
@@ -173,14 +196,24 @@ void main() {
             float rw0 = (all(greaterThanEqual(r0, vec2(0.0))) && all(lessThanEqual(r0, fsize))) ? (1.0 - params.alpha) : 0.0;
             float rw1 = (all(greaterThanEqual(r1, vec2(0.0))) && all(lessThanEqual(r1, fsize))) ? params.alpha : 0.0;
             // Keep HUD pixels out of the scenery.
-            rw0 *= max(1.0 - textureLod(HudMaskTex, r0 * inv_full, 0.0).r, 0.02);
-            rw1 *= max(1.0 - textureLod(HudMaskTex, r1 * inv_full, 0.0).r, 0.02);
-            vec4 moved = (rw0 * textureLod(PrevTex, r0 * inv_full, 0.0)
-                          + rw1 * textureLod(CurrTex, r1 * inv_full, 0.0)) / max(rw0 + rw1, 1e-5);
+            float offered = rw0 + rw1;
+            rw0 *= 1.0 - textureLod(HudMaskTex, r0 * inv_full, 0.0).r;
+            rw1 *= 1.0 - textureLod(HudMaskTex, r1 * inv_full, 0.0).r;
+            vec4 m0 = textureLod(PrevTex, r0 * inv_full, 0.0);
+            vec4 m1 = textureLod(CurrTex, r1 * inv_full, 0.0);
+            // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
+            vec3 md = abs(m0.rgb - m1.rgb);
+            if (max(md.r, max(md.g, md.b)) > 0.06) {
+                rw0 *= OutsideIcon(r0, inv_full);
+                rw1 *= OutsideIcon(r1, inv_full);
+            }
+            vec4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5);
+            // The less of the two samples is left, the less there is to move: go back to the plain mix.
+            float usable = clamp(1.5 * (rw0 + rw1) / max(offered, 1e-5) - 0.5, 0.0, 1.0);
             // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
             vec3 pd = abs(texelFetch(PrevTex, px, 0).rgb - texelFetch(CurrTex, px, 0).rgb);
             float changed = clamp((max(pd.r, max(pd.g, pd.b)) - 0.02) / 0.04, 0.0, 1.0);
-            calm = mix(calm, moved, (rw0 + rw1 > 0.0) ? region.w * changed : 0.0);
+            calm = mix(calm, moved, region.w * changed * usable);
         }
     }
 
@@ -252,6 +285,17 @@ void main() {
             warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
         warped = mix(warped, calm, region_bad);
     }
+
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    vec3 here = texelFetch(PrevTex, px, 0).rgb;
+    vec3 hd = abs(texelFetch(CurrTex, px, 0).rgb - here);
+    vec3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0 - clamp((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01) - 0.15) / 0.20, 0.0, 1.0);
+    if (keep > hud && wanted > 0.08)
+        hud = IsInsideHud(px) ? keep : hud;
 
     if (hud > 0.001) {
         vec4 ui_src = CompositeStationaryHud(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0));

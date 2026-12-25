@@ -273,3 +273,63 @@ The best match is a lookalike, not the same thing. The last row is an upper limi
 - Tried on the RTX 2080 desktop: a build calling itself 0.2.2 found the published release in the background; the real script turned that install into 0.3.0 and reopened it in the tray; with one shader file locked it put 0.2.2 back and reopened that. Not tried: the download and the Inno installer path as one unattended run, which needs a release newer than the installed one.
 - The CI machine starts tests from PowerShell 7, and Windows PowerShell 5.1 inherits its module path. `Expand-Archive` then comes from the wrong version and fails. The script unpacks with .NET now.
 - `PrintWindow` with the display off leaves out random child controls. Compare with the old build before blaming a layout.
+
+## 2026-12-24: wider coarse search for the shader flow
+
+Shader flow failed on twice as much of the screen as NVIDIA flow. Cause: its reach. The 1/16 level looked +-2 texels (40 px) and compared 3x3 patches; a quick camera turn moves 100 px and more between the frames of our test.
+
+RTX 2080, `Quality`, 7 action clips, mean dB (whole frame / worst synthetic scene, the repeating grid):
+
+| Variant at 1/16 | Clips | Grid |
+| :--- | :--- | :--- |
+| Before: 3x3 patch, +-2 | 26.329 | 30.41 |
+| 3x3, +-4 / +-6 | 26.389 / 26.313 | 21.04 / 20.81 |
+| 17-point patch, +-2 | 26.425 | 33.92 |
+| 17-point, +-4 / +-6 | 26.715 / 26.721 | 21.46 / 20.91 |
+| +-6, far match needs 0.7 of the near cost | 26.812 | 21.19 |
+| The same, and at least 0.8 lower (sum over 17 points) | 26.725 | 33.91 |
+| Plus four vectors from three texels away at the 1/8 level | 26.751 | 33.95 |
+| Plus a sparse 9-point patch for the first look, skipped where it cannot win (**taken**) | 26.792 | 33.95 |
+| Every other far position only | 26.803 | 27.25 |
+| +-8 | 26.838 | 23.98 |
+
+- The minimum gain matters: at 1/16 the grid has nearly no contrast, so "30% better" is noise there.
+- No gain: removing the patch mean, against flashes and fog (26.13-26.28); a vector median of the coarse neighbours as the smoothness target (0.00).
+- All 11 clips, before -> after: `Quality` 27.508 -> 27.964 dB, HUD 28.222 -> 28.247, bad pixels 11.95 -> 11.06%, torn 0.248 -> 0.233%. `Balanced` 27.449 -> 27.894. `Performance` 26.996 -> 27.420, but HUD 26.323 -> 26.083. NVOFA is at 28.720.
+- `Quality` frames more than 0.2 dB better / worse, of 221: 70 / 14.
+- By eye the gain is far larger than the numbers. Even the worst frames by score look much better: sharp but slightly off in time costs more dB than a double image.
+- Flow pass +0.12-0.15 ms per real frame on game frames (first version +0.30). Cost to the game, old / new / new / old: `Quality` 2.19 / 2.71 / 2.90 / 2.82, `Performance` 1.39 / 1.50 / 1.74 / 1.56.
+- New weak spot: HUD icons that the mask misses lose pixels to scenery that now moves correctly.
+
+## 2026-12-24: keeping HUD icons whole
+
+The mask marks HUD edges and grows them by 2 px, so the inside of a larger icon is not covered. It used to hide behind wrong motion; with correct motion the scenery is drawn through it.
+
+Rule in the warp: keep a pixel whose change between the frames is under 15% (fading out by 35%) of what the warp wants to change, if the mask is found in 3 of 4 directions within 30 px.
+
+RTX 2080, 7 action clips, `Quality`, whole frame / HUD dB:
+
+| Variant | Shader flow | NVOFA |
+| :--- | :--- | :--- |
+| Before | 26.792 / 26.573 | 27.474 / 26.712 |
+| Keep every unchanged pixel, no surroundings test | 26.595 / 26.582 | 27.139 / 26.700 |
+| Unchanged = under 0.02 | 26.799 / 26.602 | 27.481 / 26.730 |
+| Unchanged = relative (**taken**, acting above 0.08) | 26.801 / 26.618 | 27.487 / 26.753 |
+| Relative, 5 steps up to 22 px | 26.801 / 26.613 | 27.486 / 26.750, small bites remain |
+
+- The surroundings test is needed: sky does not change either while a pillar crosses it between the frames.
+- A fixed limit misses slightly see-through icons, which change a little with the scene.
+- 11 clips, HUD: `Quality` 28.247 -> 28.293, `Balanced` 28.215 -> 28.254, `Performance` 26.083 -> 26.256, NVOFA 28.604 -> 28.636.
+- Warp +0.03-0.04 ms per generated frame. Two thirds of that is reading the two frames once more. Splitting the test into nested branches made it slower (+0.07-0.09).
+- Left: a few dots beside labels, and one frame of a scrolling menu lost 0.37 dB (35.8 -> 35.4).
+
+## 2026-12-24: ghost copies of icons
+
+Beside a key cap there were shifted copies of it. Coloring pixels by code path showed that they come from the fallback that moves both frames along with their surroundings, not from the normal warp. Its HUD check used the mask, which has edges only, with a 2% floor that let a lone HUD sample through at full strength.
+
+Now a sample that stands still (under 0.03) and has HUD on three sides is dropped, and the fallback returns to the plain mix as samples are lost.
+
+- 11 clips, whole frame / HUD: `Quality` 27.967 / 28.293 -> 27.969 / 28.305, `Balanced` 27.894 / 28.254 -> 27.896 / 28.266, `Performance` 27.439 / 26.256 -> 27.439 / 26.263, NVOFA 28.727 / 28.636 -> 28.730 / 28.650. No frame moved by more than 0.2 dB in `Quality` or NVOFA.
+- Warp +0.00-0.02 ms, within the scatter.
+- Not worth it: the same test in the normal warp (+0.03-0.05 ms, nothing visible), and filling icons in the mask pass (+0.2 ms per game frame in `Quality`, slightly lower HUD score).
+- Cost to a GPU-limited game, mean of three scenes: NVOFA 1.9 ms, `Quality` 3.2, `Balanced` 3.2, `Performance` 2.0. Measured before the ghost fix.

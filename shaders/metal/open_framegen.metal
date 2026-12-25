@@ -219,6 +219,28 @@ inline float EvalPatchSAD17(
     return cost;
 }
 
+// Every other point of a 5x5 patch: enough to rank far candidates.
+inline float EvalPatchSparse(
+    texture2d<float, access::sample> PrevLumaTex,
+    texture2d<float, access::sample> CurrLumaTex,
+    float2 pos_lvl,
+    float2 v_lvl,
+    float2 inv_size)
+{
+    float cost = 0.0f;
+    for (int oy = -2; oy <= 2; oy += 2) {
+        for (int ox = -2; ox <= 2; ox += 2) {
+            float2 p = pos_lvl + float2(float(ox), float(oy));
+            float2 uv_prev = (p - 0.5f * v_lvl) * inv_size;
+            float2 uv_curr = (p + 0.5f * v_lvl) * inv_size;
+            float2 l0 = PrevLumaTex.sample(kLinearClamp, uv_prev, level(0.0f)).rg;
+            float2 l1 = CurrLumaTex.sample(kLinearClamp, uv_curr, level(0.0f)).rg;
+            cost += FeatureDiff(l0, l1);
+        }
+    }
+    return cost;
+}
+
 kernel void CSFlowLevel(
     texture2d<float, access::sample> PrevLumaTex [[texture(0)]],
     texture2d<float, access::sample> CurrLumaTex [[texture(1)]],
@@ -235,16 +257,16 @@ kernel void CSFlowLevel(
     float2 pos_lvl = float2(dtid) + 0.5f;
 
     if (params.pyramid_level >= 3u) {
-        const float mag_reg = 0.0020f;
+        const float mag_reg = 0.0038f;
         float2 best_v = float2(0.0f, 0.0f);
-        float best_cost = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+        float best_cost = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
 
         for (int sy = -1; sy <= 1; ++sy) {
             for (int sx = -1; sx <= 1; ++sx) {
                 if (sx == 0 && sy == 0)
                     continue;
                 float2 cand = 0.5f * float2(float(sx), float(sy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -257,7 +279,7 @@ kernel void CSFlowLevel(
                 if (dx == 0 && dy == 0)
                     continue;
                 float2 cand = float2(float(dx), float(dy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
                 if (c < best_cost) {
                     best_cost = c;
                     best_v = cand;
@@ -266,16 +288,48 @@ kernel void CSFlowLevel(
         }
 
         float2 half_center = best_v;
-        float best_sad = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
+        float best_sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);
         for (int hy = -1; hy <= 1; ++hy) {
             for (int hx = -1; hx <= 1; ++hx) {
                 if (hx == 0 && hy == 0)
                     continue;
                 float2 cand = half_center + 0.5f * float2(float(hx), float(hy));
-                float c = EvalPatchSAD3x3(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + 0.0005f * length(cand);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + 0.0010f * length(cand);
                 if (c < best_sad) {
                     best_sad = c;
                     best_v = cand;
+                }
+            }
+        }
+
+        // Fast motion: look up to 6 texels (96 px) away. A far match must be clearly better than the near
+        // one, or repeating patterns would jump by a period. Where the near match is good, none can be.
+        float far_limit = min(0.7f * best_sad, best_sad - 0.8f);
+        if (far_limit > 0.0f) {
+            float far_cost = 1e9f;
+            float2 far_center = float2(0.0f, 0.0f);
+            for (int fy = -6; fy <= 6; ++fy) {
+                for (int fx = -6; fx <= 6; ++fx) {
+                    if (max(abs(fx), abs(fy)) <= 2)
+                        continue;
+                    float2 cand = float2(float(fx), float(fy));
+                    float c = EvalPatchSparse(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                    if (c < far_cost) {
+                        far_cost = c;
+                        far_center = cand;
+                    }
+                }
+            }
+
+            best_sad = far_limit;
+            for (int ry = -1; ry <= 1; ++ry) {
+                for (int rx = -1; rx <= 1; ++rx) {
+                    float2 cand = far_center + 0.5f * float2(float(rx), float(ry));
+                    float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+                    if (c < best_sad) {
+                        best_sad = c;
+                        best_v = cand;
+                    }
                 }
             }
         }
@@ -289,13 +343,18 @@ kernel void CSFlowLevel(
     int2 c_base = int2(ClampCoord(int2(floor(pos_lvl * inv_size * float2(csize))), csize));
 
     float2 pred_center = CoarseFlowTex.read(uint2(c_base)).xy / level_scale;
-    float2 cands[6];
+    // Four direct neighbours. The 1/8 level adds four from three texels (48 px) away, so a good vector can
+    // reach a spot where the coarse search found a lookalike.
+    const int2 kNear[8] = {
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3)
+    };
+    const int num_cands = (params.pyramid_level == 2u) ? 10 : 6;
+    float2 cands[10];
     cands[0] = float2(0.0f, 0.0f);
     cands[1] = pred_center;
-    cands[2] = CoarseFlowTex.read(ClampCoord(c_base + int2(-1,  0), csize)).xy / level_scale;
-    cands[3] = CoarseFlowTex.read(ClampCoord(c_base + int2( 1,  0), csize)).xy / level_scale;
-    cands[4] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0, -1), csize)).xy / level_scale;
-    cands[5] = CoarseFlowTex.read(ClampCoord(c_base + int2( 0,  1), csize)).xy / level_scale;
+    for (int n = 0; n < 8; ++n)
+        cands[n + 2] = CoarseFlowTex.read(ClampCoord(c_base + kNear[n], csize)).xy / level_scale;
 
     const float mag_reg = (params.pyramid_level == 2u) ? 0.0012f : 0.0002f;
     const float smooth_reg = (params.pyramid_level == 2u) ? 0.0008f : 0.0002f;
@@ -304,7 +363,7 @@ kernel void CSFlowLevel(
     float best_sad = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, best_v, inv_size);  // without the penalties
     float best_cost = best_sad + smooth_reg * length(best_v - pred_center);
 
-    for (int i = 1; i < 6; ++i) {
+    for (int i = 1; i < num_cands; ++i) {
         bool dup = false;
         for (int j = 0; j < i; ++j) {
             if (SameFlowCand(cands[i], cands[j]))
@@ -1179,6 +1238,32 @@ inline float4 CompositeStationaryHud(float4 p_px, float4 c_px, float alpha, floa
     return mix(ui_near, mix(p_px, c_px, alpha), trans_t);
 }
 
+// True where HUD edges surround this pixel: the mask is found in at least three of four directions.
+inline bool IsInsideHud(texture2d<float, access::sample> HudMaskTex, int2 px, uint2 full_size)
+{
+    const int kSteps[7] = { 3, 5, 8, 12, 17, 23, 30 };
+    const int2 kDirs[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    uint4 found = uint4(0u, 0u, 0u, 0u);
+    for (int s = 0; s < 7; ++s) {
+        for (int d = 0; d < 4; ++d) {
+            if (HudMaskTex.read(ClampCoord(px + kDirs[d] * kSteps[s], full_size)).r > 0.5f)
+                found[d] = 1u;
+        }
+    }
+    return found.x + found.y + found.z + found.w >= 3u;
+}
+
+// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
+inline float OutsideIcon(texture2d<float, access::sample> PrevTex, texture2d<float, access::sample> CurrTex,
+                         texture2d<float, access::sample> HudMaskTex, float2 p, float2 inv_full, uint2 full_size)
+{
+    float3 d = abs(PrevTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb - CurrTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb);
+    float result = 1.0f;
+    if (max(d.r, max(d.g, d.b)) < 0.03f)
+        result = IsInsideHud(HudMaskTex, int2(p), full_size) ? 0.0f : 1.0f;
+    return result;
+}
+
 kernel void CSWarpComposite(
     texture2d<float, access::sample> PrevTex [[texture(0)]],
     texture2d<float, access::sample> CurrTex [[texture(1)]],
@@ -1278,14 +1363,24 @@ kernel void CSWarpComposite(
             float rw0 = (all(r0 >= 0.0f) && all(r0 <= fsize)) ? (1.0f - params.alpha) : 0.0f;
             float rw1 = (all(r1 >= 0.0f) && all(r1 <= fsize)) ? params.alpha : 0.0f;
             // Keep HUD pixels out of the scenery.
-            rw0 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r0 * inv_full, level(0.0f)).r, 0.02f);
-            rw1 *= max(1.0f - HudMaskTex.sample(kLinearClamp, r1 * inv_full, level(0.0f)).r, 0.02f);
-            float4 moved = (rw0 * PrevTex.sample(kLinearClamp, r0 * inv_full, level(0.0f))
-                          + rw1 * CurrTex.sample(kLinearClamp, r1 * inv_full, level(0.0f))) / max(rw0 + rw1, 1e-5f);
+            float offered = rw0 + rw1;
+            rw0 *= 1.0f - HudMaskTex.sample(kLinearClamp, r0 * inv_full, level(0.0f)).r;
+            rw1 *= 1.0f - HudMaskTex.sample(kLinearClamp, r1 * inv_full, level(0.0f)).r;
+            float4 m0 = PrevTex.sample(kLinearClamp, r0 * inv_full, level(0.0f));
+            float4 m1 = CurrTex.sample(kLinearClamp, r1 * inv_full, level(0.0f));
+            // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
+            float3 md = abs(m0.rgb - m1.rgb);
+            if (max(md.r, max(md.g, md.b)) > 0.06f) {
+                rw0 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r0, inv_full, params.full_size);
+                rw1 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r1, inv_full, params.full_size);
+            }
+            float4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5f);
+            // The less of the two samples is left, the less there is to move: go back to the plain mix.
+            float usable = saturate(1.5f * (rw0 + rw1) / max(offered, 1e-5f) - 0.5f);
             // A pixel that did not change at all is HUD the mask missed, or flat: leave it where it is.
             float3 pd = abs(PrevTex.read(dtid).rgb - CurrTex.read(dtid).rgb);
             float changed = saturate((max(pd.r, max(pd.g, pd.b)) - 0.02f) / 0.04f);
-            calm = mix(calm, moved, (rw0 + rw1 > 0.0f) ? region.w * changed : 0.0f);
+            calm = mix(calm, moved, region.w * changed * usable);
         }
     }
 
@@ -1357,6 +1452,17 @@ kernel void CSWarpComposite(
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
         warped = mix(warped, calm, region_bad);
     }
+
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    float3 here = PrevTex.read(dtid).rgb;
+    float3 hd = abs(CurrTex.read(dtid).rgb - here);
+    float3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0f - saturate((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01f) - 0.15f) / 0.20f);
+    if (keep > hud && wanted > 0.08f)
+        hud = IsInsideHud(HudMaskTex, int2(dtid), params.full_size) ? keep : hud;
 
     if (hud > 0.001f) {
         float4 ui_src = CompositeStationaryHud(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha, params.hud_diff_thresh);
