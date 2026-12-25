@@ -928,7 +928,10 @@ std::string build_update_helper_script(
            << "  }\n"
            << "  Start-Sleep -Milliseconds 300\n"
            << "  if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }\n"
-           << "  Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force\n"
+           // Not Expand-Archive: started from PowerShell 7, this script would find version 7's
+           // module first, which does not work in Windows PowerShell 5.1.
+           << "  Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+           << "  [System.IO.Compression.ZipFile]::ExtractToDirectory($pkg, $ext)\n"
            << "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }\n"
            << "  New-Item -ItemType Directory -Path $backup -Force | Out-Null\n"
            << "  $root = (Get-Item -LiteralPath $ext).FullName.TrimEnd('\\')\n"

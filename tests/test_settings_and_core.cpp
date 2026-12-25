@@ -837,8 +837,8 @@ int main() {
         ASSERT_TRUE(zip_ps.find("$env:OFG_UPDATE_ASSET_PATH") != std::string::npos, "portable script reads env/param without path interpolation");
         ASSERT_TRUE(zip_ps.find("Stop-Process -Force") != std::string::npos, "portable script stops sibling processes");
         ASSERT_TRUE(zip_ps.find("'ofg-bench'") != std::string::npos, "portable script includes ofg-bench");
-        ASSERT_TRUE(zip_ps.find("Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force") != std::string::npos,
-                    "portable script uses -LiteralPath for Expand-Archive");
+        ASSERT_TRUE(zip_ps.find("ZipFile]::ExtractToDirectory($pkg, $ext)") != std::string::npos,
+                    "portable script unpacks without a PowerShell module");
         ASSERT_TRUE(zip_ps.find("Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n") != std::string::npos,
                     "portable script keeps Copy-Item -LiteralPath terminating on error");
         ASSERT_TRUE(zip_ps.find("MessageBox]::Show") != std::string::npos && zip_ps.find("exit 1") != std::string::npos,
@@ -881,12 +881,17 @@ int main() {
             const size_t at = script.find(names);
             ASSERT_TRUE(at != std::string::npos, "process list in portable script");
             script.replace(at, names.size(), "@('ofg-no-such-process')");
+            // As when started from PowerShell 7: a module this PowerShell cannot use comes first.
+            std::filesystem::create_directories(root / L"mods/Microsoft.PowerShell.Archive", ec);
+            put(root / L"mods/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psm1",
+                "function Expand-Archive { throw 'wrong module' }\n");
             put(stage / L"apply.ps1", ("\xEF\xBB\xBF" + script).c_str());
             put(stage / L"run.ps1",
                 "\xEF\xBB\xBF$ErrorActionPreference='Stop'\n"
                 "Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
                 "$r = Split-Path -Parent $PSScriptRoot\n"
                 "[System.IO.Compression.ZipFile]::CreateFromDirectory(\"$r\\pkg\", \"$r\\stage\\u.zip\")\n"
+                "$env:PSModulePath=\"$r\\mods;$env:PSModulePath\"\n"
                 "$env:OFG_UPDATE_CALLER_PID='0'; $env:OFG_UPDATE_ASSET_PATH=\"$r\\stage\\u.zip\"\n"
                 "$env:OFG_UPDATE_INSTALL_DIR=\"$r\\app\"; $env:OFG_UPDATE_STAGE_DIR=\"$r\\stage\"\n"
                 "& \"$PSScriptRoot\\apply.ps1\"\nexit $LASTEXITCODE\n");

@@ -24,6 +24,7 @@ Better looking generated frames, steadier output, and a fix for an uninstaller t
 - **`ofg-bench` could hang:** Now and then a GPU timer result never arrives, and the benchmark waited for it forever on a full CPU core. It now gives up after 2 seconds and says so. Live sessions never waited this way.
 - **Display changes:** Moving the game to a monitor with another refresh rate, or changing the display mode, now updates the target rate and VRR limit within about a second. Previously the rate was read once at start.
 - **Clear errors for unsupported GPUs:** Vulkan enables and checks for `shaderStorageImageExtendedFormats`; Metal checks that kernels accept `16x16` threadgroups.
+- **Updating from PowerShell 7:** `--update` failed to unpack the portable ZIP when the app was started from PowerShell 7. **Affects 0.2.3 and earlier:** if it fails, start the update from the app or `cmd`.
 
 ### Changed
 Figures are for an RTX 2080 at `1440p` unless noted, on game frames.

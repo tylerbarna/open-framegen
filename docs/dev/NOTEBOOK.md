@@ -271,4 +271,5 @@ The best match is a lookalike, not the same thing. The last row is an upper limi
 - The helper script stops every OpenFrameGen program, so the automatic path waits for command-line runs as well as sessions. It asks again right before starting the installer, because a session may start during the download.
 - A version is tried once automatically (`last_auto_update_version`); otherwise a failing update would restart the app forever.
 - Tried on the RTX 2080 desktop: a build calling itself 0.2.2 found the published release in the background; the real script turned that install into 0.3.0 and reopened it in the tray; with one shader file locked it put 0.2.2 back and reopened that. Not tried: the download and the Inno installer path as one unattended run, which needs a release newer than the installed one.
+- The CI machine starts tests from PowerShell 7, and Windows PowerShell 5.1 inherits its module path. `Expand-Archive` then comes from the wrong version and fails. The script unpacks with .NET now.
 - `PrintWindow` with the display off leaves out random child controls. Compare with the old build before blaming a layout.
