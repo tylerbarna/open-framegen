@@ -27,6 +27,7 @@ constexpr int kIdAntiCheatRemoveBtn = 4008;
 constexpr int kIdAntiCheatWarnLbl = 4009;
 constexpr int kIdSettingsSaveBtn = 4010;
 constexpr int kIdSettingsCancelBtn = 4011;
+constexpr int kIdAutoInstallChk = 4012;
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -103,6 +104,7 @@ struct SettingsWindow::Impl {
 
     HWND chk_auto_detect = nullptr;
     HWND chk_check_updates = nullptr;
+    HWND chk_auto_install = nullptr;
     HWND chk_start_min = nullptr;
     HWND lbl_ac_desc = nullptr;
     HWND cmb_ac_game = nullptr;
@@ -567,19 +569,19 @@ struct SettingsWindow::Impl {
         DrawTextW(mem, L"Startup behavior, auto-detection, and per-game kernel anti-cheat allowlist", -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // Card 1: General & Startup
-        fill_rounded_rect(g, Sf(16), Sf(56), Sf(488), Sf(110), Sf(8), theme.bg_card, theme.border_card, 1.0f);
+        fill_rounded_rect(g, Sf(16), Sf(56), Sf(488), Sf(136), Sf(8), theme.bg_card, theme.border_card, 1.0f);
         SelectObject(mem, bold_font);
         SetTextColor(mem, theme.text_primary);
         RECT c1_hdr{S(30), S(64), S(320), S(84)};
         DrawTextW(mem, L"General & Startup", -1, &c1_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // Card 2: Kernel Anti-Cheat Allowlist (Per-Game)
-        fill_rounded_rect(g, Sf(16), Sf(178), Sf(488), Sf(304), Sf(8), theme.bg_card, theme.border_card, 1.0f);
-        RECT c2_hdr{S(30), S(186), S(420), S(206)};
+        fill_rounded_rect(g, Sf(16), Sf(204), Sf(488), Sf(304), Sf(8), theme.bg_card, theme.border_card, 1.0f);
+        RECT c2_hdr{S(30), S(212), S(420), S(232)};
         DrawTextW(mem, L"Kernel Anti-Cheat Allowlist (Per-Game)", -1, &c2_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // Warning callout box inside Card 2
-        fill_rounded_rect(g, Sf(30), Sf(354), Sf(460), Sf(116), Sf(6), theme.bg_input, theme.status_armed, 1.0f);
+        fill_rounded_rect(g, Sf(30), Sf(380), Sf(460), Sf(116), Sf(6), theme.bg_input, theme.status_armed, 1.0f);
 
         SelectObject(mem, old_f);
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
@@ -688,6 +690,7 @@ struct SettingsWindow::Impl {
     void commit_and_close() {
         draft_settings.auto_detect_games = get_toggle(kIdAutoDetectChk);
         draft_settings.check_updates_on_startup = get_toggle(kIdCheckUpdatesChk);
+        draft_settings.auto_install_updates = get_toggle(kIdAutoInstallChk);
         draft_settings.start_minimized = get_toggle(kIdStartMinChk);
         if (on_save) {
             on_save(draft_settings);
@@ -842,30 +845,32 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         impl->chk_auto_detect = mk_owner_btn(
             L"Auto-detect games when Title Match is blank", 30, 88, 460, 22, kIdAutoDetectChk);
         impl->chk_check_updates = mk_owner_btn(
-            L"Check for updates on startup", 30, 114, 460, 22, kIdCheckUpdatesChk);
+            L"Check for updates automatically (at startup and daily)", 30, 114, 460, 22, kIdCheckUpdatesChk);
+        impl->chk_auto_install = mk_owner_btn(
+            L"Install updates automatically when no session is running", 30, 140, 460, 22, kIdAutoInstallChk);
         impl->chk_start_min = mk_owner_btn(
-            L"Start minimized to system tray", 30, 140, 460, 22, kIdStartMinChk);
+            L"Start minimized to system tray", 30, 166, 460, 22, kIdStartMinChk);
 
         impl->lbl_ac_desc = mk(
             L"STATIC",
             L"Blocked by default. Add a specific game executable below to allow at your own risk:",
             SS_LEFT | SS_NOPREFIX,
-            30, 209, 460, 18, kIdAntiCheatDescLbl, 3);
+            30, 235, 460, 18, kIdAntiCheatDescLbl, 3);
 
         impl->cmb_ac_game = mk(
             L"COMBOBOX", L"",
             CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
-            30, 232, 344, 200, kIdAntiCheatCombo, 0);
+            30, 258, 344, 200, kIdAntiCheatCombo, 0);
         SetWindowSubclass(impl->cmb_ac_game, settings_combo_border_subclass_proc, 2, reinterpret_cast<DWORD_PTR>(impl));
 
-        impl->btn_ac_add = mk_owner_btn(L"Allow Game...", 382, 232, 108, 25, kIdAntiCheatAddBtn);
+        impl->btn_ac_add = mk_owner_btn(L"Allow Game...", 382, 258, 108, 25, kIdAntiCheatAddBtn);
 
         impl->lst_ac_games = mk(
             L"LISTBOX", L"",
             WS_BORDER | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_WANTKEYBOARDINPUT | WS_TABSTOP,
-            30, 266, 344, 78, kIdAntiCheatList, 0);
+            30, 292, 344, 78, kIdAntiCheatList, 0);
 
-        impl->btn_ac_remove = mk_owner_btn(L"Remove", 382, 266, 108, 25, kIdAntiCheatRemoveBtn);
+        impl->btn_ac_remove = mk_owner_btn(L"Remove", 382, 292, 108, 25, kIdAntiCheatRemoveBtn);
 
         impl->lbl_anticheat_warn = mk(
             L"STATIC",
@@ -874,13 +879,14 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             L"Easy Anti-Cheat, Zakynthos, GameGuard, ACE, HoYoProtect) can still flag, block, or "
             L"penalize topmost overlays and screen capture. Generated frames also add latency.",
             SS_LEFT | SS_NOPREFIX,
-            42, 362, 436, 100, kIdAntiCheatWarnLbl, 3);
+            42, 388, 436, 100, kIdAntiCheatWarnLbl, 3);
 
-        impl->btn_save = mk_owner_btn(L"Save", 318, 494, 90, 36, kIdSettingsSaveBtn, true);
-        impl->btn_cancel = mk_owner_btn(L"Cancel", 416, 494, 88, 36, kIdSettingsCancelBtn, false);
+        impl->btn_save = mk_owner_btn(L"Save", 318, 520, 90, 36, kIdSettingsSaveBtn, true);
+        impl->btn_cancel = mk_owner_btn(L"Cancel", 416, 520, 88, 36, kIdSettingsCancelBtn, false);
 
         impl->set_toggle(kIdAutoDetectChk, impl->chk_auto_detect, impl->draft_settings.auto_detect_games);
         impl->set_toggle(kIdCheckUpdatesChk, impl->chk_check_updates, impl->draft_settings.check_updates_on_startup);
+        impl->set_toggle(kIdAutoInstallChk, impl->chk_auto_install, impl->draft_settings.auto_install_updates);
         impl->set_toggle(kIdStartMinChk, impl->chk_start_min, impl->draft_settings.start_minimized);
 
         impl->populate_candidate_combo();
@@ -909,7 +915,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (dis && dis->CtlType == ODT_BUTTON) {
             const int id = static_cast<int>(dis->CtlID);
-            if (id == kIdAutoDetectChk || id == kIdCheckUpdatesChk || id == kIdStartMinChk) {
+            if (id == kIdAutoDetectChk || id == kIdCheckUpdatesChk || id == kIdAutoInstallChk || id == kIdStartMinChk) {
                 impl->draw_owner_toggle(dis);
             } else {
                 impl->draw_owner_button(dis);
@@ -953,8 +959,15 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (code == BN_CLICKED) {
-            if (id == kIdAutoDetectChk || id == kIdCheckUpdatesChk || id == kIdStartMinChk) {
-                impl->set_toggle(id, GetDlgItem(hwnd, id), !impl->get_toggle(id));
+            if (id == kIdAutoDetectChk || id == kIdCheckUpdatesChk || id == kIdAutoInstallChk || id == kIdStartMinChk) {
+                const bool on = !impl->get_toggle(id);
+                impl->set_toggle(id, GetDlgItem(hwnd, id), on);
+                // Installing needs checking.
+                if (id == kIdAutoInstallChk && on) {
+                    impl->set_toggle(kIdCheckUpdatesChk, impl->chk_check_updates, true);
+                } else if (id == kIdCheckUpdatesChk && !on) {
+                    impl->set_toggle(kIdAutoInstallChk, impl->chk_auto_install, false);
+                }
             } else if (id == kIdAntiCheatAddBtn) {
                 impl->handle_add_game_click();
             } else if (id == kIdAntiCheatRemoveBtn) {
@@ -1040,6 +1053,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             impl->toggle_states.clear();
             impl->chk_auto_detect = nullptr;
             impl->chk_check_updates = nullptr;
+            impl->chk_auto_install = nullptr;
             impl->chk_start_min = nullptr;
             impl->lbl_ac_desc = nullptr;
             impl->cmb_ac_game = nullptr;
@@ -1112,7 +1126,7 @@ bool SettingsWindow::open(
     const UINT dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : GetDpiForSystem();
     const UINT use_dpi = dpi > 0 ? dpi : 96;
     const int cw = scaled_for_dpi(use_dpi, 520);
-    const int ch = scaled_for_dpi(use_dpi, 546);
+    const int ch = scaled_for_dpi(use_dpi, 572);
     RECT adj{0, 0, cw, ch};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     AdjustWindowRectExForDpi(&adj, style, FALSE, 0, use_dpi);
@@ -1171,6 +1185,7 @@ bool SettingsWindow::verify_self_test_state() const {
            IsWindow(impl_->hwnd) &&
            impl_->chk_auto_detect &&
            impl_->chk_check_updates &&
+           impl_->chk_auto_install &&
            impl_->chk_start_min &&
            impl_->lbl_ac_desc &&
            impl_->cmb_ac_game &&

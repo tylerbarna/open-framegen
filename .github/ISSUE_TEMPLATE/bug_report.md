@@ -6,7 +6,7 @@ labels: bug
 ---
 
 ## Environment
-- **OpenFrameGen Version:** (e.g. v0.2.3)
+- **OpenFrameGen Version:** (e.g. v0.3.0)
 - **OS & Version:** (e.g. Windows 11 24H2, macOS 15, Ubuntu 24.04)
 - **GPU & Driver Version:** (attach output of `open-framegen --probe`)
 - **Display / Refresh Rate / VRR:** (e.g. 1440p 144 Hz FreeSync)

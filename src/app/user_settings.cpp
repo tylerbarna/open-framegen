@@ -505,6 +505,8 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.show_fps_overlay = extract_json_bool(raw, "show_fps_overlay", s.show_fps_overlay);
     s.start_minimized = extract_json_bool(raw, "start_minimized", s.start_minimized);
     s.check_updates_on_startup = extract_json_bool(raw, "check_updates_on_startup", s.check_updates_on_startup);
+    s.auto_install_updates = extract_json_bool(raw, "auto_install_updates", s.auto_install_updates);
+    s.last_auto_update_version = extract_json_string(raw, "last_auto_update_version", s.last_auto_update_version);
     s.shader_params.cut_mad_thresh = extract_json_float(raw, "cut_mad_thresh", s.shader_params.cut_mad_thresh);
     s.shader_params.cut_hist_thresh = extract_json_float(raw, "cut_hist_thresh", s.shader_params.cut_hist_thresh);
     s.shader_params.occ_thresh = extract_json_float(raw, "occ_thresh", s.shader_params.occ_thresh);
@@ -567,6 +569,8 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
     ofs << "  \"show_fps_overlay\": " << (s.show_fps_overlay ? "true" : "false") << ",\n"
         << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n"
         << "  \"check_updates_on_startup\": " << (s.check_updates_on_startup ? "true" : "false") << ",\n"
+        << "  \"auto_install_updates\": " << (s.auto_install_updates ? "true" : "false") << ",\n"
+        << "  \"last_auto_update_version\": \"" << json_escape(s.last_auto_update_version) << "\",\n"
         << "  \"cut_mad_thresh\": " << sp.cut_mad_thresh << ",\n"
         << "  \"cut_hist_thresh\": " << sp.cut_hist_thresh << ",\n"
         << "  \"occ_thresh\": " << sp.occ_thresh << ",\n"

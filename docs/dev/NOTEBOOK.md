@@ -264,3 +264,11 @@ The best match is a lookalike, not the same thing. The last row is an upper limi
 - Limit for "lines them up better", moved / still difference: 0.85, 0.95, 1.05, 1.2, 1.5 tried. Whole frame flat from 1.05 on, HUD falls beyond it (NVOFA 26.68, 26.59, 26.38 on 7 clips). 1.05 taken. A lower limit for what counts as failing was no better.
 - **HUD the mask misses** was dragged along at first (a broken health bar, green flecks). A pixel that is the same in both frames now stays put, which gives back 0.03 dB of HUD score. A few flecks next to the bar remain. Also ignoring such pixels where the mix samples from added nothing.
 - Pass time per real frame +0.03-0.04 ms, each generated frame +0.01-0.02. Cost to the game, 3 pairs with changing order on one combat scene, measured just before the last HUD change: NVOFA +0.05, +0.25, +0.16, Quality +0.10, -0.08, +0.42, so about 0.15 in both.
+
+## 2026-12-24: automatic updates and 0.3.0
+
+- The updater could already check, download, verify and install. New: a daily background check and an unattended install (Windows, both opt-in, since SECURITY.md promises no network use without it).
+- The helper script stops every OpenFrameGen program, so the automatic path waits for command-line runs as well as sessions. It asks again right before starting the installer, because a session may start during the download.
+- A version is tried once automatically (`last_auto_update_version`); otherwise a failing update would restart the app forever.
+- Tried on the RTX 2080 desktop: a build calling itself 0.2.2 found the published release in the background; the real script turned that install into 0.3.0 and reopened it in the tray; with one shader file locked it put 0.2.2 back and reopened that. Not tried: the download and the Inno installer path as one unattended run, which needs a release newer than the installed one.
+- `PrintWindow` with the display off leaves out random child controls. Compare with the old build before blaming a layout.

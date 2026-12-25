@@ -38,7 +38,12 @@ struct UserSettings {
     std::vector<std::string> allowed_anticheat_games;
     bool show_fps_overlay = false;
     bool start_minimized = false;
+    // Check GitHub Releases at startup and once a day while running (opt-in).
     bool check_updates_on_startup = false;
+    // Also install what the check finds, once nothing is running (opt-in).
+    bool auto_install_updates = false;
+    // Version the last automatic install tried, so a failing one is not repeated.
+    std::string last_auto_update_version;
     ShaderParamsConfig shader_params{};
     std::vector<WindowProfile> profiles;
 };

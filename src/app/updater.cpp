@@ -857,7 +857,12 @@ bool is_inno_install_dir_match(const std::wstring& reg_install_location, const s
     return paths_match_normalized(std::filesystem::path(reg_install_location.substr(a, b - a)), exe_dir);
 }
 
-std::string build_update_helper_script(bool using_installer, bool relaunch_gui) {
+std::string build_update_helper_script(
+    bool using_installer,
+    bool relaunch_gui,
+    bool unattended,
+    bool relaunch_minimized) {
+    const std::string gui_args = relaunch_minimized ? " -ArgumentList '--minimized'" : "";
     std::ostringstream ps;
     ps << "param(\n"
        << "  [int]$CallerPid = $(if ($env:OFG_UPDATE_CALLER_PID) { [int]$env:OFG_UPDATE_CALLER_PID } else { 0 }),\n"
@@ -873,6 +878,9 @@ std::string build_update_helper_script(bool using_installer, bool relaunch_gui) 
        << "function Write-UpdateLog([string]$msg) {\n"
        << "  try { Add-Content -LiteralPath $logFile -Value (\"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg\") -Encoding UTF8 } catch {}\n"
        << "}\n"
+       << "$backup = Join-Path $StageDir 'backup'\n"
+       << "$added = @()\n"
+       << "$copying = $false\n"
        << "try {\n"
        << "  if ($CallerPid -gt 0) {\n"
        << "    try { Wait-Process -Id $CallerPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}\n"
@@ -883,7 +891,10 @@ std::string build_update_helper_script(bool using_installer, bool relaunch_gui) 
         ps << "  $pkg = $AssetPath\n"
            << "  $dst = $InstallDir\n"
            << "  Write-UpdateLog \"Running installer: $pkg\"\n"
-           << "  $proc = Start-Process -FilePath $pkg -ArgumentList @('/SILENT','/CLOSEAPPLICATIONS') -Wait -PassThru\n"
+           << "  $proc = Start-Process -FilePath $pkg -ArgumentList "
+           << (unattended ? "@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS')"
+                          : "@('/SILENT','/CLOSEAPPLICATIONS')")
+           << " -Wait -PassThru\n"
            << "  if ($null -eq $proc -or $proc.ExitCode -ne 0) {\n"
            << "    $code = if ($proc) { $proc.ExitCode } else { -1 }\n"
            << "    throw \"Installer exited with code $code.\"\n"
@@ -900,7 +911,7 @@ std::string build_update_helper_script(bool using_installer, bool relaunch_gui) 
                << "  }\n"
                << "  $gui = Join-Path $appDir 'OpenFrameGen.exe'\n"
                << "  if ((Test-Path -LiteralPath $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
-               << "    Start-Process -FilePath $gui -WorkingDirectory $appDir\n"
+               << "    Start-Process -FilePath $gui -WorkingDirectory $appDir" << gui_args << "\n"
                << "  }\n";
         }
     } else {
@@ -918,16 +929,31 @@ std::string build_update_helper_script(bool using_installer, bool relaunch_gui) 
            << "  Start-Sleep -Milliseconds 300\n"
            << "  if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }\n"
            << "  Expand-Archive -LiteralPath $pkg -DestinationPath $ext -Force\n"
+           << "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }\n"
+           << "  New-Item -ItemType Directory -Path $backup -Force | Out-Null\n"
+           << "  $root = (Get-Item -LiteralPath $ext).FullName.TrimEnd('\\')\n"
+           << "  foreach ($f in @(Get-ChildItem -LiteralPath $ext -Recurse -Force | Where-Object { -not $_.PSIsContainer })) {\n"
+           << "    $rel = $f.FullName.Substring($root.Length + 1)\n"
+           << "    $old = Join-Path $dst $rel\n"
+           << "    if (Test-Path -LiteralPath $old) {\n"
+           << "      $keep = Join-Path $backup $rel\n"
+           << "      [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($keep))\n"
+           << "      Copy-Item -LiteralPath $old -Destination $keep -Force\n"
+           << "    } else { $added += $old }\n"
+           << "  }\n"
+           << "  $copying = $true\n"
            << "  Get-ChildItem -LiteralPath $ext -Force | ForEach-Object {\n"
            << "    Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\n"
            << "  }\n"
+           << "  $copying = $false\n"
+           << "  Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue\n"
            << "  Remove-Item -LiteralPath $ext -Recurse -Force -ErrorAction SilentlyContinue\n"
            << "  Remove-Item -LiteralPath $pkg -Force -ErrorAction SilentlyContinue\n"
            << "  Write-UpdateLog 'Portable update completed successfully.'\n";
         if (relaunch_gui) {
             ps << "  $gui = Join-Path $dst 'OpenFrameGen.exe'\n"
                << "  if (Test-Path -LiteralPath $gui) {\n"
-               << "    Start-Process -FilePath $gui -WorkingDirectory $dst\n"
+               << "    Start-Process -FilePath $gui -WorkingDirectory $dst" << gui_args << "\n"
                << "  }\n";
         }
     }
@@ -935,8 +961,26 @@ std::string build_update_helper_script(bool using_installer, bool relaunch_gui) 
     ps << "} catch {\n"
        << "  $errMsg = $_.Exception.Message\n"
        << "  Write-UpdateLog \"Update failed: $errMsg\"\n"
-       << "  [Console]::Error.WriteLine(\"OpenFrameGen update failed: $errMsg\")\n";
+       << "  [Console]::Error.WriteLine(\"OpenFrameGen update failed: $errMsg\")\n"
+       // Put the previous version back, file by file: one locked file must not stop the rest.
+       << "  if ($copying) {\n"
+       << "    $broot = (Get-Item -LiteralPath $backup).FullName.TrimEnd('\\')\n"
+       << "    foreach ($f in @(Get-ChildItem -LiteralPath $backup -Recurse -Force | Where-Object { -not $_.PSIsContainer })) {\n"
+       << "      $rel = $f.FullName.Substring($broot.Length + 1)\n"
+       << "      try { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $InstallDir $rel) -Force } catch { Write-UpdateLog \"Could not restore ${rel}: $($_.Exception.Message)\" }\n"
+       << "    }\n"
+       << "    foreach ($n in $added) { Remove-Item -LiteralPath $n -Force -ErrorAction SilentlyContinue }\n"
+       << "    Write-UpdateLog 'Restored the previous version.'\n"
+       << "  }\n";
     if (relaunch_gui) {
+        ps << "  try {\n"
+           << "    $gui = Join-Path $InstallDir 'OpenFrameGen.exe'\n"
+           << "    if ((Test-Path -LiteralPath $gui) -and -not (Get-Process -Name 'OpenFrameGen' -ErrorAction SilentlyContinue)) {\n"
+           << "      Start-Process -FilePath $gui -WorkingDirectory $InstallDir" << gui_args << "\n"
+           << "    }\n"
+           << "  } catch {}\n";
+    }
+    if (relaunch_gui && !unattended) {
         ps << "  try {\n"
            << "    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop\n"
            << "    [void][System.Windows.Forms.MessageBox]::Show(\n"
@@ -970,6 +1014,25 @@ bool ends_with_ascii(const std::string& s, const char* suf) {
 }
 
 } // namespace
+
+bool can_self_update(const UpdateCheckResult& info) {
+    return info.success && info.update_available && !info.sha256_url.empty() &&
+           (!info.installer_url.empty() || !info.zip_url.empty());
+}
+
+AutoUpdateAction decide_auto_update(
+    const UpdateCheckResult& info,
+    bool auto_install,
+    const std::string& last_attempted_version,
+    const std::string& last_notified_version) {
+    if (!info.success || !info.update_available || info.latest_version.empty()) {
+        return AutoUpdateAction::None;
+    }
+    if (auto_install && can_self_update(info) && info.latest_version != last_attempted_version) {
+        return AutoUpdateAction::Install;
+    }
+    return info.latest_version != last_notified_version ? AutoUpdateAction::Notify : AutoUpdateAction::None;
+}
 
 bool parse_github_release_json(
     const std::string& json,
@@ -1307,7 +1370,10 @@ UpdateCheckResult check_for_updates(const std::string& current_version) {
     return res;
 }
 
-UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool relaunch_gui) {
+UpdateApplyResult download_and_apply_update(
+    const UpdateCheckResult& info,
+    bool relaunch_gui,
+    const UnattendedUpdate& unattended) {
     UpdateApplyResult out{};
     if (!info.success || !info.update_available) {
         out.error = "No newer release is available.";
@@ -1394,7 +1460,8 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         // Write UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII user paths accurately.
         static constexpr char kUtf8Bom[3] = {'\xEF', '\xBB', '\xBF'};
         ps.write(kUtf8Bom, 3);
-        const std::string script = build_update_helper_script(using_installer, relaunch_gui);
+        const std::string script = build_update_helper_script(
+            using_installer, relaunch_gui, unattended.enabled, unattended.relaunch_minimized);
         ps.write(script.data(), static_cast<std::streamsize>(script.size()));
         if (!ps.good()) {
             out.error = "Failed to write update helper script.";
@@ -1418,6 +1485,12 @@ UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool 
         {L"OFG_UPDATE_INSTALL_DIR", install_dir.wstring()},
         {L"OFG_UPDATE_STAGE_DIR", stage_dir.wstring()},
     });
+
+    if (unattended.ready && !unattended.ready()) {
+        std::filesystem::remove(asset_path, ec);
+        out.deferred = true;
+        return out;
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -1680,7 +1753,10 @@ UpdateCheckResult check_for_updates(const std::string& current_version) {
     return res;
 }
 
-UpdateApplyResult download_and_apply_update(const UpdateCheckResult& info, bool relaunch_gui) {
+UpdateApplyResult download_and_apply_update(
+    const UpdateCheckResult& info,
+    bool relaunch_gui,
+    const UnattendedUpdate& /*unattended: the automatic path is Windows only*/) {
     UpdateApplyResult out{};
     if (!info.success || !info.update_available) {
         out.error = "No newer release is available.";
