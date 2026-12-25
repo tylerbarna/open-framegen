@@ -67,6 +67,23 @@ std::vector<uint8_t> make_busy_pan(uint32_t w, uint32_t h, uint32_t shift, bool 
     return buf;
 }
 
+constexpr uint32_t kBarTop = 205;
+constexpr uint32_t kBarBottom = 217;
+
+// Scenery sliding up behind a solid green bar near the lower edge of the screen.
+std::vector<uint8_t> make_bar_over_pan(uint32_t w, uint32_t h, float shift_y) {
+    auto buf = make_pan_with_hud(w, h, 0.0f, shift_y);
+    for (uint32_t y = kBarTop; y < kBarBottom; ++y) {
+        for (uint32_t x = 60; x < 260; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4u;
+            buf[i + 0] = 150;
+            buf[i + 1] = 235;
+            buf[i + 2] = 35;
+        }
+    }
+    return buf;
+}
+
 // Share of the outline that the HUD mask covers, in percent.
 template <typename Session>
 double outline_coverage(Session& gpu, uint32_t w, uint32_t h) {
@@ -161,6 +178,32 @@ int main(int argc, char** argv) {
     if (kept_pct < 90.0) {
         std::cerr << "FAIL: See-through HUD outline was dragged along with the background\n";
         return 1;
+    }
+
+    // Just above the lower edge of the screen, one of the two samples lies outside. The other one must not copy the bar.
+    {
+        ofg_test::GpuTestSession bar(force_warp, ofg::BackendKind::Hlsl, ofg::QualityPreset::Performance);
+        bar.initialize(W, H);
+        auto bar_in = bar.create_input(W, H);
+        auto bar_out = bar.create_output(W, H);
+        for (int i = 0; i < 4; ++i) {
+            bar.upload_rgba8(bar_in, make_bar_over_pan(W, H, -30.0f * static_cast<float>(i)), W, H);
+            bar.push_frame(bar_in);
+        }
+        bar.render_phase(0.5f, bar_out);
+        const auto px = bar.download_rgba8(bar_out, W, H);
+        int copied = 0;
+        for (uint32_t y = kBarBottom + 3; y < H; ++y) {
+            for (uint32_t x = 64; x < 256; ++x) {
+                const size_t i = (static_cast<size_t>(y) * W + x) * 4u;
+                if (px[i + 1] > 215 && px[i + 2] < 60) ++copied;
+            }
+        }
+        std::cout << "HUD bar near the screen edge: " << copied << " pixels copied below it\n";
+        if (copied > 70) {  // 111 when a single sample is taken as it is, 44 when still HUD is left out
+            std::cerr << "FAIL: HUD bar was copied into the scenery\n";
+            return 1;
+        }
     }
 
     // Over busy scenery three frames are not enough to tell HUD from clutter. The edge memory needs a few more, and

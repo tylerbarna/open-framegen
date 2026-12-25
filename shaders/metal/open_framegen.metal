@@ -1298,15 +1298,19 @@ inline bool IsInsideHud(texture2d<float, access::sample> HudMaskTex, int2 px, ui
     return found.x + found.y + found.z + found.w >= 3u;
 }
 
-// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
-inline float OutsideIcon(texture2d<float, access::sample> PrevTex, texture2d<float, access::sample> CurrTex,
-                         texture2d<float, access::sample> HudMaskTex, float2 p, float2 inv_full, uint2 full_size)
+// 0 where a sample would come from a HUD element, else 1: the pixel does not change between the frames, and a HUD edge lies
+// up to 16 px above or below. One edge has to do, because the mask often misses the other edge of a bar.
+inline float OutsideStillHud(texture2d<float, access::sample> PrevTex, texture2d<float, access::sample> CurrTex,
+                             texture2d<float, access::sample> HudMaskTex, float2 p, float2 inv_full)
 {
     float3 d = abs(PrevTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb - CurrTex.sample(kLinearClamp, p * inv_full, level(0.0f)).rgb);
-    float result = 1.0f;
-    if (max(d.r, max(d.g, d.b)) < 0.03f)
-        result = IsInsideHud(HudMaskTex, int2(p), full_size) ? 0.0f : 1.0f;
-    return result;
+    float edge = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        float2 step = float2(0.0f, 2.0f + 4.0f * float(s));
+        edge = max(edge, HudMaskTex.sample(kLinearClamp, (p - step) * inv_full, level(0.0f)).r);
+        edge = max(edge, HudMaskTex.sample(kLinearClamp, (p + step) * inv_full, level(0.0f)).r);
+    }
+    return (edge > 0.2f && max(d.r, max(d.g, d.b)) < 0.03f) ? 0.0f : 1.0f;
 }
 
 kernel void CSWarpComposite(
@@ -1416,8 +1420,8 @@ kernel void CSWarpComposite(
             // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
             float3 md = abs(m0.rgb - m1.rgb);
             if (max(md.r, max(md.g, md.b)) > 0.06f) {
-                rw0 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r0, inv_full, params.full_size);
-                rw1 *= OutsideIcon(PrevTex, CurrTex, HudMaskTex, r1, inv_full, params.full_size);
+                rw0 *= OutsideStillHud(PrevTex, CurrTex, HudMaskTex, r0, inv_full);
+                rw1 *= OutsideStillHud(PrevTex, CurrTex, HudMaskTex, r1, inv_full);
             }
             float4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5f);
             // The less of the two samples is left, the less there is to move: go back to the plain mix.
@@ -1458,6 +1462,15 @@ kernel void CSWarpComposite(
         // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
         float clear0 = 1.0f - HudMaskTex.sample(kLinearClamp, p0 * inv_full, level(0.0f)).r;
         float clear1 = 1.0f - HudMaskTex.sample(kLinearClamp, p1 * inv_full, level(0.0f)).r;
+        // Near the screen edge only one sample is left, with nothing to compare it with. Look for solid HUD there as well.
+        if (in0 != in1 && dot(v, v) > 1.0f) {
+            float outside = OutsideStillHud(PrevTex, CurrTex, HudMaskTex, in0 ? p0 : p1, inv_full);
+            clear0 *= outside;
+            clear1 *= outside;
+        }
+        // Nothing but HUD to show: then a plain mix of both frames is better.
+        float hud_only = 1.0f - max(in0 ? clear0 : 0.0f, in1 ? clear1 : 0.0f);
+        hud_only = saturate((hud_only - 0.3f) / 0.5f) * saturate(dot(v, v) * 0.25f);
         if (in0 && in1 && max(clear0, clear1) > 0.05f) {
             w0 *= max(clear0, 0.02f);
             w1 *= max(clear1, 0.02f);
@@ -1495,6 +1508,8 @@ kernel void CSWarpComposite(
         }
         if (fade > 0.005f)
             warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), fade);
+        if (hud_only > 0.005f)
+            warped = mix(warped, mix(PrevTex.read(dtid), CurrTex.read(dtid), params.alpha), hud_only);
         warped = mix(warped, calm, region_bad);
     }
 

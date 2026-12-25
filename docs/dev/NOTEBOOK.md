@@ -451,3 +451,29 @@ NVIDIA flow follows most fast turns by itself. At about 260 px per frame (map pa
 - Skipping texels where the hardware's motion fits (cost under 0.7): added flow time with NVIDIA about 0.1 -> 0.06 ms, same quality. With 1.2 the map pan loses 1.0 dB.
 - Skipping where the last frame's motion fits, for the shader modes: no time saved, -0.03 dB. Not taken.
 - Cost to the game, alternating with the build before the wide search: NVIDIA +0.17 ms.
+
+## 2026-12-25: ghost copies of bars and numbers
+
+Seen in fast motion next to the lower screen edge: a health bar and its number appear a second time in the scenery. Near the edge one of the two samples lies outside the frame, and the step that prefers the sample clear of HUD needs both.
+
+Fix in the warp:
+
+- If only one sample is on screen, drop it when it comes from still HUD: the pixel does not change between the frames (under 0.03) and a HUD edge lies up to 16 px above or below. One edge has to do, since the mask often holds only one edge of a bar. The same check replaces the four-sided one in the mixed areas.
+- If nothing but HUD is left, show the plain mix of both frames.
+
+| 11 clips, image / HUD | Before | After |
+| :--- | :--- | :--- |
+| `NVOFA` | 28.741 / 28.655 | 28.744 / 28.656 |
+| `Quality` | 28.171 / 28.355 | 28.173 / 28.365 |
+| `Balanced` | 28.106 / 28.318 | 28.108 / 28.328 |
+| `Performance` | 27.670 / 26.262 | 27.672 / 26.276 |
+
+- **The scores hardly move**, as the ghosts are small and rare. The gain is in the pictures: with NVIDIA flow the number's copy is gone and the green zigzag reduced to a pale outline, with the shader search a few green flecks stay.
+- Warp time +0.007 to +0.012 ms. The four-sided check did the same job for +0.015 to +0.03 ms.
+- New test with a bar near the edge (`Performance`): 111 copied pixels before, 44 after. `Quality` barely differs there (47 and 38), so it is not tested.
+
+Not taken:
+
+- Requiring HUD edges on both sides: no better, up to +0.06 ms, and a test scene loses 2.4 dB in the HUD.
+- The same check for pulsing or see-through icons when both samples are on screen: no visible change, +0.015 to +0.05 ms.
+- Keeping everything between two HUD edges in place, so that bars stay whole: HUD +0.14 dB in `Performance`, but -0.02 to -0.03 dB in the picture elsewhere and up to -1.8 dB on single frames, with no visible gain in the crops. The holes in solid bars remain open.

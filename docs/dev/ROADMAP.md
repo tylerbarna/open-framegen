@@ -20,7 +20,7 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Find the right motion in fast fights | Not possible by searching: even the best match over the whole neighbourhood is worse than a plain mix. This needs the network in part 3 |
 | Close the gap between shader flow and NVIDIA flow | Just over half closed (28.74 against 27.51 -> 28.17 dB): a wider coarse search, the last frame's motion, and a `1/32` search for fast turns (still to be ported to Vulkan and Metal) |
 | Repeat the last frame when the generated one is bad | Works on Windows, off by default. Open: how it feels in a live game, a good default, Metal and Vulkan |
-| Ghost copies of HUD icons in the scenery | Done where the frames are moved along with their surroundings |
+| Ghost copies of HUD icons and bars in the scenery | Done where the frames are moved along with their surroundings, and near the screen edge. Faint flecks, small labels and pulsing icons can still leave a copy |
 | HUD icons nibbled by moving scenery | Done for solid icons. Open for thin text and health bars over fast, detailed scenery |
 | Scenery tearing beside HUD elements | On hold. Borrowing motion from further away and a search that ignores HUD brought no visible gain; what is left happens in extreme turns only |
 | One garbled frame when the whole HUD disappears | Open |

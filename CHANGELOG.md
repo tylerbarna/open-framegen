@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Faster coarse motion search (HLSL):** The coarsest level now tests many positions at once instead of one after another. Same picture, `0.04 ms` less per game frame.
 - **HUD icons stay whole (HLSL, Vulkan, Metal):** Moving scenery no longer eats into the solid inside of icons and key caps. It costs about `0.03 ms` per generated frame. Thin text and bars over fast, detailed scenery can still break up.
 - **No more ghost icons (all backends):** Where no motion fits, the scenery beside a HUD icon could show a shifted copy of it. Samples from the solid inside of an icon are now left out.
+- **Fewer ghosts of bars and numbers (all backends):** In fast motion near the screen edge, pieces of a health bar or its numbers could show up a second time in the scenery. Still HUD is now left out there too. Most of these copies are gone; a few faint flecks and small labels can remain. It costs about `0.01 ms` per generated frame.
 
 ## [0.3.0] - 2026-12-24
 
