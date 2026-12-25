@@ -241,11 +241,19 @@ inline float EvalPatchSparse(
     return cost;
 }
 
+// Motion of the last frame at this place, in full-size pixels.
+inline float2 LastMotion(texture2d<float, access::sample> LastFlowTex, float2 uv)
+{
+    uint2 size = uint2(LastFlowTex.get_width(), LastFlowTex.get_height());
+    return LastFlowTex.read(ClampCoord(int2(floor(uv * float2(size))), size)).xy;
+}
+
 kernel void CSFlowLevel(
     texture2d<float, access::sample> PrevLumaTex [[texture(0)]],
     texture2d<float, access::sample> CurrLumaTex [[texture(1)]],
     texture2d<float, access::sample> CoarseFlowTex [[texture(2)]],
     texture2d<float, access::write> OutFlowTex [[texture(3)]],
+    texture2d<float, access::sample> LastFlowTex [[texture(4)]],
     constant FrameParams& params [[buffer(0)]],
     uint2 dtid [[thread_position_in_grid]])
 {
@@ -400,6 +408,43 @@ kernel void CSFlowLevel(
 
     // A near-perfect match can't be improved: open sky, or a scene that stands still. 0.08 is the sum over all 17 points.
     if (params.pyramid_level == 1u && best_sad < 0.08f) {
+        // Most motion goes on from one frame to the next. Try the last frame's motion here and 48 px around, both at the
+        // place itself (camera) and where its content came from (objects). It must be clearly better than the search
+        // result: an old vector that matches only by chance would otherwise keep itself alive.
+        const float2 kAround[5] = {
+            float2(0.0f, 0.0f), float2(48.0f, 0.0f), float2(-48.0f, 0.0f), float2(0.0f, 48.0f), float2(0.0f, -48.0f)
+        };
+        float2 uv = pos_lvl * inv_size;
+        float2 to_uv = 1.0f / float2(params.full_size);
+        bool from_last = false;
+        float last_limit = min(0.9f * best_sad, best_sad - 0.15f);
+        for (int t = 0; t < 5; ++t) {
+            float2 at = uv + kAround[t] * to_uv;
+            float2 last = LastMotion(LastFlowTex, at);
+            for (int u = 0; u < 2; ++u) {
+                float2 cand = ((u == 0) ? last : LastMotion(LastFlowTex, at - last * to_uv)) / level_scale;
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+                if (c < last_limit) {
+                    last_limit = c;
+                    best_sad = c;
+                    best_v = cand;
+                    from_last = true;
+                }
+            }
+        }
+        if (from_last) {
+            float2 last_center = best_v;
+            for (uint q = 0u; q < 8u; ++q) {
+                uint k = (q < 4u) ? q : q + 1u;
+                float2 cand = last_center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float c = EvalPatchSAD17(PrevLumaTex, CurrLumaTex, pos_lvl, cand, inv_size);
+                if (c < best_sad) {
+                    best_sad = c;
+                    best_v = cand;
+                }
+            }
+        }
+
         OutFlowTex.write(float4(best_v * level_scale, 0.0f, 1.0f), dtid);
         return;
     }

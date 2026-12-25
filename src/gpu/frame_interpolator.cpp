@@ -531,11 +531,13 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     const bool perf_eighth = (active_backend_ == BackendKind::Hlsl && active_quality_ == QualityPreset::Performance);
 
     if (!used_nvof) {
+        // Not overwritten until the median below, so it still holds the last frame's motion.
+        ID3D11ShaderResourceView* last_flow = (frame_count_ > 2) ? (perf_eighth ? flow_final_8_ : flow_final_).srv.Get() : nullptr;
         auto run_flow_lvl = [&](int lvl, ID3D11ShaderResourceView* coarse_srv, TexView& out_flow, ID3D11ComputeShader* shader) {
             update_cb(out_flow.w, out_flow.h, out_flow.w, out_flow.h, static_cast<uint32_t>(lvl), 0.5f);
-            ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv};
+            ID3D11ShaderResourceView* srvs[] = {luma_pyr_[0][lvl].srv.Get(), luma_pyr_[1][lvl].srv.Get(), coarse_srv, last_flow};
             ID3D11UnorderedAccessView* uavs[] = {out_flow.uav.Get()};
-            context_->CSSetShaderResources(0, 3, srvs);
+            context_->CSSetShaderResources(0, 4, srvs);
             context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
             dispatch_2d(shader, out_flow.w, out_flow.h, kFlowGroup);
             clear_cs_bindings();

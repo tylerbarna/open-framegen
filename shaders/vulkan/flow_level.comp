@@ -21,6 +21,7 @@ layout(binding = 0) uniform sampler2D PrevLumaTex;
 layout(binding = 1) uniform sampler2D CurrLumaTex;
 layout(binding = 2) uniform sampler2D CoarseFlowTex;
 layout(binding = 3, rg16f) uniform writeonly image2D OutFlowTex;
+layout(binding = 4) uniform sampler2D LastFlowTex;
 
 ivec2 ClampCoord(ivec2 p, uvec2 size) {
     return clamp(p, ivec2(0, 0), ivec2(int(size.x) - 1, int(size.y) - 1));
@@ -85,6 +86,12 @@ float EvalPatchSparse(vec2 pos_lvl, vec2 v_lvl, vec2 inv_size) {
         }
     }
     return cost;
+}
+
+// Motion of the last frame at this place, in full-size pixels.
+vec2 LastMotion(vec2 uv) {
+    uvec2 size = uvec2(textureSize(LastFlowTex, 0));
+    return texelFetch(LastFlowTex, ClampCoord(ivec2(floor(uv * vec2(size))), size), 0).xy;
 }
 
 void main() {
@@ -170,6 +177,43 @@ void main() {
                         best_sad = c;
                         best_v = cand;
                     }
+                }
+            }
+        }
+
+        // Most motion goes on from one frame to the next. Try the last frame's motion here and 48 px around, both at the
+        // place itself (camera) and where its content came from (objects). It must be clearly better than the search
+        // result: an old vector that matches only by chance would otherwise keep itself alive.
+        const vec2 kAround[5] = vec2[5](
+            vec2(0.0, 0.0), vec2(48.0, 0.0), vec2(-48.0, 0.0), vec2(0.0, 48.0), vec2(0.0, -48.0)
+        );
+        vec2 uv = pos_lvl * inv_size;
+        vec2 to_uv = 1.0 / vec2(params.full_size);
+        bool from_last = false;
+        float last_limit = min(0.9 * best_sad, best_sad - 0.15);
+        for (int t = 0; t < 5; ++t) {
+            vec2 at = uv + kAround[t] * to_uv;
+            vec2 last = LastMotion(at);
+            for (int u = 0; u < 2; ++u) {
+                vec2 cand = ((u == 0) ? last : LastMotion(at - last * to_uv)) / level_scale;
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < last_limit) {
+                    last_limit = c;
+                    best_sad = c;
+                    best_v = cand;
+                    from_last = true;
+                }
+            }
+        }
+        if (from_last) {
+            vec2 last_center = best_v;
+            for (uint q = 0u; q < 8u; ++q) {
+                uint k = (q < 4u) ? q : q + 1u;
+                vec2 cand = last_center + 0.5 * vec2(float(k % 3u) - 1.0, float(k / 3u) - 1.0);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < best_sad) {
+                    best_sad = c;
+                    best_v = cand;
                 }
             }
         }

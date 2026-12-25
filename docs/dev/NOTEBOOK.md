@@ -363,3 +363,47 @@ Faded labels and bars are see-through and the mask catches them in patches, so n
 - 7 clips, best variant: `Quality` HUD 26.632 -> 26.664, NVOFA 26.772 -> 26.784, whole frame and tearing unchanged.
 - Synthetic scene 2 loses 3.3-4.5 dB HUD, because scenery between HUD parts is frozen too.
 - By eye portraits are a little fuller; labels and the torn scenery around them look the same. What is left there is wrong motion beside the HUD, not the mask.
+
+## 2026-12-25: last frame's motion as search candidates
+
+`flow_final_` still holds the last frame's motion while the pyramid search runs, so it can be bound as an extra input at no memory cost. Candidates: the last motion at a place, and the last motion where its content came from. 7 clips, change in whole-frame dB, `Quality` / `Performance`:
+
+| Variant | Change |
+| :--- | :--- |
+| At `1/8` only | -0.14 / - |
+| At `1/16` only | +0.07 / +0.06 |
+| At both | -0.09 / - |
+| `1/16`, also 48 px around, half-texel refinement | +0.10 / +0.16, but one frame loses 1.9 dB |
+| Same, must beat the search by 10% and 0.15 (**taken**) | +0.10 / +0.07, no frame loses more than 0.4 |
+| Same, 20% and 0.30 | +0.05 / +0.03 |
+
+- Without a margin a wrong vector that matches by chance keeps itself alive from frame to frame (underwater clip).
+- 11 clips: `Quality` 27.969 -> 28.067, HUD 28.305 -> 28.362; `Balanced` 27.896 -> 27.999, HUD 28.266 -> 28.323; `Performance` 27.439 -> 27.544, HUD 26.263 -> 26.311. Torn blocks down 1-2%.
+- About a third of the gain is one frame of fast scrolling text (+7 dB, readable instead of doubled). In `Quality` 7 of 221 frames gain more than 0.3 dB and 6 lose more than 0.3, the worst 0.8. By eye the losers look the same.
+- The clips are tested at half their frame rate, so in real use the last motion should fit better than here.
+- Flow pass +0.02-0.03 ms per real frame.
+
+## 2026-12-25: a motion search that ignores HUD (not taken)
+
+HUD pixels stand still and could pull the motion of the scenery beside them towards zero. Tried: leave out pixels under the last frame's HUD mask when building the pyramid, store the HUD share of each texel, and weight the patch differences with it.
+
+- `Quality`, 7 clips: 26.904 -> 26.919 dB, HUD 26.648 -> 26.666, no frame changes by more than 0.3 dB. Without the weights nothing changes, and the synthetic HUD scenes lose up to 11 dB.
+- By eye the same beside names and bars. Flow pass +0.23 ms in `Quality`, +0.12 in `Performance`, nearly all from the four-channel pyramid.
+- Names and bars look fine at normal speed. They break up only in extreme turns, where the scenery beside them has no usable motion either, with NVIDIA flow as well. So this is the general limit of fast motion, not a HUD problem.
+
+## 2026-12-25: what the quality gains cost, and a faster coarse search
+
+Alternating v0.3.0 and the current build (`--game-load`, one clip, three rounds): `Quality` +0.52 to +0.68 ms per game frame, `Performance` +0.47 to +0.63. The pass times rise by only about 0.2 ms.
+
+Old parts put back one at a time (`Performance`, mirrored order, each about +/-0.1): old search -0.4 ms, old compositing -0.2 ms.
+
+The coarsest level has few pixels, each trying up to 144 positions in turn and waiting for memory every time. Most of the GPU idles meanwhile, and the game can't use it. Unrolling the inner loops puts many texture reads in flight at once:
+
+- Flow pass `Quality` 0.68 -> 0.63 ms, `Performance` 0.31 -> 0.27 ms. No difference on any of 221 frames.
+- Cost to the game about -0.05 to -0.1 ms, within the scatter. So waiting explains only part of the 0.4 ms.
+
+Not taken:
+
+- Every second position in the wide search, then refine: another -0.03 ms at best, but fast synthetic scenes fall from 33 to 26 dB.
+- No wide search at all, last frame's motion only: -0.05 ms, but single frames lose up to 2.5 dB.
+- Last frame's motion before the wide search: +0.04 dB on 7 clips, but on all 11 `Performance` loses 0.09 dB in the HUD and 0.2 dB on a menu clip. **Check on all clips before believing a gain this small.**

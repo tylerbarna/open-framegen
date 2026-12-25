@@ -4,6 +4,7 @@ Texture2D<float2> PrevLumaTex   : register(t0);
 Texture2D<float2> CurrLumaTex   : register(t1);
 Texture2D<float2> CoarseFlowTex : register(t2);
 Texture2D<float2> FlowInTex     : register(t0);
+Texture2D<float2> LastFlowTex   : register(t3);
 
 RWTexture2D<float2> OutFlowTex  : register(u0);
 
@@ -85,6 +86,15 @@ float EvalPatchSparse(float2 pos_lvl, float2 v_lvl, float2 inv_size)
     return cost;
 }
 
+// Motion of the last frame at this place, in full-size pixels.
+float2 LastMotion(float2 uv)
+{
+    uint w = 1u;
+    uint h = 1u;
+    LastFlowTex.GetDimensions(w, h);
+    return LastFlowTex.Load(int3(ClampCoord(int2(floor(uv * float2(uint2(w, h)))), uint2(w, h)), 0));
+}
+
 // Group size must match kFlowGroup in frame_interpolator.cpp.
 [numthreads(8, 8, 1)]
 void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
@@ -109,7 +119,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         [loop]
         for (int sy = -1; sy <= 1; ++sy)
         {
-            [loop]
+            [unroll]
             for (int sx = -1; sx <= 1; ++sx)
             {
                 if (sx == 0 && sy == 0)
@@ -126,6 +136,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
 
         for (int dy = -2; dy <= 2; ++dy)
         {
+            [unroll]
             for (int dx = -2; dx <= 2; ++dx)
             {
                 if (dx == 0 && dy == 0)
@@ -145,7 +156,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         [loop]
         for (int hy = -1; hy <= 1; ++hy)
         {
-            [loop]
+            [unroll]
             for (int hx = -1; hx <= 1; ++hx)
             {
                 if (hx == 0 && hy == 0)
@@ -166,17 +177,33 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
         [branch]
         if (far_limit > 0.0f)
         {
+            // Whole rows are unrolled so that the GPU works on many candidates at once instead of waiting for each.
             float far_cost = 1e9f;
             float2 far_center = float2(0.0f, 0.0f);
             [loop]
-            for (int fy = -6; fy <= 6; ++fy)
+            for (int row = 0; row < 8; ++row)
             {
-                [loop]
-                for (int fx = -6; fx <= 6; ++fx)
+                float y = float((row < 4) ? row - 6 : row - 1);
+                [unroll]
+                for (int fx = 0; fx < 13; ++fx)
                 {
-                    if (max(abs(fx), abs(fy)) <= 2)
-                        continue;
-                    float2 cand = float2(float(fx), float(fy));
+                    float2 cand = float2(float(fx - 6), y);
+                    float c = EvalPatchSparse(pos_lvl, cand, inv_size) + mag_reg * length(cand);
+                    if (c < far_cost)
+                    {
+                        far_cost = c;
+                        far_center = cand;
+                    }
+                }
+            }
+            [loop]
+            for (int side = 0; side < 5; ++side)
+            {
+                float y = float(side - 2);
+                [unroll]
+                for (int fx = 0; fx < 8; ++fx)
+                {
+                    float2 cand = float2(float((fx < 4) ? fx - 6 : fx - 1), y);
                     float c = EvalPatchSparse(pos_lvl, cand, inv_size) + mag_reg * length(cand);
                     if (c < far_cost)
                     {
@@ -190,7 +217,7 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
             [loop]
             for (int ry = -1; ry <= 1; ++ry)
             {
-                [loop]
+                [unroll]
                 for (int rx = -1; rx <= 1; ++rx)
                 {
                     float2 cand = far_center + 0.5f * float2(float(rx), float(ry));
@@ -200,6 +227,53 @@ void CSFlowLevel(uint3 dtid : SV_DispatchThreadID)
                         best_sad = c;
                         best_v = cand;
                     }
+                }
+            }
+        }
+
+        // Most motion goes on from one frame to the next. Try the last frame's motion here and 48 px around, both at the
+        // place itself (camera) and where its content came from (objects). It must be clearly better than the search
+        // result: an old vector that matches only by chance would otherwise keep itself alive.
+        static const float2 kAround[5] = {
+            float2(0.0f, 0.0f), float2(48.0f, 0.0f), float2(-48.0f, 0.0f), float2(0.0f, 48.0f), float2(0.0f, -48.0f)
+        };
+        float2 uv = pos_lvl * inv_size;
+        float2 to_uv = 1.0f / float2(full_size);
+        bool from_last = false;
+        float last_limit = min(0.9f * best_sad, best_sad - 0.15f);
+        [loop]
+        for (int t = 0; t < 5; ++t)
+        {
+            float2 at = uv + kAround[t] * to_uv;
+            float2 last = LastMotion(at);
+            [unroll]
+            for (int u = 0; u < 2; ++u)
+            {
+                float2 cand = ((u == 0) ? last : LastMotion(at - last * to_uv)) / level_scale;
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < last_limit)
+                {
+                    last_limit = c;
+                    best_sad = c;
+                    best_v = cand;
+                    from_last = true;
+                }
+            }
+        }
+        [branch]
+        if (from_last)
+        {
+            float2 last_center = best_v;
+            [unroll]
+            for (uint q = 0u; q < 8u; ++q)
+            {
+                uint k = (q < 4u) ? q : q + 1u;
+                float2 cand = last_center + 0.5f * float2(float(k % 3u) - 1.0f, float(k / 3u) - 1.0f);
+                float c = EvalPatchSAD17(pos_lvl, cand, inv_size);
+                if (c < best_sad)
+                {
+                    best_sad = c;
+                    best_v = cand;
                 }
             }
         }

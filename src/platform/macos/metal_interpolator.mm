@@ -588,6 +588,8 @@ void MetalFrameInterpolator::push_frame(void* input_mtl_texture) {
 
         auto encode_flow = [&](id<MTLCommandBuffer> cmd) {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            // Not overwritten until the median below, so it still holds the last frame's motion.
+            id<MTLTexture> last_flow = (frame_count_ > 2) ? active_flow_out : impl_->dummy_flow;
             auto run_lvl = [&](int lvl, id<MTLTexture> coarse, id<MTLTexture> out_flow, id<MTLComputePipelineState> pso) {
                 const uint32_t fw = static_cast<uint32_t>(out_flow.width);
                 const uint32_t fh = static_cast<uint32_t>(out_flow.height);
@@ -596,6 +598,7 @@ void MetalFrameInterpolator::push_frame(void* input_mtl_texture) {
                 [enc setTexture:impl_->luma_pyr[1][lvl] atIndex:1];
                 [enc setTexture:(coarse ? coarse : impl_->dummy_flow) atIndex:2];
                 [enc setTexture:out_flow atIndex:3];
+                [enc setTexture:last_flow atIndex:4];
                 [enc setBytes:&cb length:sizeof(cb) atIndex:0];
                 dispatch_2d(enc, pso, fw, fh);
             };
