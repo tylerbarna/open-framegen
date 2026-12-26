@@ -36,6 +36,8 @@ struct ShaderParamsConfig {
     float hud_edge_thresh = 0.12f;
     // Generated frames scoring below this (0 to 100) are replaced by a repeat of the last real one. 0 = never.
     float min_frame_score = 0.0f;
+    // Correct NVIDIA's motion with a small network (gpu/neural_flow.h). Read by initialize(). Experimental.
+    bool neural = false;
 };
 
 struct AppConfig {

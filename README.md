@@ -83,6 +83,13 @@ Set it with the **Min. Score** slider in **Test & Tune...** > **Advanced**, or w
 | `HLSL` (`Quality`) | `40` | `13%` | `44%` |
 | `HLSL` (`Performance`) | `60` | `11%` | `35%` |
 
+#### Sharper motion with a small network (experimental, NVIDIA only)
+`--neural`, or `"neural": true` in `settings.json` or a profile, corrects NVIDIA's motion with a small neural network that runs on the graphics card. Nothing is downloaded or sent. It is off by default. Quit OpenFrameGen (also from the tray) before editing `settings.json`, because it writes the file when it closes. The FPS overlay shows `NVOFA+NN` while the network is running.
+
+- **Better:** fast scenery, roads and signs are less often doubled. On 11 test clips the picture gains `0.31 dB`; 83 of 180 frames are clearly better, 6 worse. That is for doubling a 60 FPS game. With longer gaps between real frames the gain shrinks to less than `0.1 dB`. The clips are other parts of the recording that the network was trained on, so expect less in other games.
+- **Costs:** at `1440p` on an RTX 2080, `1.7 ms` more per game frame for `60 -> 120 FPS`, `2.3 ms` for `60 -> 144` and `6.6 ms` for `60 -> 240`, because the network runs for every generated frame that is not close to a real one. Best kept to doubling. When the game already uses the whole GPU, each game frame takes about `2.6 ms` longer at `60 -> 120` and generated frames are ready about `4.8 ms` later.
+- **Limits:** it has only seen one game and may even make others worse. People and effects in fast fights still break up. Not yet tested in a live game session. It needs the `NVOFA` engine and does nothing with `HLSL`.
+
 Settings and per-window profiles are saved locally in `%APPDATA%\OpenFrameGen\settings.json`.
 
 ### CLI (`open-framegen.exe`)

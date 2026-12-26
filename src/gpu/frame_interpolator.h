@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "gpu/neural_flow.h"
 #include "gpu/nvof_backend.h"
 
 #include <d3d11.h>
@@ -75,6 +76,7 @@ public:
 
     const PassTimingsMs& last_timings() const { return last_timings_; }
     BackendKind active_backend() const { return active_backend_; }
+    bool neural_active() const { return use_neural_ && active_backend_ == BackendKind::NvOf; }
     QualityPreset active_quality() const { return active_quality_; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
@@ -134,6 +136,9 @@ private:
     QualityPreset requested_quality_ = QualityPreset::Auto;
     QualityPreset active_quality_ = QualityPreset::Quality;
     NvOfBackend nvof_;
+    NeuralFlow neural_;
+    bool use_neural_ = false;
+    TexView neural_doubt_;  // per 16x16 px: how well the motion of the network and of the hardware fit
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -163,6 +168,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_neural_composite_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_neural_doubt_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_fps_overlay_;
 
     // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)

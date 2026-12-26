@@ -129,6 +129,26 @@ int main(int argc, char** argv) {
             std::cerr << "Expected HLSL fallback when NVOFA is unavailable\n";
             return 1;
         }
+        // The network only works on NVIDIA's motion. Switched on here, it must change nothing.
+        auto render = [&](bool neural) {
+            ofg::ShaderParamsConfig params{};
+            params.neural = neural;
+            ofg::FrameInterpolator one(ctx.device(), ctx.context(), params, {}, ofg::BackendKind::NvOf);
+            one.initialize(W, H);
+            auto in = one.create_input_texture(W, H);
+            auto out = one.create_output_texture(W, H);
+            for (int i = 0; i < 3; ++i) {
+                const float k = static_cast<float>(i);
+                one.upload_rgba8(in.Get(), make_textured_scene(W, H, k * kVx, k * kVy), W, H);
+                one.push_frame(in.Get());
+            }
+            one.render_phase(0.5f, out.Get());
+            return one.neural_active() ? std::vector<uint8_t>{} : one.download_rgba8(out.Get(), W, H);
+        };
+        if (render(true).empty() || render(true) != render(false)) {
+            std::cerr << "FAIL: The motion network changes the picture without NVIDIA's motion\n";
+            return 1;
+        }
         std::cout << "test_nvof_backend verified clean HLSL fallback on non-NVOFA adapter\n";
         return 0;
     }
@@ -220,6 +240,31 @@ int main(int argc, char** argv) {
                   << "), occ=" << occ_nvof << " dB (naive=" << occ_naive << ")\n";
         if (wake_nvof < wake_naive + 6.0 || occ_nvof < occ_naive + 6.0) {
             std::cerr << "FAIL: NVOFA midpoint occlusion/disocclusion below threshold\n";
+            return 1;
+        }
+    }
+
+    // The same smooth motion with the network on: it has to run, and must not spoil what the hardware gets right
+    {
+        ofg::ShaderParamsConfig params{};
+        params.neural = true;
+        ofg::FrameInterpolator with_network(ctx.device(), ctx.context(), params, {}, ofg::BackendKind::NvOf);
+        with_network.initialize(W + 37, H + 21);  // a size change must not get in the way
+        with_network.initialize(W, H);
+        if (!with_network.neural_active()) {
+            std::cerr << "FAIL: The motion network is not running\n";
+            return 1;
+        }
+        for (int i = 0; i < 3; ++i) {
+            const float k = static_cast<float>(i);
+            with_network.upload_rgba8(t0.Get(), make_textured_scene(W, H, k * kVx, k * kVy), W, H);
+            with_network.push_frame(t0.Get());
+        }
+        with_network.render_phase(5.0f / 12.0f, out_tex.Get());
+        const double psnr_network = compute_interior_psnr(with_network.download_rgba8(out_tex.Get(), W, H), gt, W, H, 32);
+        std::cout << "NVOFA with network PSNR=" << psnr_network << " dB\n";
+        if (psnr_network < 50.0) {
+            std::cerr << "FAIL: The motion network spoils smooth motion\n";
             return 1;
         }
     }

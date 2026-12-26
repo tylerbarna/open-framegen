@@ -525,3 +525,206 @@ Tried in NVIDIA mode, none taken:
 The first version does put the pillar in the right place, but only in pieces, and wrong pieces turn up elsewhere. The strict ones leave the pillar and the person doubled. Not built.
 
 **Matching patches has reached its limit here.** What is left needs an idea of what belongs to one object, which is what a small trained network could add, or a different choice for places that cannot be matched: a see-through mix of both frames (now) or one sharp frame that does not move.
+
+## 2026-12-25: a small network that corrects NVIDIA's motion
+
+Prototype outside the app (`tools/neural`, JAX). The network sees both real frames at quarter size and returns, for every 4x4 px, where to look in either frame and how to mix the two. It never paints pixels. The final picture is a plain bilinear warp at full size, without any of our HUD handling.
+
+**Data.** One 10-minute recording. Runs of 24 frames, at least 8 s away from the 11 test clips. Each hidden frame's real position between its neighbours is measured as before; only 1/3, 1/2 and 2/3 are used. 4,819 examples, and five whole stretches of 14 s held back for validation with 4 s of space around them.
+
+**Scores.** "Held back" compares with NVIDIA's motion and the same plain warp (31.277 dB). "Test clips" are the 180 frames at their true position, against the full app.
+
+| Network | Billion multiply-adds, 1440p | Held back | Test clips |
+| :--- | :--- | :--- | :--- |
+| Full app, `NVOFA` / `Quality` | - | - | 28.309 / 27.538 |
+| Own motion search, no hardware motion, 1,829 examples | 4.2 | - | 27.426 |
+| Corrects hardware motion, plain 3x3 convolutions | 4.3 | 31.590 | 28.451 |
+| The same from separable convolutions | 1.2 | 31.512 | 28.354 |
+
+- The large network beats the full app on 9 of 11 clips: 53 frames better by more than 0.3 dB, 15 worse. That is six times what all shader work since v0.3.0 gained in this mode.
+- The cheap one keeps three quarters of the gain on held-back footage but only a third on the test clips: 47 frames better, 28 worse. **Not clearly better yet.** It is judged without the app's sharper resampling and HUD handling, so the two still have to be compared on equal terms.
+- With 1,829 examples it only memorised them: held-back footage stayed level with the hardware (31.85 against 31.82 dB on an earlier split). 2.5 times the examples plus random colours fixed that. More recordings should help further.
+- HUD icons and thin labels break up more than in the app. The HUD mask has to stay on top.
+- It has only seen one game.
+
+**What it would cost.** One building block as a D3D11 shader on the RTX 2080, 320x180, weights in a constant buffer unless noted:
+
+| Block | Time |
+| :--- | :--- |
+| 3x3 convolution, 16 channels | 0.115 ms |
+| 3x3 convolution, 24 channels | 0.550 ms |
+| 3x3 convolution, 32 channels | 1.65 ms |
+| 3x3 convolution, 16 channels, weights written into the shader | 0.043 ms |
+| Separable, 32 channels | 0.048 ms |
+| Separable, 32 channels, weights written into the shader | 0.037 ms |
+| Separable, 48 / 64 channels | 0.103 / 0.233 ms |
+
+Time grows much faster than the work once the weights outgrow the card's constant cache, so plain convolutions are out: about 10 ms for the first network. Separable ones do the same width in 1/35 of the time. By these figures the separable network needs about 1 ms, inside the 1.5 ms the plan allows. `min16float` made things slower.
+
+## 2026-12-26: exact timing for training and scoring
+
+**On equal terms the small network was not ahead.** Test clips, rounded times, same resampling for all:
+
+| | Bilinear | Catmull-Rom, as in the app |
+| :--- | :--- | :--- |
+| Hardware motion, plain warp | 28.269 | 28.198 |
+| Separable network | 28.354 | 28.289 |
+| Full app | - | 28.309 |
+
+**The labels were the problem.** Positions rounded to 1/3, 1/2 or 2/3 are typically 0.03 off, in one of ten cases 0.1. At 60 px of motion that is 2 to 6 px, more than any network could gain. `tools/neural/timing.py` now takes the moment at which the hardware's motion explains the whole picture best. `ofg-bench --eval-times` scores the app at given moments.
+
+| Held-back footage | Rounded | Exact |
+| :--- | :--- | :--- |
+| Hardware motion, plain warp | 30.861 dB | 31.936 dB |
+| Gain of the separable network, 5,000 steps | 0.17 dB | 0.32 dB |
+
+- Test clips at exact times: app 29.433, hardware motion with a plain warp 29.421, network 29.513 dB. Against the hardware motion 16 frames are clearly better and 2 worse; against the app it is 41 to 33.
+- **Scores at exact times must not be compared with older ones at rounded times.**
+- 5,000 steps are enough to compare ideas: the small network gains 0.01 dB after that.
+- The hardware's own forward and backward motion as extra input: 32.260 against 32.259 dB, and level on the test clips. Not taken.
+
+**The pictures say no.** In the worst places of the app (a person, a hat, a map in fast motion) the small network breaks objects into fragments where the app shows a calm double image. The large one is smoother but makes them disappear. Neither puts them in the right place. Fast objects that the hardware loses are rare in the training examples, so the network has never learned to doubt the hardware. Next: make such examples on purpose, and score the places where the hardware fails separately, because the average hides them.
+
+## 2026-12-26: teaching the network to search
+
+**Test with known speeds.** Objects of 200 x 280 px are pasted into held-back footage and move by a known distance. Either the hardware's motion is right for them, or it misses them and reports the scenery behind. Counted is the share of the object with the right motion (within 20 %).
+
+| Network (size A unless noted) | 16 px | 40 px | 80 px | 140 px | 200 px | Test clips | Torn blocks |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Fast objects in the training pictures | 1 % | 1 % | 0 % | 0 % | 0 % | 29.498 dB | 0.240 % |
+| The same, twice the size (C) | 1 % | 1 % | 0 % | 0 % | 0 % | 29.513 dB | 0.236 % |
+| Own answer kept apart from the hardware's | 1 % | 1 % | 0 % | 0 % | 0 % | 29.479 dB | 0.276 % |
+| Motion taught, as part of the final result only | 1 % | 1 % | 0 % | 0 % | 0 % | 29.493 dB | 0.236 % |
+| Motion taught to every part, by distance | 1 % | 1 % | 0 % | 0 % | 0 % | 29.398 dB | 0.282 % |
+| Search taught as a choice between places | 13 % | 33 % | 48 % | 25 % | 5 % | 29.138 dB | 0.206 % |
+| The same after a second run (`--polish`) | 25 % | 44 % | 55 % | 38 % | 16 % | 29.432 dB | 0.187 % |
+
+For comparison: hardware motion with a plain warp 29.421 dB and 0.433 %, app 29.433 dB and about 0.195 % (from its own score, not exactly the same measure).
+
+**No network before this one ever searched.** The average hid it. Four causes, one behind the other:
+
+1. A picture error gives no direction once the guess is more than a few pixels off. The motion itself has to be taught, wherever warping with it reproduces the middle frame.
+2. The matching saw the right place, but at 1.00 against 0.99. The features need zero mean, so that their product is a correlation.
+3. The hardware is right nearly everywhere, so the network trusted it to 95 % everywhere. Its own answer then had no influence, learned nothing and was never worth trusting. Own motion, trust and search now get separate lessons, and places where the hardware is wrong count as much as all others together.
+4. Taught by distance, the search made all features equal and answered zero, which is right for most of a picture. As a choice between places (cross-entropy) this no longer pays.
+
+**The first run distrusts the hardware too often**, which cost 0.3 dB on the test clips. The second run (few hidden areas, lessons at a tenth) wins that back: 32.288 dB on held-back footage, the best so far, against 31.936 dB for the hardware.
+
+**In the pictures** this is the first network that repairs what the app cannot. On the map in fast motion the icons appear once and in the right place, where the app shows two pale ones. A hat and a person that were in shreds are one object again, though still bent. Fast effects and thin limbs remain broken.
+
+**Not better than the app on average yet:** 42 test frames are clearly better and 49 worse. The scenery is slightly less exact (-0.2 to -0.4 dB in three clips), part of it because the network's score has no HUD mask. Next: longer training and a larger network, now that they have something to learn. After that the shader version and its real cost.
+
+## 2026-12-26: the network in the app
+
+`tools/neural/export.py` writes the network as 34 shaders with the weights as plain numbers, `gpu/neural_flow.cpp` runs them, `ofg-bench --neural` switches them on. Off by default and not in the settings yet.
+
+- **Same result as in training:** offsets differ by 0.005 px (median, in the 1/4-size picture). Only the lowest rows differ, where training pads the picture.
+- **Time, 1440p, RTX 2080:** 0.15 ms per real and 1.09 ms per generated frame. In the app 3.39 -> 4.62 ms per cycle at 60 -> 120 fps. With the card full (`--game-load`, two rounds) a game frame costs 1.6 to 1.8 ms more and generated frames are ready about 3 ms later.
+
+The final pass takes the motion from the network and everything about the HUD from the app. 180 test frames at exact times:
+
+| Fallback to a plain mix of both frames | PSNR | Better / worse than the app | Torn blocks |
+| :--- | :--- | :--- | :--- |
+| Without network | 29.433 dB | - | 0.195 % |
+| Network, never | 29.513 dB | 34 / 23 | 0.221 % |
+| Network, per pixel | 29.599 dB | 42 / 2 | 0.222 % |
+| Network, per 16 px cell, everywhere | 29.553 dB | 40 / 7 | 0.163 % |
+| **Network, per 16 px cell, where the hardware's motion is noise** | **29.598 dB** | **41 / 4** | **0.167 %** |
+
+- Every clip gains, 0.01 to 0.39 dB. The network and the app complement each other: alone, both were at 29.43 dB.
+- Judging per pixel gave the best score but punched holes into icons. Pixels that the network takes from one frame only do not count as disagreement.
+- By eye: no doubled roads and leaf edges in fast motion, calmer effects. Icons on the fast map fade, because the network does not get them quite right and the fallback steps in.
+
+**Twice the size (C, 2.3 billion multiply-adds):** same average on the test clips (29.437 against 29.432 dB without the app), 32.37 against 32.29 dB on held-back footage. It finds more of the missed objects (51 against 38 % at 140 px), and in the pictures the map, the hat and the person are clearly more whole. Probably too slow. Objects are found on the coarse levels, which have few pixels, so the next try is a network that is larger only there.
+
+`test_diagnostics_and_viewport` fails at `TestViewport::start` on the test machine at the moment, with the older build as well (no window can be opened). The other 13 Windows tests pass. Without `--neural` all scores are identical to before.
+
+## 2026-12-26: a deeper network on the coarse levels
+
+**Width is expensive, depth is not.** Times of whole networks as shaders, 1440p, RTX 2080:
+
+| Size | Coarse levels | Billion multiply-adds | Real + generated frame |
+| :--- | :--- | :--- | :--- |
+| A | up to 64 channels, 14 blocks | 1.2 | 0.15 + 1.07 ms |
+| **D** | **up to 64 channels, 20 blocks** | **1.4** | **0.24 + 1.32 ms** |
+| C | 48 to 64 channels everywhere | 2.3 | 0.26 + 1.78 ms |
+| not kept | up to 96 channels | 1.9 | 0.34 + 2.31 ms |
+
+With 96 channels the shaders get slower than their operation count suggests.
+
+**D finds missed objects as well as C** (32, 51, 64, 50, 20 % at 16, 40, 80, 140, 200 px) and is the best on the test clips without the app's help (29.457 dB).
+
+In the app, by the point where the plain mix of both frames sets in:
+
+| | PSNR | Better / worse than the app | Torn blocks |
+| :--- | :--- | :--- | :--- |
+| App without network | 29.433 dB | - | 0.195 % |
+| A, 0.08 | 29.598 dB | 41 / 4 | 0.167 % |
+| D, 0.08 | 29.611 dB | 48 / 10 | 0.174 % |
+| **D, 0.12** | **29.622 dB** | **52 / 13** | **0.186 %** |
+| D, 0.18 | 29.586 dB | 49 / 13 | 0.203 % |
+| D, difference relative to the contrast | 29.590 dB | 40 / 10 | 0.188 % |
+
+- **Time in the app:** 3.38 -> 4.95 ms per cycle. With the card full (two rounds) a game frame costs 2.2 to 2.3 ms more, and generated frames are ready about 4 ms later.
+- **By eye:** roads, signs and terrain on the fast map are sharp and in place, a hat and a face are recognisable. Icons on that map fade: where the network is unsure, both frames are mixed in place, and the icon is elsewhere in each of them.
+- The fast pan got 0.12 dB worse, all other clips gain.
+- `--neural` and `"neural"` in the settings switch it on in the app. `test_nvof_backend` checks that it runs and leaves smooth motion alone (55.8 against 55.9 dB).
+
+## 2026-12-26: training 2.25 times as long, and a check against lost text
+
+**Training is far from finished at 16,000 steps.** Same size D, 20,000 + 16,000 steps instead of 7,000 + 9,000:
+
+| Missed object found, by speed | 16 px | 40 px | 80 px | 140 px | 200 px | 240 px | Held back |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 16,000 steps | 32 % | 51 % | 64 % | 50 % | 20 % | 11 % | 32.325 dB |
+| **36,000 steps** | **48 %** | **64 %** | **72 %** | **64 %** | **53 %** | **46 %** | **32.422 dB** |
+
+**But it got one frame badly wrong:** in a scrolling menu two patches of text landed a line off (-8.4 dB), although the hardware's motion was perfect. There the hardware's motion fits to 0.01 to 0.02 and the network's to 0.1 to 0.3. So `CSNeuralDoubt` now also rates the hardware's motion, and the final pass goes back to it where it fits far better.
+
+| In the app | PSNR | Better / worse than the app | Torn blocks |
+| :--- | :--- | :--- | :--- |
+| 16,000 steps | 29.622 dB | 52 / 13 | 0.186 % |
+| 36,000 steps, no check | 29.567 dB | 72 / 12 | 0.176 % |
+| Check everywhere, with neighbouring cells | 29.658 dB | 63 / 6 | 0.183 % |
+| **Check only where the hardware's motion is not noise** | **29.680 dB** | **75 / 8** | **0.176 %** |
+
+- **The check everywhere scored well and looked bad:** square holes in the icons on the fast map. Behind a missed object the hardware's motion fits the scenery, so a good fit proves nothing there. The noise areas (`CSMotionRegions`) tell the two cases apart.
+- By eye: map icons are single and mostly whole, a hat and a face nearly complete. Every clip gains, 0.03 to 0.52 dB.
+- **Time:** 3.39 -> 5.05 ms per cycle, of which the check is 0.08 ms. With the card full a game frame costs 2.2 to 2.3 ms more and generated frames are ready about 4.6 ms later.
+- The settings of the final pass were chosen on these 11 clips, so the gain may be slightly flattering. The network has not seen them.
+
+## 2026-12-26: 75,000 steps, the end of this recording
+
+Size D again, 45,000 + 30,000 steps (2.5 hours):
+
+| | 36,000 steps | **75,000 steps** |
+| :--- | :--- | :--- |
+| Missed object found at 16 / 80 / 140 / 200 / 240 px | 48 / 72 / 64 / 53 / 46 % | **63 / 85 / 82 / 77 / 71 %** |
+| Held back | 32.422 dB | **32.524 dB** |
+| Test clips, network alone | 29.367 dB | **29.604 dB** |
+| Test clips, in the app | 29.680 dB | **29.742 dB** |
+| Better / worse than the app | 75 / 8 | **84 / 6** |
+| Torn blocks | 0.176 % | **0.154 %** |
+
+- **By eye:** both icons on the fast map whole, a hat, face and shoulders complete, menu text intact.
+- **Square edges** showed where the final pass switches back to the hardware's motion. The switch is now interpolated between the 16 px cells. Same scores, round edges.
+- **Time:** 3.40 -> 5.04 ms per cycle. With the card full a game frame costs 2.5 to 2.6 ms more and generated frames are ready about 4.8 ms later.
+- **Still wrong:** whole-screen effects, and arms and people in fights, which can come out doubled (worst frame -2.0 dB).
+- **Why stop here:** the held-back score was flat over the last 10,000 steps (32.540, then 32.524 dB). More of the same recording will not bring much. Next: recordings of other games with one or two of them kept for testing only, a live test, a cheaper network, a third frame as input.
+
+## 2026-12-26: what a second look at the network found
+
+An independent review of the code before merging.
+
+- **The release packages left out the network's shaders.** Only the build folder had them. The scripts copy them now, the installer test checks it, and a network that cannot be loaded no longer stops frame generation.
+- **Moments close to a real frame had never been tested.** The training only has 1/3 to 2/3, the test clips are near 1/2, and 60 -> 144 fps needs everything from 0.08 to 0.92. Leaving out five of six frames gives the network minus the app at evenly spaced moments (not the exact times, so only the difference counts):
+
+| | 1/6 | 2/6 | 3/6 | 4/6 | 5/6 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Asked directly | -0.119 dB | +0.034 | +0.034 | +0.042 | -0.083 |
+| Asked at 1/3 or 2/3, motion shortened in proportion | -0.052 | +0.034 | +0.034 | +0.042 | -0.046 |
+
+- So the motion is shortened, and below 1/5 and above 4/5 the network is skipped. At 1/4, 1/2 and 3/4 (three of four frames left out) it gains 0.083, 0.075 and -0.027 dB.
+- The gain is much smaller than the 0.31 dB of the normal test because the gaps are two and three times as long. **For a 30 fps game expect little.**
+- **Cost at higher rates,** full cycle at 60 -> 120 / 144 / 240 fps: 3.41 / 3.80 / 4.15 ms without, 5.12 / 6.05 / 10.76 ms with. Running the network once per real frame would fix that.
+- Windows whose size is not a multiple of 8 read the motion up to 7 px off. Fixed. 1080p, 1440p and 4K were not affected.
