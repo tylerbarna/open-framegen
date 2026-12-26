@@ -278,6 +278,10 @@ if(WIN32)
     target_link_libraries(test_settings_and_core PRIVATE ofg_core winhttp bcrypt shell32)
     add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
 
+    add_executable(test_detail_score tests/test_detail_score.cpp)
+    target_compile_options(test_detail_score PRIVATE /W4 /permissive- /EHsc /utf-8)
+    add_test(NAME test_detail_score COMMAND test_detail_score)
+
     ofg_add_gpu_test(test_scene_cut tests/test_scene_cut.cpp)
     ofg_add_gpu_test(test_flow_accuracy tests/test_flow_accuracy.cpp)
     ofg_add_gpu_test(test_hud_mask tests/test_hud_mask.cpp)
@@ -394,6 +398,9 @@ elseif(APPLE)
     target_link_libraries(test_settings_and_core PRIVATE ofg_core)
     add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
 
+    add_executable(test_detail_score tests/test_detail_score.cpp)
+    add_test(NAME test_detail_score COMMAND test_detail_score)
+
     foreach(t IN ITEMS test_scene_cut test_flow_accuracy test_hud_mask test_disocclusion)
         add_executable("${t}" "tests/${t}.cpp")
         target_link_libraries("${t}" PRIVATE ofg_core)
@@ -485,6 +492,9 @@ else()
     add_executable(test_settings_and_core tests/test_settings_and_core.cpp)
     target_link_libraries(test_settings_and_core PRIVATE ofg_core)
     add_test(NAME test_settings_and_core COMMAND test_settings_and_core)
+
+    add_executable(test_detail_score tests/test_detail_score.cpp)
+    add_test(NAME test_detail_score COMMAND test_detail_score)
 
     foreach(t IN ITEMS test_scene_cut test_flow_accuracy test_hud_mask test_disocclusion)
         add_executable("${t}" "tests/${t}.cpp")

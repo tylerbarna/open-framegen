@@ -676,8 +676,9 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     // Pass 3: 3-frame static HUD mask + shared-memory dilation (dilation reads only hud_seed_)
     {
         ID3D11ShaderResourceView* prev2_srv = (frame_count_ >= 3) ? ring_[0].srv.Get() : ring_[1].srv.Get();
-        // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
-        update_cb(width_, height_, width_, height_, static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u)), 0.5f);
+        // The level slot carries the frame count, capped for the edge average, which starts from the first frames and not from
+        // zero, and above that running on.
+        update_cb(width_, height_, width_, height_, static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u) | ((frame_count_ & 4095u) << 8u)), 0.5f);
         ID3D11ShaderResourceView* srvs[] = {prev2_srv, ring_[1].srv.Get(), ring_[2].srv.Get(), active_flow_out.srv.Get()};
         ID3D11UnorderedAccessView* uavs[] = {hud_seed_.uav.Get(), hud_edges_.uav.Get()};
         context_->CSSetShaderResources(0, 4, srvs);
@@ -758,8 +759,9 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         }
     }
 
-    // Close to a real frame there is little to correct, and the network did slightly worse there than the normal way.
-    const bool neural = neural_active() && alpha > 0.2f && alpha < 0.8f;
+    // Close to a real frame there is little to correct, and the network did slightly worse there than the normal way. The limits lie
+    // beside 1/5 and 4/5, so that frames at five times the rate do not switch back and forth.
+    const bool neural = neural_active() && alpha > 0.21f && alpha < 0.79f;
     ID3D11ShaderResourceView* neural_motion = neural ? neural_.estimate(active_flow.srv.Get(), std::clamp(alpha, 1.0f / 3.0f, 2.0f / 3.0f)) : nullptr;  // see NeuralOffset
     if (neural) {
         update_cb(width_, height_, neural_doubt_.w, neural_doubt_.h, 0u, alpha);

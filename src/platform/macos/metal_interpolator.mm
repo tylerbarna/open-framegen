@@ -652,8 +652,9 @@ void MetalFrameInterpolator::push_frame(void* input_mtl_texture) {
         auto encode_hud = [&](id<MTLCommandBuffer> cmd) {
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             id<MTLTexture> prev2 = (frame_count_ >= 3) ? impl_->ring[0] : impl_->ring[1];
-            // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
-            const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u));
+            // The level slot carries the frame count, capped for the edge average, which starts from the first frames and not from
+            // zero, and above that running on.
+            const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u) | ((frame_count_ & 4095u) << 8u));
             FrameParamsCB cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, frames, 0.5f, cfg_, active_quality_);
             [enc setTexture:prev2 atIndex:0];
             [enc setTexture:impl_->ring[1] atIndex:1];

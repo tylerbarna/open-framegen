@@ -4,7 +4,7 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 
 **Goal:** generated frames that hold up in fast games, while costing the game under 3 ms per frame at 1440p on an RTX 2080 (`ofg-bench --game-load`, 60 to 144 FPS). Windows comes first; Linux and macOS follow with the same shaders.
 
-**How changes are judged:** recorded gameplay, with every second frame hidden and rebuilt, plus the synthetic scenes. No single score decides: whole-frame PSNR rewards blur, so sharpness, SSIM, the HUD score and the images themselves count too.
+**How changes are judged:** recorded gameplay, with every second frame hidden and rebuilt, plus the synthetic scenes. No single score decides: whole-frame PSNR rewards blur, so sharpness, SSIM, broken spots and specks (`damage`, `specks`), the HUD score and the images themselves count too.
 
 ## 1. Better classical interpolation
 
@@ -47,7 +47,7 @@ Optical flow can only move pixels that exist. Spinning characters, flames and ne
 - The realistic version is small: run at a quarter of the resolution or less, only correct the flow and the blend weights, and leave the pixels and HUD to the existing shaders.
 - It has to run as ordinary compute shaders with weights in readable files, because the project ships no binaries.
 - Go or no-go: under 1.5 ms extra at 1440p on an RTX 2080, and clearly better on the combat clips. Prototype and measure outside the app first.
-- **First version (2026-12-26, `tools/neural`, `--neural`): better than the app on all 11 test clips.** 29.748 against 29.433 dB, 83 frames clearly better and 6 worse, a fifth less tearing, for 1.7 ms more per cycle at 60 -> 120 fps on an RTX 2080, but 6.6 ms at 60 -> 240. The network corrects NVIDIA's motion; the app keeps handling the HUD. Open, in this order: a live test, running it once per real frame instead of once per generated one, footage of other games (it has only been trained on one), a third frame for people and effects in fights, a switch in the GUI (so far `--neural` or `"neural"` in `settings.json`).
+- **First version (2026-12-26, `tools/neural`, `--neural`): better than the app on all 11 test clips.** 29.748 against 29.433 dB (29.823 against 29.503 dB since the fix for scrolling text), 83 frames clearly better and 6 worse, a fifth less tearing, for 1.7 ms more per cycle at 60 -> 120 fps on an RTX 2080, but 6.6 ms at 60 -> 240. The network corrects NVIDIA's motion; the app keeps handling the HUD. Open, in this order: a live test, running it once per real frame instead of once per generated one, footage of other games (it has only been trained on one), a third frame for people and effects in fights, a switch in the GUI (so far `--neural` or `"neural"` in `settings.json`).
 
 ## 4. Proof on real systems
 
