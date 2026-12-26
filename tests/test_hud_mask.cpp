@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -97,6 +98,62 @@ double outline_coverage(Session& gpu, uint32_t w, uint32_t h) {
         }
     }
     return 100.0 * covered / total;
+}
+
+// Still HUD: a crosshair of four 10x2 px arms in the middle, a bar further down, and a scale with ticks 12 px apart above.
+bool on_crosshair(int x, int y) {
+    const int dx = std::abs(x - 160), dy = std::abs(y - 120);
+    return ((y == 119 || y == 120) && dx >= 5 && dx < 15) || ((x == 159 || x == 160) && dy >= 5 && dy < 15);
+}
+bool on_bar(int x, int y) { return x >= 120 && x < 200 && y >= 180 && y < 182; }
+bool on_scale(int x, int y) { return x >= 100 && x < 220 && y >= 60 && y < 70 && (x - 100) % 12 < 2; }
+
+std::vector<uint8_t> make_marks(uint32_t w, uint32_t h, float shift_x, float shift_y) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u, 255);
+    for (int y = 0; y < static_cast<int>(h); ++y) {
+        for (int x = 0; x < static_cast<int>(w); ++x) {
+            const float u = static_cast<float>(x) - shift_x;
+            const float v = static_cast<float>(y) - shift_y;
+            const float scene[3] = {0.40f + 0.3f * std::sin(u * 0.19f) * std::cos(v * 0.13f) + 0.12f * std::sin(u * 0.05f + v * 0.31f),
+                                    0.45f + 0.3f * std::cos(u * 0.11f + v * 0.17f), 0.35f + 0.2f * std::sin((u + v) * 0.23f)};
+            uint8_t* p = &buf[(static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4u];
+            for (int c = 0; c < 3; ++c) {
+                p[c] = on_crosshair(x, y) || on_bar(x, y) || on_scale(x, y) ? uint8_t{250} : static_cast<uint8_t>(std::clamp(scene[c] * 255.0f, 0.0f, 255.0f));
+            }
+        }
+    }
+    return buf;
+}
+
+bool is_ink(uint32_t x, uint32_t y) {
+    const uint32_t row = y % 20u;
+    const uint32_t col = x % 9u;
+    uint32_t v = (x / 9u) * 374761393u + (y / 20u) * 668265263u;
+    v = (v ^ (v >> 13)) * 1274126177u;
+    v ^= v >> 16;
+    if (row < 3u || row >= 15u || col >= 7u) return false;
+    // Each letter is made of some of four strokes: left, right, top, bottom
+    return ((v & 1u) && col < 2u) || ((v & 2u) && col >= 5u) || ((v & 4u) && row < 5u) || ((v & 8u) && row >= 13u);
+}
+
+// Rows of small dark letters with soft edges on light paper, like the text of a menu.
+std::vector<uint8_t> make_text(uint32_t w, uint32_t h, uint32_t scrolled) {
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4u, 255);
+    const int paper[3] = {236, 229, 216};
+    const int ink[3] = {74, 83, 103};
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            int cover = 0;  // of 16
+            for (uint32_t j = 0; j < 3u; ++j) {
+                for (uint32_t i = 0; i < 3u; ++i) {
+                    if (is_ink(x + i + 8u, y + j + scrolled + 19u)) cover += (i == 1u ? 2 : 1) * (j == 1u ? 2 : 1);
+                }
+            }
+            const size_t p = (static_cast<size_t>(y) * w + x) * 4u;
+            for (size_t c = 0; c < 3u; ++c) buf[p + c] = static_cast<uint8_t>(paper[c] + (ink[c] - paper[c]) * cover / 16);
+        }
+    }
+    return buf;
 }
 
 } // namespace
@@ -221,13 +278,77 @@ int main(int argc, char** argv) {
     busy.push_frame(tex);
     const double stale_pct = outline_coverage(busy, W, H);
     std::cout << "Faint outline over busy scenery: " << held_pct << "% masked, " << stale_pct << "% one frame after it is gone\n";
-    if (held_pct < 60.0) {  // about 75 with the edge memory, 41 without
+    if (held_pct < 60.0) {  // about 70 with the edge memory, 41 without
         std::cerr << "FAIL: Faint HUD over busy scenery was not recognised\n";
         return 1;
     }
     if (stale_pct > 10.0) {
         std::cerr << "FAIL: The HUD mask kept covering a HUD that had disappeared\n";
         return 1;
+    }
+
+    // In a camera turn one arm of a crosshair or one tick of a scale can land on another, and a bar slides along itself.
+    // All of them must stay HUD.
+    {
+        ofg_test::GpuTestSession marks(force_warp, ofg::BackendKind::Hlsl, ofg::QualityPreset::Quality);
+        marks.initialize(W, H);
+        auto in = marks.create_input(W, H);
+        auto out = marks.create_output(W, H);
+        int broken = 0;
+        int broken_ticks = 0;
+        size_t bar_px = 0;
+        size_t bar_held = 0;
+        for (const auto& [vx, vy] : {std::pair{20.0f, 0.0f}, std::pair{0.0f, 20.0f}, std::pair{0.0f, 21.0f}, std::pair{12.0f, 0.0f}, std::pair{13.0f, 0.0f}}) {
+            for (int i = 0; i < 5; ++i) {
+                marks.upload_rgba8(in, make_marks(W, H, vx * static_cast<float>(i), vy * static_cast<float>(i)), W, H);
+                marks.push_frame(in);
+            }
+            marks.render_phase(0.5f, out);
+            const auto px = marks.download_rgba8(out, W, H);
+            const auto mask = marks.download_hud_mask_r8();
+            for (int y = 0; y < static_cast<int>(H); ++y) {
+                for (int x = 0; x < static_cast<int>(W); ++x) {
+                    const size_t i = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+                    if (on_crosshair(x, y) && px[i * 4u] < 220) ++broken;
+                    if (on_scale(x, y) && px[i * 4u] < 220) ++broken_ticks;
+                    if (!on_bar(x, y)) continue;
+                    ++bar_px;
+                    if (mask[i] >= 250) ++bar_held;
+                }
+            }
+        }
+        const double bar_pct = 100.0 * static_cast<double>(bar_held) / static_cast<double>(bar_px);
+        std::cout << "In camera turns: " << broken << " of 400 crosshair pixels and " << broken_ticks << " of 1000 scale pixels broken, bar "
+                  << bar_pct << "% held\n";
+        if (broken > 0 || broken_ticks > 0 || bar_pct < 95.0) {
+            std::cerr << "FAIL: Still HUD was taken for scrolling content\n";
+            return 1;
+        }
+    }
+
+    // Text that stood still and now scrolls is no HUD, although the memory still knows it and letters keep landing on letters.
+    {
+        ofg_test::GpuTestSession menu(force_warp, ofg::BackendKind::Hlsl, ofg::QualityPreset::Quality);
+        menu.initialize(W, H);
+        auto page = menu.create_input(W, H);
+        double worst_pct = 0.0;
+        for (uint32_t i = 0; i < 20u; ++i) {
+            const uint32_t moved = i < 12u ? 0u : i - 11u;
+            menu.upload_rgba8(page, make_text(W, H, 7u * moved), W, H);
+            menu.push_frame(page);
+            if (moved < 3u) continue;
+            const auto mask = menu.download_hud_mask_r8();
+            size_t held = 0;
+            for (uint32_t y = 40; y < H - 40; ++y) {
+                for (uint32_t x = 40; x < W - 40; ++x) held += mask[static_cast<size_t>(y) * W + x] > 127 ? 1u : 0u;
+            }
+            worst_pct = std::max(worst_pct, 100.0 * static_cast<double>(held) / ((W - 80.0) * (H - 80.0)));
+        }
+        std::cout << "Scrolling text taken for HUD: " << worst_pct << "%\n";
+        if (worst_pct > 4.0) {  // about 1 with the check for scrolling text, 12 without
+            std::cerr << "FAIL: Scrolling text was held in place\n";
+            return 1;
+        }
     }
 
     return 0;

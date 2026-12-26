@@ -988,6 +988,8 @@ constant float kEdgeMemorySteady = 0.90f; // averaged edge against typical edge 
 constant float kEdgeMemoryMin = 0.20f;    // of hud_edge_thresh
 constant float kEdgeMemoryMargin = 0.03f; // colour difference by which standing still must beat moving along
 constant float kEdgeMemoryMatch = 0.6f;   // the current edge must still hold this much of the average
+constant float kScrollMatch = 0.16f;      // colour difference up to which a pixel follows the motion
+constant float kScrollChange = 0.20f;     // colour difference from which a place clearly does not stand still
 
 // Average gradient (11 bits per axis) and average gradient length (10 bits).
 inline uint PackEdges(float3 e) {
@@ -1018,6 +1020,41 @@ inline bool UpdateEdgeMemory(texture2d<float, access::sample> FCurrTex, texture2
         && len2 > min_len * min_len
         && len2 > kEdgeMemorySteady * kEdgeMemorySteady * e.z * e.z
         && dot(g, e.xy) > kEdgeMemoryMatch * len2;
+}
+
+// Scrolling text: letters often land on the pixels of other letters and look fixed for a few frames, above all where the
+// edge memory still holds the text from before it moved. The surroundings give them away: they all follow the motion, and
+// some of the ink or paper around was not there one frame ago. HUD in front of moving scenery does not follow it itself.
+bool IsScrollingContent(int2 px, float3 here, float2 v, bool only_remembered, uint2 full_size,
+                        texture2d<float, access::sample> FPrev1Tex, texture2d<float, access::sample> FCurrTex) {
+    const int2 near[16] = {
+        int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4), int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3),
+        int2(9, 2), int2(-9, -2), int2(-2, 9), int2(2, -9), int2(6, 7), int2(-7, 6), int2(7, -6), int2(-6, -7)
+    };
+    float2 inv_full = 1.0f / float2(full_size);
+    // Remembered pixels are often the soft rim of a letter, which follows less exactly.
+    float match = only_remembered ? 0.40f : kScrollMatch;
+    int allowed = only_remembered ? 4 : 2;
+    if (MaxChannelDiff(here, FPrev1Tex.sample(kLinearClamp, (float2(px) + 0.5f - v) * inv_full, level(0.0f)).rgb) >= match)
+        return false;
+    // That alone is weak evidence: one arm of a crosshair lands on the other when the camera turns at the right speed. So
+    // the same colour must also be found one step further on. Two steps back would assume an even speed.
+    if (MaxChannelDiff(here, FCurrTex.sample(kLinearClamp, (float2(px) + 0.5f + v) * inv_full, level(0.0f)).rgb) >= 0.40f)
+        return false;
+    float changed = 0.0f;
+    int misses = 0;
+    for (int k = 0; k < 16 && misses <= allowed; ++k) {
+        uint2 q = uint2(ClampCoord(px + near[k], full_size));
+        float3 c = FCurrTex.read(q).rgb;
+        float3 moved = FPrev1Tex.sample(kLinearClamp, (float2(q) + 0.5f - v) * inv_full, level(0.0f)).rgb;
+        misses += (MaxChannelDiff(c, moved) < kScrollMatch) ? 0 : 1;
+        // Only places in the pixel's own colour count, now or one frame ago. Around scrolling text some paper turns into ink
+        // and some ink into paper, while a still HUD stays as it is. Scenery in its colour can still
+        // fool this.
+        float3 was = FPrev1Tex.read(q).rgb;
+        if (min(MaxChannelDiff(c, here), MaxChannelDiff(was, here)) < kScrollMatch) changed = max(changed, MaxChannelDiff(c, was));
+    }
+    return misses <= allowed && changed > kScrollChange;
 }
 
 kernel void CSHudMask(
@@ -1096,6 +1133,10 @@ kernel void CSHudMask(
             OutHudMask.write(float4(0.0f), dtid);
             return;
         }
+    }
+    if (v_loc_len > 1.25f && IsScrollingContent(px, c2_rgb, v_loc, only_remembered, params.full_size, FPrev1Tex, FCurrTex)) {
+        OutHudMask.write(float4(0.0f), dtid);
+        return;
     }
     if (v_loc_len > 1.25f && grad_len > 1e-4f) {
         float2 g_dir = float2(gx, gy) / grad_len;
