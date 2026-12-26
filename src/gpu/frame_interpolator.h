@@ -62,6 +62,17 @@ public:
     std::vector<uint8_t> download_hud_mask_r8() const;
     uint32_t read_cut_flag() const;
 
+    // How trustworthy the generated frames are (0 to 100, see CSFrameScore), read without waiting: a frame or two old.
+    struct FrameScoreStats {
+        double last_score = -1.0;  // -1 = none yet
+        bool repeating = false;    // the last scored frame was replaced by a repeat
+        uint64_t scored = 0;
+        uint64_t repeated = 0;
+    };
+    const FrameScoreStats& frame_score_stats() const { return score_stats_; }
+    // The current score. Waits for the GPU, so for tests and benchmarks only.
+    double read_frame_score(bool* out_repeating = nullptr) const;
+
     const PassTimingsMs& last_timings() const { return last_timings_; }
     BackendKind active_backend() const { return active_backend_; }
     QualityPreset active_quality() const { return active_quality_; }
@@ -139,12 +150,16 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_luma_half_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_downsample_2x_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_scene_cut_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_wide_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_rescue_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_rescue_fine_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_level_balanced_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_flow_median_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_disocclusion_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_motion_cells_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_motion_regions_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_frame_score_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_mask_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_hud_dilate_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_warp_composite_;
@@ -152,9 +167,10 @@ private:
 
     // 3-frame input ring buffer + 2-slot luma pyramids (prev=0, curr=1)
     TexView ring_[3];
-    TexView luma_pyr_[2][4]; // levels 0..3 -> 1/2, 1/4, 1/8, 1/16
+    TexView luma_pyr_[2][5]; // levels 0..4 -> 1/2, 1/4, 1/8, 1/16, 1/32
 
     // Motion & mask buffers
+    TexView flow_l4_;     // 1/32
     TexView flow_l3_;     // 1/16
     TexView flow_l2_;     // 1/8
     TexView flow_l1_;     // 1/4 raw
@@ -175,6 +191,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> cut_flag_staging_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cut_flag_uav_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cut_flag_srv_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> score_buf_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> score_staging_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> score_uav_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> score_srv_;
+    bool score_staging_pending_ = false;
+    FrameScoreStats score_stats_{};
     bool cut_staging_pending_ = false;
 
     // Ring-buffered GPU timestamp queries (async non-blocking in live sessions, sync in benchmarks)

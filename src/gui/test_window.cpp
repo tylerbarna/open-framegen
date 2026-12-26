@@ -61,6 +61,8 @@ constexpr int kIdValCutMad = 3031;
 constexpr int kIdValCutHist = 3032;
 constexpr int kIdTuneReset = 3033;
 constexpr int kIdTuneApply = 3034;
+constexpr int kIdSldMinScore = 3035;
+constexpr int kIdValMinScore = 3036;
 
 constexpr int kIdTestStartStop = 3040;
 constexpr int kIdTestClose = 3041;
@@ -145,6 +147,8 @@ struct TestWindow::Impl {
     HWND val_hud_edge = nullptr;
     HWND val_cut_mad = nullptr;
     HWND val_cut_hist = nullptr;
+    HWND sld_min_score = nullptr;
+    HWND val_min_score = nullptr;
     HWND btn_tune_reset = nullptr;
     HWND btn_tune_apply = nullptr;
 
@@ -238,6 +242,7 @@ struct TestWindow::Impl {
         if (val_hud_edge) SetWindowTextW(val_hud_edge, hud_off ? L"Off" : fmt(shader_cfg.hud_edge_thresh, 2).c_str());
         if (val_cut_mad) SetWindowTextW(val_cut_mad, fmt(shader_cfg.cut_mad_thresh, 2).c_str());
         if (val_cut_hist) SetWindowTextW(val_cut_hist, fmt(shader_cfg.cut_hist_thresh, 2).c_str());
+        if (val_min_score) SetWindowTextW(val_min_score, shader_cfg.min_frame_score <= 0.0f ? L"Off" : fmt(shader_cfg.min_frame_score, 0).c_str());
     }
 
     void set_sliders_from_shader_cfg() {
@@ -248,6 +253,7 @@ struct TestWindow::Impl {
         if (sld_hud_edge) SendMessageW(sld_hud_edge, TBM_SETPOS, TRUE, clamp_pos(static_cast<int>(std::lround(shader_cfg.hud_edge_thresh * 100.0f)), 2, 30));
         if (sld_cut_mad) SendMessageW(sld_cut_mad, TBM_SETPOS, TRUE, clamp_pos(static_cast<int>(std::lround(shader_cfg.cut_mad_thresh * 100.0f)), 8, 50));
         if (sld_cut_hist) SendMessageW(sld_cut_hist, TBM_SETPOS, TRUE, clamp_pos(static_cast<int>(std::lround(shader_cfg.cut_hist_thresh * 50.0f)), 10, 45));
+        if (sld_min_score) SendMessageW(sld_min_score, TBM_SETPOS, TRUE, clamp_pos(static_cast<int>(std::lround(shader_cfg.min_frame_score)), 0, 95));
         suppress_events = false;
         update_slider_labels();
     }
@@ -263,6 +269,8 @@ struct TestWindow::Impl {
             shader_cfg.cut_mad_thresh = static_cast<float>(SendMessageW(sld_cut_mad, TBM_GETPOS, 0, 0)) / 100.0f;
         } else if (src == sld_cut_hist) {
             shader_cfg.cut_hist_thresh = static_cast<float>(SendMessageW(sld_cut_hist, TBM_GETPOS, 0, 0)) / 50.0f;
+        } else if (src == sld_min_score) {
+            shader_cfg.min_frame_score = static_cast<float>(SendMessageW(sld_min_score, TBM_GETPOS, 0, 0));
         }
         update_slider_labels();
     }
@@ -291,7 +299,7 @@ struct TestWindow::Impl {
             SendMessageW(it.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
             int y_pos = it.y;
             if (it.hwnd == btn_start_stop || it.hwnd == btn_close) {
-                y_pos = advanced_mode ? 608 : 384;
+                y_pos = advanced_mode ? 627 : 384;
             }
             MoveWindow(it.hwnd, S(it.x), S(y_pos), S(it.w), S(it.h), TRUE);
         }
@@ -310,12 +318,12 @@ struct TestWindow::Impl {
         for (HWND c : adv_controls) {
             if (c) ShowWindow(c, advanced_mode ? SW_SHOW : SW_HIDE);
         }
-        const int action_y = advanced_mode ? 608 : 384;
+        const int action_y = advanced_mode ? 627 : 384;
         if (btn_start_stop) MoveWindow(btn_start_stop, S(16), S(action_y), S(256), S(34), TRUE);
         if (btn_close) MoveWindow(btn_close, S(282), S(action_y), S(122), S(34), TRUE);
 
         const int cw = S(420);
-        const int ch = S(advanced_mode ? 652 : 428);
+        const int ch = S(advanced_mode ? 671 : 428);
         RECT adj{0, 0, cw, ch};
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         AdjustWindowRectExForDpi(&adj, style, FALSE, 0, current_dpi);
@@ -681,6 +689,14 @@ struct TestWindow::Impl {
                        return g.str();
                    }()))
                 << L" \u00B7 Drop " << drops;
+            const double score = controller.frame_score.load();
+            const uint64_t scored = controller.scored_frames.load();
+            if (!bypass && score >= 0.0 && scored > 0) {
+                oss << L" \u00B7 Score " << std::setprecision(0) << score;
+                if (shader_cfg.min_frame_score > 0.0f) {
+                    oss << L" (" << 100.0 * static_cast<double>(controller.repeated_frames.load()) / static_cast<double>(scored) << L"% rep.)";
+                }
+            }
             SetWindowTextW(lbl_live, oss.str().c_str());
         } else {
             SetWindowTextW(lbl_live, L"Ready \u00B7 Start the test viewport to check motion and pacing.");
@@ -942,7 +958,7 @@ void paint_test_surface(const TestWindow::Impl* impl, HDC hdc, const RECT& clien
 
     // Card 3: Ghosting & HUD Tuning (Advanced)
     if (impl->advanced_mode) {
-        fill_rounded_rect(g, F(16), F(384), F(388), F(216), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
+        fill_rounded_rect(g, F(16), F(384), F(388), F(235), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
         RECT c3_hdr{I(28), I(390), I(340), I(412)};
         DrawTextW(mem, L"Ghosting & HUD Tuning", -1, &c3_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1086,8 +1102,12 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         impl->sld_cut_hist = mk_sld(122, 546, 212, 18, kIdSldCutHist, 10, 45);
         impl->val_cut_hist = mk(L"STATIC", L"0.55", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 546, 52, 18, kIdValCutHist, 3, true);
 
-        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 568, 124, 24, kIdTuneReset, 0, true);
-        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 568, 232, 24, kIdTuneApply, 0, true);
+        mk(L"STATIC", L"Min. Score", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 565, 92, 18, 0, 3, true);
+        impl->sld_min_score = mk_sld(122, 565, 212, 18, kIdSldMinScore, 0, 95);
+        impl->val_min_score = mk(L"STATIC", L"Off", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 565, 52, 18, kIdValMinScore, 3, true);
+
+        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 587, 124, 24, kIdTuneReset, 0, true);
+        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 587, 232, 24, kIdTuneApply, 0, true);
 
         // Action row
         impl->btn_start_stop = mk_btn(L"Start Test Viewport", 16, 384, 256, 34, kIdTestStartStop, 1);
@@ -1177,7 +1197,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!impl || impl->suppress_events) break;
         HWND src = reinterpret_cast<HWND>(lp);
         if (src == impl->sld_occ || src == impl->sld_hud_diff || src == impl->sld_hud_edge ||
-            src == impl->sld_cut_mad || src == impl->sld_cut_hist) {
+            src == impl->sld_cut_mad || src == impl->sld_cut_hist || src == impl->sld_min_score) {
             impl->read_slider_to_shader_cfg(src);
             impl->notice_msg.clear();
             if (impl->test_running.load()) {

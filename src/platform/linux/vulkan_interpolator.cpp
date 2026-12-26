@@ -845,8 +845,8 @@ VulkanFrameInterpolator::VulkanFrameInterpolator(
     impl_->pipe_luma_half = impl_->build_pipe(shader_dir, "luma_half.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_downsample_2x = impl_->build_pipe(shader_dir, "downsample_2x.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_scene_cut = impl_->build_pipe(shader_dir, "scene_cut.spv", {S, S, B}, sizeof(FrameParamsCB));
-    impl_->pipe_flow_level = impl_->build_pipe(shader_dir, "flow_level.spv", {S, S, S, I}, sizeof(FrameParamsCB));
-    impl_->pipe_flow_level_balanced = impl_->build_pipe(shader_dir, "flow_level_balanced.spv", {S, S, S, I}, sizeof(FrameParamsCB));
+    impl_->pipe_flow_level = impl_->build_pipe(shader_dir, "flow_level.spv", {S, S, S, I, S}, sizeof(FrameParamsCB));
+    impl_->pipe_flow_level_balanced = impl_->build_pipe(shader_dir, "flow_level_balanced.spv", {S, S, S, I, S}, sizeof(FrameParamsCB));
     impl_->pipe_flow_median = impl_->build_pipe(shader_dir, "flow_median.spv", {S, I}, sizeof(FrameParamsCB));
     impl_->pipe_disocclusion = impl_->build_pipe(shader_dir, "disocclusion.spv", {S, S, S, I}, sizeof(FrameParamsCB));
     impl_->pipe_motion_cells = impl_->build_pipe(shader_dir, "motion_cells.spv", {S, S, S, I}, sizeof(FrameParamsCB));
@@ -1032,6 +1032,10 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
     TextureHandle& active_occ_out = perf_eighth ? impl_->occ_conf_8 : impl_->occ_conf;
     const int luma_occ_lvl = perf_eighth ? 2 : 1;
 
+    // Not overwritten until the median below, so it still holds the last frame's motion.
+    const TextureHandle& last_flow = (frame_count_ > 2) ? active_flow_out : impl_->dummy_flow;
+    impl_->transition(cmd, last_flow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
     auto run_flow_lvl = [&](int lvl, const TextureHandle& coarse, const TextureHandle& out_flow, const Impl::PipelineObj& pipe) {
         impl_->transition(cmd, impl_->luma_pyr[0][lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl_->transition(cmd, impl_->luma_pyr[1][lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1042,7 +1046,8 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
             {{false, impl_->luma_pyr[0][lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, impl_->luma_pyr[1][lvl], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
              {false, coarse, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},
-             {false, out_flow, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0}},
+             {false, out_flow, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, 0},
+             {false, last_flow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0}},
             &cb, sizeof(cb), (out_flow.impl->width + 15u) / 16u, (out_flow.impl->height + 15u) / 16u);
         impl_->transition(cmd, out_flow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     };

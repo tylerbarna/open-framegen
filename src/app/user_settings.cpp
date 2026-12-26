@@ -224,6 +224,7 @@ ShaderParamsConfig clamp_shader_params(ShaderParamsConfig p) {
     p.occ_thresh = std::clamp(p.occ_thresh, 0.25f, 12.0f);
     p.hud_diff_thresh = std::clamp(p.hud_diff_thresh, 0.0f, 0.25f);
     p.hud_edge_thresh = std::clamp(p.hud_edge_thresh, 0.01f, 999.0f);
+    p.min_frame_score = std::clamp(p.min_frame_score, 0.0f, 95.0f);
     return p;
 }
 
@@ -370,6 +371,7 @@ bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof) {
     p.shader_params.occ_thresh = extract_json_float(json_obj, "occ_thresh", p.shader_params.occ_thresh);
     p.shader_params.hud_diff_thresh = extract_json_float(json_obj, "hud_diff_thresh", p.shader_params.hud_diff_thresh);
     p.shader_params.hud_edge_thresh = extract_json_float(json_obj, "hud_edge_thresh", p.shader_params.hud_edge_thresh);
+    p.shader_params.min_frame_score = extract_json_float(json_obj, "min_frame_score", p.shader_params.min_frame_score);
     p.shader_params = clamp_shader_params(p.shader_params);
     p.notes = trim_ascii(extract_json_string(json_obj, "notes", ""));
 
@@ -461,6 +463,7 @@ std::string export_profile_json(
         << "  \"occ_thresh\": " << pp.occ_thresh << ",\n"
         << "  \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
         << "  \"hud_edge_thresh\": " << pp.hud_edge_thresh << ",\n"
+        << "  \"min_frame_score\": " << pp.min_frame_score << ",\n"
         << "  \"notes\": \"" << json_escape(prof.notes) << "\",\n"
         << "  \"tested_hardware\": [\n"
         << "    {\n"
@@ -512,6 +515,7 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.shader_params.occ_thresh = extract_json_float(raw, "occ_thresh", s.shader_params.occ_thresh);
     s.shader_params.hud_diff_thresh = extract_json_float(raw, "hud_diff_thresh", s.shader_params.hud_diff_thresh);
     s.shader_params.hud_edge_thresh = extract_json_float(raw, "hud_edge_thresh", s.shader_params.hud_edge_thresh);
+    s.shader_params.min_frame_score = extract_json_float(raw, "min_frame_score", s.shader_params.min_frame_score);
     s.shader_params = clamp_shader_params(s.shader_params);
 
     for (const auto& obj : extract_json_object_array(raw, "profiles")) {
@@ -576,6 +580,7 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"occ_thresh\": " << sp.occ_thresh << ",\n"
         << "  \"hud_diff_thresh\": " << sp.hud_diff_thresh << ",\n"
         << "  \"hud_edge_thresh\": " << sp.hud_edge_thresh << ",\n"
+        << "  \"min_frame_score\": " << sp.min_frame_score << ",\n"
         << "  \"profiles\": [";
 
     if (!s.profiles.empty()) {
@@ -598,7 +603,8 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
                 << "      \"cut_hist_thresh\": " << pp.cut_hist_thresh << ",\n"
                 << "      \"occ_thresh\": " << pp.occ_thresh << ",\n"
                 << "      \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
-                << "      \"hud_edge_thresh\": " << pp.hud_edge_thresh << "\n"
+                << "      \"hud_edge_thresh\": " << pp.hud_edge_thresh << ",\n"
+                << "      \"min_frame_score\": " << pp.min_frame_score << "\n"
                 << "    }" << (i + 1 < s.profiles.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

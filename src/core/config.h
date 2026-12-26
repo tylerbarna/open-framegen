@@ -34,6 +34,8 @@ struct ShaderParamsConfig {
     float occ_thresh = 3.0f;
     float hud_diff_thresh = 0.015f;
     float hud_edge_thresh = 0.12f;
+    // Generated frames scoring below this (0 to 100) are replaced by a repeat of the last real one. 0 = never.
+    float min_frame_score = 0.0f;
 };
 
 struct AppConfig {

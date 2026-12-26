@@ -18,10 +18,12 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | Fade instead of shredding where motion can't be matched | Done, now for whole areas: a third to a half fewer torn blocks. They become soft double images, not correct ones |
 | Keep the background steady behind fast effects | Done: failing areas move along with their surroundings, so only the effect itself is doubled |
 | Find the right motion in fast fights | Not possible by searching: even the best match over the whole neighbourhood is worse than a plain mix. This needs the network in part 3 |
-| Close the gap between shader flow and NVIDIA flow | A bit over a third closed by a wider coarse search (28.72 against 27.51 -> 27.96 dB). Next: use the last frame's motion as a starting point |
-| Ghost copies of HUD icons in the scenery | Done where the frames are moved along with their surroundings |
+| Close the gap between shader flow and NVIDIA flow | Just over half closed (28.74 against 27.51 -> 28.17 dB): a wider coarse search, the last frame's motion, and a `1/32` search for fast turns (still to be ported to Vulkan and Metal) |
+| Repeat the last frame when the generated one is bad | Works on Windows, off by default. Open: how it feels in a live game, a good default, Metal and Vulkan |
+| Ghost copies of HUD icons and bars in the scenery | Done where the frames are moved along with their surroundings, and near the screen edge. Faint flecks, small labels and pulsing icons can still leave a copy |
 | HUD icons nibbled by moving scenery | Done for solid icons. Open for thin text and health bars over fast, detailed scenery |
-| Scenery tearing beside HUD elements | Open. Borrowing motion from further away was tried twice without a visible gain |
+| Scenery tearing beside HUD elements | On hold. Borrowing motion from further away and a search that ignores HUD brought no visible gain; what is left happens in extreme turns only |
+| Narrow or nearby objects doubled when they move fast against the scenery | Open. Cause known: halfway, the scenery behind fits as well as the object. A search that starts from the frames gained nothing in simulation, so this waits for the small network |
 | One garbled frame when the whole HUD disappears | Open |
 | HUD detection in the Performance preset | Open |
 
@@ -31,8 +33,8 @@ Where the project is going and why. Results behind each point are in [NOTEBOOK.m
 | :--- | :--- |
 | Time passes with the GPU at full clocks | Done. Older published figures were taken on an idling GPU and read high |
 | Shader flow, the largest pass without NVIDIA hardware | `Quality` 57% faster than at the start, `Balanced` 15%, `Performance` 9%, all within 0.02 dB on the clips |
-| NVIDIA flow | Meets the goal: 2.4 ms. Its long pass time is the flow unit working while the game renders |
-| Shader flow, `Quality` and `Balanced` | About at the goal: 3.0 and 2.8 ms, but readings move by 0.5 between sessions. Our own timer is right; each generated frame costs the game about twice its pass time |
+| NVIDIA flow | Meets the goal: 2.4 ms, including the repair of very fast turns. Its long pass time is the flow unit working while the game renders |
+| Shader flow, `Quality` and `Balanced` | Above the goal since the quality work of 2026-12-24 and 25: both 3.5 ms, but readings move by 0.5 between sessions. Our own timer is right; each generated frame costs the game about twice its pass time |
 | Warp, once per generated frame | 17-25% faster, except `Performance`, with practically the same scores |
 | Higher GPU priority, to have frames ready sooner | Tried: no gain without administrator rights |
 | Static-HUD pass at 1440p | Done: 0.242 -> 0.215 ms, and 0.225 -> 0.150 ms in Performance, with identical output |

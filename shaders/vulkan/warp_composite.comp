@@ -103,13 +103,17 @@ bool IsInsideHud(ivec2 px) {
     return found.x + found.y + found.z + found.w >= 3u;
 }
 
-// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
-float OutsideIcon(vec2 p, vec2 inv_full) {
+// 0 where a sample would come from a HUD element, else 1: the pixel does not change between the frames, and a HUD edge lies
+// up to 16 px above or below. One edge has to do, because the mask often misses the other edge of a bar.
+float OutsideStillHud(vec2 p, vec2 inv_full) {
     vec3 d = abs(textureLod(PrevTex, p * inv_full, 0.0).rgb - textureLod(CurrTex, p * inv_full, 0.0).rgb);
-    float result = 1.0;
-    if (max(d.r, max(d.g, d.b)) < 0.03)
-        result = IsInsideHud(ivec2(p)) ? 0.0 : 1.0;
-    return result;
+    float edge = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        vec2 offset = vec2(0.0, 2.0 + 4.0 * float(s));
+        edge = max(edge, textureLod(HudMaskTex, (p - offset) * inv_full, 0.0).r);
+        edge = max(edge, textureLod(HudMaskTex, (p + offset) * inv_full, 0.0).r);
+    }
+    return (edge > 0.2 && max(d.r, max(d.g, d.b)) < 0.03) ? 0.0 : 1.0;
 }
 
 void main() {
@@ -204,8 +208,8 @@ void main() {
             // The mask covers HUD edges only, so the solid inside of an icon would leave a ghost beside it.
             vec3 md = abs(m0.rgb - m1.rgb);
             if (max(md.r, max(md.g, md.b)) > 0.06) {
-                rw0 *= OutsideIcon(r0, inv_full);
-                rw1 *= OutsideIcon(r1, inv_full);
+                rw0 *= OutsideStillHud(r0, inv_full);
+                rw1 *= OutsideStillHud(r1, inv_full);
             }
             vec4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5);
             // The less of the two samples is left, the less there is to move: go back to the plain mix.
@@ -246,6 +250,15 @@ void main() {
         // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
         float clear0 = 1.0 - textureLod(HudMaskTex, p0 * inv_full, 0.0).r;
         float clear1 = 1.0 - textureLod(HudMaskTex, p1 * inv_full, 0.0).r;
+        // Near the screen edge only one sample is left, with nothing to compare it with. Look for solid HUD there as well.
+        if (in0 != in1 && dot(v, v) > 1.0) {
+            float outside = OutsideStillHud(in0 ? p0 : p1, inv_full);
+            clear0 *= outside;
+            clear1 *= outside;
+        }
+        // Nothing but HUD to show: then a plain mix of both frames is better.
+        float hud_only = 1.0 - max(in0 ? clear0 : 0.0, in1 ? clear1 : 0.0);
+        hud_only = clamp((hud_only - 0.3) / 0.5, 0.0, 1.0) * clamp(dot(v, v) * 0.25, 0.0, 1.0);
         if (in0 && in1 && max(clear0, clear1) > 0.05) {
             w0 *= max(clear0, 0.02);
             w1 *= max(clear1, 0.02);
@@ -283,6 +296,8 @@ void main() {
         }
         if (fade > 0.005)
             warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), fade);
+        if (hud_only > 0.005)
+            warped = mix(warped, mix(texelFetch(PrevTex, px, 0), texelFetch(CurrTex, px, 0), params.alpha), hud_only);
         warped = mix(warped, calm, region_bad);
     }
 

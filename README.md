@@ -72,6 +72,17 @@ It captures frames from the OS compositor (`Windows.Graphics.Capture` / `IDXGIOu
 3. Click **Start Frame Generation** (or enable **Auto-attach** + **Start Minimized to Tray**).
 4. Press **`Ctrl+Shift+F12`** at any time to immediately stop frame generation and remove the overlay.
 
+#### Skipping bad frames
+Fast fights and full-screen effects can tear generated frames. With a minimum score, OpenFrameGen repeats the last real frame instead: no tearing, but motion is less smooth while it lasts. It is off by default and currently works on Windows only.
+
+Set it with the **Min. Score** slider in **Test & Tune...** > **Advanced**, or with `--min-score`. Turn on the FPS overlay to see the score in your game (`REP` = repeating). Scores depend on the engine, so start from these values, measured on 11 clips with mostly action scenes:
+
+| Engine | Start with | Frames repeated | Tearing removed |
+| :--- | :--- | :--- | :--- |
+| `NVOFA` (`Quality`) | `60` | `13%` | `43%` |
+| `HLSL` (`Quality`) | `40` | `13%` | `44%` |
+| `HLSL` (`Performance`) | `60` | `11%` | `35%` |
+
 Settings and per-window profiles are saved locally in `%APPDATA%\OpenFrameGen\settings.json`.
 
 ### CLI (`open-framegen.exe`)
@@ -129,10 +140,10 @@ Run `open-framegen.exe --help` for the complete list of flags.
 
 | Mode | Pass 1 (Motion Flow) | Pass 4 (Warp / Frame) | Median Full Cycle (P99) | Full Cycle on Game Frames | Cost to the Game |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NVOFA` (`Quality`) | `1.83 ms` | `0.30 ms` | `2.79 ms` (`4.25 ms`) | `3.8 ms` | `1.9 ms` |
-| `HLSL` (`Quality`) | `0.61 ms` | `0.35 ms` | `1.68 ms` (`2.05 ms`) | `2.0 ms` | `3.2 ms` |
-| `HLSL` (`Balanced`) | `0.44 ms` | `0.36 ms` | `1.52 ms` (`1.91 ms`) | `1.8 ms` | `3.2 ms` |
-| `HLSL` (`Performance`) | `0.23 ms` | `0.20 ms` | `0.92 ms` (`1.23 ms`) | `1.1 ms` | `2.0 ms` |
+| `NVOFA` (`Quality`) | `1.88 ms` | `0.31 ms` | `2.87 ms` (`3.89 ms`) | `4.0 ms` | `2.4 ms` |
+| `HLSL` (`Quality`) | `0.72 ms` | `0.32 ms` | `1.73 ms` (`2.21 ms`) | `2.0 ms` | `3.5 ms` |
+| `HLSL` (`Balanced`) | `0.60 ms` | `0.32 ms` | `1.70 ms` (`2.07 ms`) | `1.9 ms` | `3.5 ms` |
+| `HLSL` (`Performance`) | `0.40 ms` | `0.21 ms` | `1.11 ms` (`1.45 ms`) | `1.2 ms` | `2.2 ms` |
 
 - **Pass times and full cycle** use a smooth test pattern.
 - **Full cycle on game frames** is the mean over three recorded scenes (`ofg-bench --timing-frames`).

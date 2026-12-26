@@ -6,6 +6,7 @@ Texture2D<float2> FlowTex    : register(t2);
 Texture2D<float4> OccTex     : register(t3);
 Texture2D<float>  HudMaskTex : register(t4);
 StructuredBuffer<uint> CutFlag : register(t5);
+StructuredBuffer<uint> FrameScore : register(t7);  // [0] = 1: repeat the last frame
 Texture2D<float4> RegionTex  : register(t6);  // xy / w = motion around a failing area, z = 1 where its own motion is noise, w = trust in xy
 
 RWTexture2D<unorm float4> OutTex : register(u0);
@@ -99,15 +100,20 @@ bool IsInsideHud(int2 px)
     return found.x + found.y + found.z + found.w >= 3u;
 }
 
-// 0 where a sample would come from the solid inside of a HUD icon, which stands still between the frames, else 1.
-float OutsideIcon(float2 p, float2 inv_full)
+// 0 where a sample would come from a HUD element, else 1: the pixel does not change between the frames, and a HUD edge lies
+// up to 16 px above or below. One edge has to do, because the mask often misses the other edge of a bar.
+float OutsideStillHud(float2 p, float2 inv_full)
 {
     float3 d = abs(PrevTex.SampleLevel(LinearClamp, p * inv_full, 0.0f).rgb - CurrTex.SampleLevel(LinearClamp, p * inv_full, 0.0f).rgb);
-    float result = 1.0f;
-    [branch]
-    if (max(d.r, max(d.g, d.b)) < 0.03f)
-        result = IsInsideHud(int2(p)) ? 0.0f : 1.0f;
-    return result;
+    float edge = 0.0f;
+    [unroll]
+    for (int s = 0; s < 4; ++s)
+    {
+        float2 step = float2(0.0f, 2.0f + 4.0f * float(s));
+        edge = max(edge, HudMaskTex.SampleLevel(LinearClamp, (p - step) * inv_full, 0.0f));
+        edge = max(edge, HudMaskTex.SampleLevel(LinearClamp, (p + step) * inv_full, 0.0f));
+    }
+    return (edge > 0.2f && max(d.r, max(d.g, d.b)) < 0.03f) ? 0.0f : 1.0f;
 }
 
 // Group size must match kWarpGroup in frame_interpolator.cpp.
@@ -125,7 +131,7 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    if (alpha <= 0.001f)
+    if (alpha <= 0.001f || FrameScore[0] != 0u)
     {
         OutTex[px] = PrevTex.Load(int3(px, 0));
         return;
@@ -223,8 +229,8 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
             [branch]
             if (max(md.r, max(md.g, md.b)) > 0.06f)
             {
-                rw0 *= OutsideIcon(r0, inv_full);
-                rw1 *= OutsideIcon(r1, inv_full);
+                rw0 *= OutsideStillHud(r0, inv_full);
+                rw1 *= OutsideStillHud(r1, inv_full);
             }
             float4 moved = (rw0 * m0 + rw1 * m1) / max(rw0 + rw1, 1e-5f);
             // The less of the two samples is left, the less there is to move: go back to the plain mix.
@@ -287,6 +293,17 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
         float clear0 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f);
         float clear1 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f);
+        // Near the screen edge only one sample is left, with nothing to compare it with. Look for solid HUD there as well.
+        [branch]
+        if (in0 != in1 && dot(v, v) > 1.0f)
+        {
+            float outside = OutsideStillHud(in0 ? p0 : p1, inv_full);
+            clear0 *= outside;
+            clear1 *= outside;
+        }
+        // Nothing but HUD to show: then a plain mix of both frames is better.
+        float hud_only = 1.0f - max(in0 ? clear0 : 0.0f, in1 ? clear1 : 0.0f);
+        hud_only = saturate((hud_only - 0.3f) / 0.5f) * saturate(dot(v, v) * 0.25f);
         if (in0 && in1 && max(clear0, clear1) > 0.05f)
         {
             w0 *= max(clear0, 0.02f);
@@ -329,6 +346,8 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         }
         if (fade > 0.005f)
             warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), fade);
+        if (hud_only > 0.005f)
+            warped = lerp(warped, lerp(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)), alpha), hud_only);
         warped = lerp(warped, calm, region_bad);
     }
 

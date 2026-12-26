@@ -333,3 +333,195 @@ Now a sample that stands still (under 0.03) and has HUD on three sides is droppe
 - Warp +0.00-0.02 ms, within the scatter.
 - Not worth it: the same test in the normal warp (+0.03-0.05 ms, nothing visible), and filling icons in the mask pass (+0.2 ms per game frame in `Quality`, slightly lower HUD score).
 - Cost to a GPU-limited game, mean of three scenes: NVOFA 1.9 ms, `Quality` 3.2, `Balanced` 3.2, `Performance` 2.0. Measured before the ghost fix.
+
+## 2026-12-24: scoring frames and repeating the last one
+
+Question: can a fast score tell when a generated frame is worse than none? The mean of the motion regions (already computed for the fallback) works: rank correlation with torn blocks 0.91-0.92 in NVOFA, `Quality` and `Performance`, 221 frames from 11 clips. With the share of badly wrong pixels 0.67-0.78.
+
+By distance to the real frame a repeat is almost never better: the generated frame is ahead by 2.8-3.5 dB on average and behind in 10-12 of 221 frames. But that measure punishes a repeat for being late and says little about how tearing looks, so it is a matter of taste: a setting, off by default.
+
+Score = 100 * (1 - mean region), going back to generated frames needs 5 points more. Going back after one good frame, repeated frames / torn blocks left / switches per 100 real frames:
+
+| Minimum | NVOFA | `Quality` | `Performance` |
+| :--- | :--- | :--- | :--- |
+| 40 | 1% / 94% / 2 | 9% / 61% / 10 | 2% / 84% / 3 |
+| 50 | 3% / 85% / 4 | 14% / 49% / 13 | 3% / 82% / 4 |
+| 60 | 9% / 68% / 8 | 22% / 33% / 15 | 6% / 69% / 10 |
+| 70 | 16% / 53% / 10 | 32% / 20% / 14 | 16% / 44% / 14 |
+| 80 | 25% / 37% / 14 | 41% / 12% / 12 | 29% / 20% / 14 |
+
+- The same number means different things per engine. A common scale would be friendlier.
+- The table is for a first rule that went back after one good frame. It left 2-3 single-frame flips per 100 frames, the worst kind of stutter. Going back only after two good frames in a row (**taken**) leaves 0-0.5 and removes more tearing: NVOFA at 60 repeats 13% and removes 43%, `Quality` at 40 13% / 44%, `Performance` at 60 11% / 35%. A wider gap (10 or 15 points) or a fixed hold of 4-6 frames did not do better for the same share of repeats.
+- Repeats land in the fight clips almost only; scrolling, fast pans and running stay at 0% up to 70.
+- Cost about 0.01 ms per real frame. The decision stays on the GPU; the score shown in the app is read back a frame or two late.
+- The built-in test scenes score about 98, so they cannot show the effect. A torn test scene would help.
+
+## 2026-12-25: filling gaps in the HUD mask (not taken)
+
+Faded labels and bars are see-through and the mask catches them in patches, so neighbouring pixels alternate between staying put and moving. Tried in the warp: treat a pixel as HUD where the mask is dense around it (16 samples within 10 x 7 or 16 x 10 px, three thresholds).
+
+- 7 clips, best variant: `Quality` HUD 26.632 -> 26.664, NVOFA 26.772 -> 26.784, whole frame and tearing unchanged.
+- Synthetic scene 2 loses 3.3-4.5 dB HUD, because scenery between HUD parts is frozen too.
+- By eye portraits are a little fuller; labels and the torn scenery around them look the same. What is left there is wrong motion beside the HUD, not the mask.
+
+## 2026-12-25: last frame's motion as search candidates
+
+`flow_final_` still holds the last frame's motion while the pyramid search runs, so it can be bound as an extra input at no memory cost. Candidates: the last motion at a place, and the last motion where its content came from. 7 clips, change in whole-frame dB, `Quality` / `Performance`:
+
+| Variant | Change |
+| :--- | :--- |
+| At `1/8` only | -0.14 / - |
+| At `1/16` only | +0.07 / +0.06 |
+| At both | -0.09 / - |
+| `1/16`, also 48 px around, half-texel refinement | +0.10 / +0.16, but one frame loses 1.9 dB |
+| Same, must beat the search by 10% and 0.15 (**taken**) | +0.10 / +0.07, no frame loses more than 0.4 |
+| Same, 20% and 0.30 | +0.05 / +0.03 |
+
+- Without a margin a wrong vector that matches by chance keeps itself alive from frame to frame (underwater clip).
+- 11 clips: `Quality` 27.969 -> 28.067, HUD 28.305 -> 28.362; `Balanced` 27.896 -> 27.999, HUD 28.266 -> 28.323; `Performance` 27.439 -> 27.544, HUD 26.263 -> 26.311. Torn blocks down 1-2%.
+- About a third of the gain is one frame of fast scrolling text (+7 dB, readable instead of doubled). In `Quality` 7 of 221 frames gain more than 0.3 dB and 6 lose more than 0.3, the worst 0.8. By eye the losers look the same.
+- The clips are tested at half their frame rate, so in real use the last motion should fit better than here.
+- Flow pass +0.02-0.03 ms per real frame.
+
+## 2026-12-25: a motion search that ignores HUD (not taken)
+
+HUD pixels stand still and could pull the motion of the scenery beside them towards zero. Tried: leave out pixels under the last frame's HUD mask when building the pyramid, store the HUD share of each texel, and weight the patch differences with it.
+
+- `Quality`, 7 clips: 26.904 -> 26.919 dB, HUD 26.648 -> 26.666, no frame changes by more than 0.3 dB. Without the weights nothing changes, and the synthetic HUD scenes lose up to 11 dB.
+- By eye the same beside names and bars. Flow pass +0.23 ms in `Quality`, +0.12 in `Performance`, nearly all from the four-channel pyramid.
+- Names and bars look fine at normal speed. They break up only in extreme turns, where the scenery beside them has no usable motion either, with NVIDIA flow as well. So this is the general limit of fast motion, not a HUD problem.
+
+## 2026-12-25: what the quality gains cost, and a faster coarse search
+
+Alternating v0.3.0 and the current build (`--game-load`, one clip, three rounds): `Quality` +0.52 to +0.68 ms per game frame, `Performance` +0.47 to +0.63. The pass times rise by only about 0.2 ms.
+
+Old parts put back one at a time (`Performance`, mirrored order, each about +/-0.1): old search -0.4 ms, old compositing -0.2 ms.
+
+The coarsest level has few pixels, each trying up to 144 positions in turn and waiting for memory every time. Most of the GPU idles meanwhile, and the game can't use it. Unrolling the inner loops puts many texture reads in flight at once:
+
+- Flow pass `Quality` 0.68 -> 0.63 ms, `Performance` 0.31 -> 0.27 ms. No difference on any of 221 frames.
+- Cost to the game about -0.05 to -0.1 ms, within the scatter. So waiting explains only part of the 0.4 ms.
+
+Not taken:
+
+- Every second position in the wide search, then refine: another -0.03 ms at best, but fast synthetic scenes fall from 33 to 26 dB.
+- No wide search at all, last frame's motion only: -0.05 ms, but single frames lose up to 2.5 dB.
+- Last frame's motion before the wide search: +0.04 dB on 7 clips, but on all 11 `Performance` loses 0.09 dB in the HUD and 0.2 dB on a menu clip. **Check on all clips before believing a gain this small.**
+
+## 2026-12-25: finer search levels, and motion beyond 96 px
+
+**Unrolling the finer levels** (`1/8`, `1/4`) like the coarsest one: no gain, -1% to +8% flow time. They have enough pixels to keep the GPU busy.
+
+**The worst frames** (20 of them hold a third of all torn blocks) turned out to be double images of the whole screen: 250-350 px of motion per frame, against a reach of 96 px. Fix: a `1/32` level with a search of +/-12 x +/-8 texels, offered to `1/16` as extra candidates. `Quality`, 11 clips, baseline 28.067:
+
+| Variant | Image | Note |
+| :--- | :--- | :--- |
+| Must be clearly better, no vote | lower (7 clips: -0.12) | Many false matches; two test scenes lose 10 dB |
+| 9 of 25 blocks agree | 28.091 | One test scene still fails |
+| 14 of 25 | 28.175 | 17 frames worse by over 0.3 dB |
+| 19 of 25 (**taken**) | 28.176 | 7 worse, 11 better, best +3.0 |
+
+Making it cheap (flow time `Quality` / `Performance`, 0.63 / 0.27 without it):
+
+| Variant | Flow ms | Image |
+| :--- | :--- | :--- |
+| 17-point patch, +/-12 x +/-12 | 0.99 / 0.64 | 28.176 |
+| 9-point patch | 0.83 / 0.47 | 28.177 |
+| and +/-8 vertically, near search first (**taken**) | 0.74 / 0.37 | 28.171 |
+| near search counts as good up to 0.8 instead of 0.5 | 0.72 / 0.36 | 28.152, the best frame loses 1.5 dB again |
+| every second block only | 0.75 / 0.40 | 28.134 |
+
+- Final, all presets: `Quality` 28.171, `Balanced` 28.106, `Performance` 27.670; HUD -0.01 / -0.01 / -0.05.
+- Cost to the game against main, alternating: +0.2 to +0.3 ms. That puts `Quality` at about 3.8 ms on a warm GPU, further above the 3 ms goal.
+- **The score hides most of this gain.** The two frames that lose most (-0.9 dB) look far better: a sharp picture a few pixels off scores below a see-through double. Look at the pictures.
+- New test: 200 px per frame on a random texture. Exact with the wide search, 17 dB without.
+- fxc gives up on 25 unrolled candidates (over 100 s). Blocks of 5 compile fine.
+- Still doubled: small fast objects (creatures, people walking past), since the vote only trusts large areas.
+
+## 2026-12-25: very fast turns with NVIDIA flow, and a cheaper wide search
+
+NVIDIA flow follows most fast turns by itself. At about 260 px per frame (map pan) it breaks into three overlapping copies; in the synthetic test 320 px gives 16 dB. Fix: run the `1/32` search after the hardware, refine at `1/8` and `1/4`, and overwrite only where that fits clearly better.
+
+- 11 clips: 28.730 -> 28.741 dB, HUD 28.650 -> 28.655, torn 0.263 -> 0.258. One of 221 frames gains clearly (+1.4 dB, broken to readable), none loses more than 0.1.
+- Also for motion under 64 px: not taken, a synthetic scene lost 3.6 dB.
+
+**Where the time went:** the extra passes cost next to nothing by themselves, the search does. 3600 texels with 425 candidates each, one after another, is the same waiting problem as at `1/16`. Now one thread group per texel: 64 threads share the candidates and keep the best with `InterlockedMin`.
+
+- Added flow time in `Quality` 0.07-0.10 -> 0.05-0.06 ms, identical picture on all clips.
+- Skipping texels where the hardware's motion fits (cost under 0.7): added flow time with NVIDIA about 0.1 -> 0.06 ms, same quality. With 1.2 the map pan loses 1.0 dB.
+- Skipping where the last frame's motion fits, for the shader modes: no time saved, -0.03 dB. Not taken.
+- Cost to the game, alternating with the build before the wide search: NVIDIA +0.17 ms.
+
+## 2026-12-25: ghost copies of bars and numbers
+
+Seen in fast motion next to the lower screen edge: a health bar and its number appear a second time in the scenery. Near the edge one of the two samples lies outside the frame, and the step that prefers the sample clear of HUD needs both.
+
+Fix in the warp:
+
+- If only one sample is on screen, drop it when it comes from still HUD: the pixel does not change between the frames (under 0.03) and a HUD edge lies up to 16 px above or below. One edge has to do, since the mask often holds only one edge of a bar. The same check replaces the four-sided one in the mixed areas.
+- If nothing but HUD is left, show the plain mix of both frames.
+
+| 11 clips, image / HUD | Before | After |
+| :--- | :--- | :--- |
+| `NVOFA` | 28.741 / 28.655 | 28.744 / 28.656 |
+| `Quality` | 28.171 / 28.355 | 28.173 / 28.365 |
+| `Balanced` | 28.106 / 28.318 | 28.108 / 28.328 |
+| `Performance` | 27.670 / 26.262 | 27.672 / 26.276 |
+
+- **The scores hardly move**, as the ghosts are small and rare. The gain is in the pictures: with NVIDIA flow the number's copy is gone and the green zigzag reduced to a pale outline, with the shader search a few green flecks stay.
+- Warp time +0.007 to +0.012 ms. The four-sided check did the same job for +0.015 to +0.03 ms.
+- New test with a bar near the edge (`Performance`): 111 copied pixels before, 44 after. `Quality` barely differs there (47 and 38), so it is not tested.
+
+Not taken:
+
+- Requiring HUD edges on both sides: no better, up to +0.06 ms, and a test scene loses 2.4 dB in the HUD.
+- The same check for pulsing or see-through icons when both samples are on screen: no visible change, +0.015 to +0.05 ms.
+- Keeping everything between two HUD edges in place, so that bars stay whole: HUD +0.14 dB in `Performance`, but -0.02 to -0.03 dB in the picture elsewhere and up to -1.8 dB on single frames, with no visible gain in the crops. The holes in solid bars remain open.
+
+## 2026-12-25: what is left to fix, measured
+
+**Where hidden frames really sit.** Matching each hidden frame against both neighbours gives its position between them. It clusters at 1/3, 1/2 and 2/3 (plus repeats at 0 and 1, which the scores already skip). Instead of the best of three phases, take the phase that belongs to the measured position. That leaves 180 frames, 82 of them true middles.
+
+| True position, dB | v0.3.0 | #15 | Now |
+| :--- | :--- | :--- | :--- |
+| `NVOFA` | 28.286 | 28.298 | 28.309 |
+| `Quality` | 26.574 | 27.232 | 27.538 |
+| `Performance` | 26.212 | 26.862 | 27.223 |
+
+Earlier decisions stand: the wide search and last-frame motion still gain, protecting whole bars still loses. **The default NVIDIA mode has hardly improved since 0.3.0.**
+
+**What the bad blocks are** (NVIDIA mode, 76 true middles, 32x32 px blocks off by more than 8/255, share of their error):
+
+| Share | Kind |
+| :--- | :--- |
+| 26% | Right picture, up to 24 px out of place. Hardly visible |
+| 4% | One straight motion fits both frames: a better search could fix it |
+| 35% | Found in one of the two frames only (covered or uncovered, turning, effects) |
+| 28% | Found in neither (effects, large changes) |
+| 7% | Flat, cannot tell |
+
+So a better motion search has little left to give in the average. The 4% are clearly visible though: a pillar, a person near the camera and parts of a map come out as see-through doubles.
+
+**Why they double.** Halfway, a narrow object has left its old place and not reached its new one, so the scenery behind it fits both frames perfectly there. The match error cannot tell the two apart, and the slower motion wins the tie.
+
+Tried in NVIDIA mode, none taken:
+
+- Fewer votes for the wide search repair (12, 6 or 3 of 25 instead of 19): almost no change in the pictures. It searches at the halfway position too, so it runs into the same tie.
+- Let the object that covers the other win the tie, judged by where the hardware sees the scenery vanish: no change. For these objects the forward and backward motion disagree, so the object's motion is never offered.
+- Also offer motion found in one direction only if the picture confirms it: no visible gain, and a test scene loses 2.7 dB.
+
+**Searching from the frames instead of from the halfway position** (simulated on the 76 true middles at 1/4 size, no shader written): look for each block of the frame before in the frame after and the other way round, keep what agrees, carry it to the halfway position, and put objects in front that are narrower than their own shift.
+
+| Version | Mean gain | Area replaced |
+| :--- | :--- | :--- |
+| 40 px patches, only forward/backward agreement | -0.42 dB | 2.95% |
+| and only where the object is missing from our picture | -0.39 dB | 0.88% |
+| and 12 of 49 neighbours agree, clearly missing | -0.06 dB | 0.12% |
+| looser match, 20 of 49 neighbours | -0.01 dB | 0.06% |
+| 72 px patches, 12 of 49 neighbours | -0.00 dB | 0.05% |
+| 72 px patches, looser match, 20 of 49 neighbours | +0.004 dB | 0.04% |
+| the same, three times better than standing still | +0.002 dB | 0.02% |
+
+The first version does put the pillar in the right place, but only in pieces, and wrong pieces turn up elsewhere. The strict ones leave the pillar and the person doubled. Not built.
+
+**Matching patches has reached its limit here.** What is left needs an idea of what belongs to one object, which is what a small trained network could add, or a different choice for places that cannot be matched: a see-through mix of both frames (now) or one sharp frame that does not move.
