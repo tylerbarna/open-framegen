@@ -47,6 +47,7 @@ Optical flow can only move pixels that exist. Spinning characters, flames and ne
 - The realistic version is small: run at a quarter of the resolution or less, only correct the flow and the blend weights, and leave the pixels and HUD to the existing shaders.
 - It has to run as ordinary compute shaders with weights in readable files, because the project ships no binaries.
 - Go or no-go: under 1.5 ms extra at 1440p on an RTX 2080, and clearly better on the combat clips. Prototype and measure outside the app first.
+- **First version (2026-12-26, `tools/neural`, `--neural`): better than the app on all 11 test clips.** 29.748 against 29.433 dB, 83 frames clearly better and 6 worse, a fifth less tearing, for 1.7 ms more per cycle at 60 -> 120 fps on an RTX 2080, but 6.6 ms at 60 -> 240. The network corrects NVIDIA's motion; the app keeps handling the HUD. Open, in this order: a live test, running it once per real frame instead of once per generated one, footage of other games (it has only been trained on one), a third frame for people and effects in fights, a switch in the GUI (so far `--neural` or `"neural"` in `settings.json`).
 
 ## 4. Proof on real systems
 

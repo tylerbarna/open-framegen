@@ -229,6 +229,18 @@ void FrameInterpolator::initialize(uint32_t width, uint32_t height, DXGI_FORMAT 
         }
     }
 
+    use_neural_ = false;
+    if (cfg_.neural && active_backend_ == BackendKind::NvOf) try {
+        neural_.initialize(device_, context_, width_, height_, shader_dir_);
+        const std::wstring composite = (std::filesystem::path(shader_dir_) / L"warp_composite.hlsl").wstring();
+        cs_neural_doubt_ = compile_compute_shader(device_, composite, "CSNeuralDoubt");
+        cs_neural_composite_ = compile_compute_shader(device_, composite, "CSNeuralComposite");
+        neural_doubt_ = create_tex2d(motion_cells_.w, motion_cells_.h, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        use_neural_ = true;
+    } catch (const std::exception& e) {
+        std::cerr << "[FrameInterpolator] Motion network not available, continuing without it: " << e.what() << "\n";
+    }
+
     if (requested_quality_ != QualityPreset::Auto) {
         active_quality_ = requested_quality_;
     } else if (active_backend_ == BackendKind::NvOf) {
@@ -319,9 +331,9 @@ void FrameInterpolator::dispatch_2d(ID3D11ComputeShader* cs, uint32_t w, uint32_
 }
 
 void FrameInterpolator::clear_cs_bindings() {
-    ID3D11ShaderResourceView* null_srvs[7] = {};
+    ID3D11ShaderResourceView* null_srvs[10] = {};
     ID3D11UnorderedAccessView* null_uavs[2] = {};
-    context_->CSSetShaderResources(0, 7, null_srvs);
+    context_->CSSetShaderResources(0, 10, null_srvs);
     context_->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
 }
 
@@ -424,6 +436,9 @@ void FrameInterpolator::push_frame(ID3D11Texture2D* input_frame) {
     stamp_analysis(qslot, 0);
     context_->CopyResource(ring_[2].tex.Get(), input_frame);
     stamp_analysis(qslot, 1);
+    if (neural_active()) {
+        neural_.describe(ring_[2].srv.Get());
+    }
 
     // Build luma level 0 (fused with NVOFA R8 luma pack when NVOFA is active)
     if (active_backend_ == BackendKind::NvOf) {
@@ -743,6 +758,20 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         }
     }
 
+    // Close to a real frame there is little to correct, and the network did slightly worse there than the normal way.
+    const bool neural = neural_active() && alpha > 0.2f && alpha < 0.8f;
+    ID3D11ShaderResourceView* neural_motion = neural ? neural_.estimate(active_flow.srv.Get(), std::clamp(alpha, 1.0f / 3.0f, 2.0f / 3.0f)) : nullptr;  // see NeuralOffset
+    if (neural) {
+        update_cb(width_, height_, neural_doubt_.w, neural_doubt_.h, 0u, alpha);
+        ID3D11ShaderResourceView* frames[] = {ring_[1].srv.Get(), ring_[2].srv.Get(), active_flow.srv.Get()};
+        ID3D11UnorderedAccessView* doubt[] = {nullptr, neural_doubt_.uav.Get()};
+        context_->CSSetShaderResources(0, 3, frames);
+        context_->CSSetShaderResources(8, 1, &neural_motion);
+        context_->CSSetUnorderedAccessViews(0, 2, doubt, nullptr);
+        dispatch_2d(cs_neural_doubt_.Get(), neural_doubt_.w, neural_doubt_.h, 8u);
+        clear_cs_bindings();
+    }
+
     update_cb(width_, height_, width_, height_, 0u, std::clamp(alpha, 0.0f, 1.0f));
     ID3D11ShaderResourceView* srvs[] = {
         ring_[1].srv.Get(),
@@ -752,12 +781,14 @@ void FrameInterpolator::render_phase(float alpha, ID3D11Texture2D* out_rgba8) {
         hud_mask_.srv.Get(),
         cut_flag_srv_.Get(),
         motion_regions_.srv.Get(),
-        score_srv_.Get()
+        score_srv_.Get(),
+        neural_motion,
+        neural ? neural_doubt_.srv.Get() : nullptr
     };
     ID3D11UnorderedAccessView* uavs[] = {out_uav};
-    context_->CSSetShaderResources(0, 8, srvs);
+    context_->CSSetShaderResources(0, 10, srvs);
     context_->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    dispatch_2d(cs_warp_composite_.Get(), width_, height_, kWarpGroup);
+    dispatch_2d(neural ? cs_neural_composite_.Get() : cs_warp_composite_.Get(), width_, height_, kWarpGroup);
     clear_cs_bindings();
 
     if (wslot >= 0) {

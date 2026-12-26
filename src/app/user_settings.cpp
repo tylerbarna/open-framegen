@@ -372,6 +372,7 @@ bool parse_profile_json(const std::string& json_obj, WindowProfile& out_prof) {
     p.shader_params.hud_diff_thresh = extract_json_float(json_obj, "hud_diff_thresh", p.shader_params.hud_diff_thresh);
     p.shader_params.hud_edge_thresh = extract_json_float(json_obj, "hud_edge_thresh", p.shader_params.hud_edge_thresh);
     p.shader_params.min_frame_score = extract_json_float(json_obj, "min_frame_score", p.shader_params.min_frame_score);
+    p.shader_params.neural = extract_json_bool(json_obj, "neural", p.shader_params.neural);
     p.shader_params = clamp_shader_params(p.shader_params);
     p.notes = trim_ascii(extract_json_string(json_obj, "notes", ""));
 
@@ -464,6 +465,7 @@ std::string export_profile_json(
         << "  \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
         << "  \"hud_edge_thresh\": " << pp.hud_edge_thresh << ",\n"
         << "  \"min_frame_score\": " << pp.min_frame_score << ",\n"
+        << "  \"neural\": " << (pp.neural ? "true" : "false") << ",\n"
         << "  \"notes\": \"" << json_escape(prof.notes) << "\",\n"
         << "  \"tested_hardware\": [\n"
         << "    {\n"
@@ -516,6 +518,7 @@ UserSettings load_user_settings(const std::filesystem::path& path) {
     s.shader_params.hud_diff_thresh = extract_json_float(raw, "hud_diff_thresh", s.shader_params.hud_diff_thresh);
     s.shader_params.hud_edge_thresh = extract_json_float(raw, "hud_edge_thresh", s.shader_params.hud_edge_thresh);
     s.shader_params.min_frame_score = extract_json_float(raw, "min_frame_score", s.shader_params.min_frame_score);
+    s.shader_params.neural = extract_json_bool(raw, "neural", s.shader_params.neural);
     s.shader_params = clamp_shader_params(s.shader_params);
 
     for (const auto& obj : extract_json_object_array(raw, "profiles")) {
@@ -581,6 +584,7 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
         << "  \"hud_diff_thresh\": " << sp.hud_diff_thresh << ",\n"
         << "  \"hud_edge_thresh\": " << sp.hud_edge_thresh << ",\n"
         << "  \"min_frame_score\": " << sp.min_frame_score << ",\n"
+        << "  \"neural\": " << (sp.neural ? "true" : "false") << ",\n"
         << "  \"profiles\": [";
 
     if (!s.profiles.empty()) {
@@ -604,7 +608,8 @@ bool save_user_settings(const std::filesystem::path& path, const UserSettings& s
                 << "      \"occ_thresh\": " << pp.occ_thresh << ",\n"
                 << "      \"hud_diff_thresh\": " << pp.hud_diff_thresh << ",\n"
                 << "      \"hud_edge_thresh\": " << pp.hud_edge_thresh << ",\n"
-                << "      \"min_frame_score\": " << pp.min_frame_score << "\n"
+                << "      \"min_frame_score\": " << pp.min_frame_score << ",\n"
+                << "      \"neural\": " << (pp.neural ? "true" : "false") << "\n"
                 << "    }" << (i + 1 < s.profiles.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

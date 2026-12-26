@@ -136,6 +136,8 @@ if(WIN32)
     ofg_validate_cs("hud_mask.hlsl" "CSHudMask")
     ofg_validate_cs("hud_mask.hlsl" "CSHudDilate")
     ofg_validate_cs("warp_composite.hlsl" "CSWarpComposite")
+    ofg_validate_cs("warp_composite.hlsl" "CSNeuralDoubt")
+    ofg_validate_cs("warp_composite.hlsl" "CSNeuralComposite")
     ofg_validate_cs("nvof_convert.hlsl" "CSPackLumaR8")
     ofg_validate_cs("nvof_convert.hlsl" "CSConvertNvOfFlow")
     ofg_validate_cs("nvof_convert.hlsl" "CSSplatNvOfMidpoint")
@@ -147,8 +149,24 @@ if(WIN32)
     ofg_validate_shader("test_scene.hlsl" "PS3DScene" "ps_5_0")
     ofg_validate_shader("test_scene.hlsl" "PSHudOverlay" "ps_5_0")
 
+    # The motion network: one file per pass, written by tools/neural/export.py, named after its entry point.
+    file(GLOB OFG_NEURAL_FILES CONFIGURE_DEPENDS "${OFG_SHADER_SRC_DIR}/neural/*.hlsl")
+    set(OFG_NEURAL_OUTPUTS "")
+    file(MAKE_DIRECTORY "${OFG_SHADER_BIN_DIR}/neural")
+    foreach(src_file IN LISTS OFG_NEURAL_FILES)
+        get_filename_component(entry_point "${src_file}" NAME_WE)
+        set(out_cso "${OFG_SHADER_BIN_DIR}/neural/${entry_point}.cso")
+        add_custom_command(
+            OUTPUT "${out_cso}"
+            COMMAND "${FXC_EXECUTABLE}" /nologo /T cs_5_0 /E "${entry_point}" /Ges /WX /Fo "${out_cso}" "${src_file}"
+            DEPENDS "${src_file}" "${OFG_SHADER_SRC_DIR}/neural/neural_common.hlsli"
+            COMMENT "Validating HLSL cs_5_0 ${entry_point}"
+        )
+        list(APPEND OFG_NEURAL_OUTPUTS "${out_cso}")
+    endforeach()
+
     add_custom_target(ofg_validate_shaders ALL
-        DEPENDS ${OFG_SHADER_COPIES} ${OFG_CSO_OUTPUTS}
+        DEPENDS ${OFG_SHADER_COPIES} ${OFG_CSO_OUTPUTS} ${OFG_NEURAL_OUTPUTS}
     )
 
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/resources")
@@ -164,6 +182,7 @@ if(WIN32)
         src/gpu/shader_compiler.cpp
         src/gpu/nvof_probe.cpp
         src/gpu/nvof_backend.cpp
+        src/gpu/neural_flow.cpp
         src/gpu/frame_interpolator.cpp
         src/pacing/frame_pacer.cpp
         src/capture/wgc_capture.cpp
@@ -280,6 +299,7 @@ if(WIN32)
 
     install(TARGETS OpenFrameGen open-framegen ofg-bench RUNTIME DESTINATION .)
     install(FILES ${OFG_SHADER_FILES} ${OFG_CSO_OUTPUTS} DESTINATION shaders)
+    install(FILES ${OFG_NEURAL_OUTPUTS} DESTINATION shaders/neural)
     if(OFG_COMMUNITY_PROFILE_FILES)
         install(FILES ${OFG_COMMUNITY_PROFILE_FILES} DESTINATION profiles/community)
     endif()

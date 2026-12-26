@@ -25,7 +25,7 @@ if [[ ! -f "${BUILD_DIR}/OpenFrameGen.exe" ]]; then
     exit 1
 fi
 
-mkdir -p "${INSTALL_DIR}/shaders"
+mkdir -p "${INSTALL_DIR}/shaders/neural"
 cp -f "${BUILD_DIR}/OpenFrameGen.exe" "${INSTALL_DIR}/OpenFrameGen.exe"
 cp -f "${BUILD_DIR}/open-framegen.exe" "${INSTALL_DIR}/open-framegen.exe"
 if [[ -f "${BUILD_DIR}/ofg-bench.exe" ]]; then
@@ -34,6 +34,7 @@ fi
 cp -f "${BUILD_DIR}/shaders/"*.cso "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsl "${INSTALL_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsli "${INSTALL_DIR}/shaders/"
+cp -f "${BUILD_DIR}/shaders/neural/"*.cso "${INSTALL_DIR}/shaders/neural/"
 if [[ -d "${BUILD_DIR}/profiles/community" ]]; then
     mkdir -p "${INSTALL_DIR}/profiles/community"
     cp -f "${BUILD_DIR}/profiles/community/"*.json "${INSTALL_DIR}/profiles/community/"

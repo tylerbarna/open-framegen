@@ -58,9 +58,9 @@ bool rects_equal(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
-const char* backend_label(BackendKind b) {
+const char* backend_label(BackendKind b, bool neural = false) {
     switch (b) {
-    case BackendKind::NvOf: return "NVOFA";
+    case BackendKind::NvOf: return neural ? "NVOFA+NN" : "NVOFA";
     case BackendKind::Hlsl: return "HLSL";
     default: return "Auto";
     }
@@ -221,7 +221,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
 
     if (controller) {
         controller->attach_session(main_tid, stop_event);
-        controller->set_backend_name(backend_label(interp.active_backend()));
+        controller->set_backend_name(backend_label(interp.active_backend(), interp.neural_active()));
         controller->set_quality_name(quality_label(interp.active_quality()));
         controller->effective_target_hz.store(FramePacer::effective_target_fps(cfg.rate, 60.0));
         controller->overlay_paused.store(!initial_active);
@@ -248,7 +248,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
 
     LiveSessionStats stats{};
     stats.border_suppressed = capture->is_borderless_suppressed();
-    stats.active_backend = backend_label(interp.active_backend());
+    stats.active_backend = backend_label(interp.active_backend(), interp.neural_active());
     stats.active_quality = quality_label(interp.active_quality());
     stats.active_capture = capture_name;
     constexpr size_t kMaxMetricSamples = 4096;
@@ -382,7 +382,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
                     if (controller) {
                         last_reported_backend = interp.active_backend();
                         last_reported_quality = interp.active_quality();
-                        controller->set_backend_name(backend_label(last_reported_backend));
+                        controller->set_backend_name(backend_label(last_reported_backend, interp.neural_active()));
                         controller->set_quality_name(quality_label(last_reported_quality));
                     }
                 }
@@ -410,7 +410,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
                     controller->repeated_frames.store(score.repeated);
                     if (interp.active_backend() != last_reported_backend) {
                         last_reported_backend = interp.active_backend();
-                        controller->set_backend_name(backend_label(last_reported_backend));
+                        controller->set_backend_name(backend_label(last_reported_backend, interp.neural_active()));
                     }
                     if (interp.active_quality() != last_reported_quality) {
                         last_reported_quality = interp.active_quality();
@@ -518,7 +518,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
                             "OFG %d->%d FPS | %s | %.1fms%s",
                             static_cast<int>(std::llround(in_hz)),
                             static_cast<int>(std::llround(out_hz)),
-                            bypass_active ? "BYPASS" : backend_label(interp.active_backend()),
+                            bypass_active ? "BYPASS" : backend_label(interp.active_backend(), interp.neural_active()),
                             dt_ms,
                             overlay.tearing_enabled() ? " VRR" : "");
                         std::string hud_text = hud_buf;
@@ -772,7 +772,7 @@ LiveSessionStats run_session_once(const LiveSessionOptions& opts, LiveSessionCon
     if (render_done_event) CloseHandle(render_done_event);
     if (stop_event) CloseHandle(stop_event);
 
-    stats.active_backend = backend_label(interp.active_backend());
+    stats.active_backend = backend_label(interp.active_backend(), interp.neural_active());
     stats.active_quality = quality_label(interp.active_quality());
     stats.display_hz = current_display_hz.load();
     stats.effective_target_hz = FramePacer::effective_target_fps(cfg.rate, pacer.estimated_input_fps());

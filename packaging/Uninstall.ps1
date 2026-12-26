@@ -135,7 +135,7 @@ if ($RemoveSettings) {
 $OwnFiles = @(
     "OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe",
     "README.md", "LICENSE", "CHANGELOG.md", "Install.ps1", "Uninstall.ps1",
-    "shaders\*.cso", "shaders\*.hlsl", "shaders\*.hlsli",
+    "shaders\*.cso", "shaders\*.hlsl", "shaders\*.hlsli", "shaders\neural\*.cso",
     "profiles\community\*.json",
     "docs\ARCHITECTURE.md", "docs\HANDHELDS.md", "docs\LINUX_ROADMAP.md"
 )
@@ -146,7 +146,7 @@ foreach ($rel in $OwnFiles) {
             ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
     }
 }
-foreach ($sub in @("shaders", "profiles\community", "profiles", "docs")) {
+foreach ($sub in @("shaders\neural", "shaders", "profiles\community", "profiles", "docs")) {
     $dir = Join-Path $InstallDir $sub
     if ((Test-Path -LiteralPath $dir -PathType Container) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
         Remove-Item -LiteralPath $dir -Force

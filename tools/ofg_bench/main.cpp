@@ -20,7 +20,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -501,6 +503,71 @@ std::string wide_to_utf8(const std::wstring& w) {
 #define OFG_VERSION_STRING "0.2.0"
 #endif
 
+// Saves the resolved motion for the training examples of tools/neural: reads <part>.yuv and <part>.examples (see
+// prepare.py), writes <part>.flow with one 1/4-size field of int16 pairs per example, in 1/32 px.
+static int dump_training_flow(ofg::D3D11Context& ctx, const ofg::ShaderParamsConfig& shader_cfg, const std::filesystem::path& part,
+                       ofg::BackendKind backend, ofg::QualityPreset quality) {
+    constexpr uint32_t w = 1280, h = 720;  // the stored half size; the interpolator runs at twice that
+    constexpr size_t frame_bytes = size_t{w} * h * 3u / 2u;
+    struct Example { uint32_t first; float phase; float time; };
+
+    auto with_ext = [&](const wchar_t* ext) { auto p = part; p += ext; return p; };
+    std::ifstream frames(with_ext(L".yuv"), std::ios::binary), list(with_ext(L".examples"), std::ios::binary);
+    std::ofstream out(with_ext(L".flow"), std::ios::binary | std::ios::trunc);
+    if (!frames || !list || !out) {
+        std::cerr << "Cannot open the .yuv, .examples or .flow file of " << wide_to_utf8(part.wstring()) << "\n";
+        return 1;
+    }
+
+    ofg::FrameInterpolator interp(ctx.device(), ctx.context(), shader_cfg, {}, backend, quality);
+    interp.initialize(w * 2u, h * 2u);
+    auto tex = interp.create_input_texture(w * 2u, h * 2u);
+    std::vector<uint8_t> yuv(frame_bytes), rgba(size_t{w} * h * 16u);
+
+    auto push = [&](uint32_t index) {
+        frames.seekg(static_cast<std::streamoff>(index * frame_bytes));
+        if (!frames.read(reinterpret_cast<char*>(yuv.data()), static_cast<std::streamsize>(frame_bytes))) {
+            throw std::runtime_error("The .yuv file is shorter than its .examples file says");
+        }
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* row = rgba.data() + size_t{y} * w * 16u;
+            const uint8_t* cb = yuv.data() + size_t{w} * h + size_t{y / 2u} * (w / 2u);
+            const uint8_t* cr = cb + size_t{w} * h / 4u;
+            for (uint32_t x = 0; x < w; ++x) {
+                const float l = 1.16438f * (yuv[size_t{y} * w + x] - 16.0f);
+                const float u = cb[x / 2u] - 128.0f, v = cr[x / 2u] - 128.0f;
+                const float rgb[3] = {l + 1.59603f * v, l - 0.39176f * u - 0.81297f * v, l + 2.01723f * u};
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    row[x * 8u + c] = row[x * 8u + 4u + c] = static_cast<uint8_t>(std::clamp(rgb[c] + 0.5f, 0.0f, 255.0f));
+                }
+                row[x * 8u + 3u] = row[x * 8u + 7u] = 255u;
+            }
+            std::copy_n(row, size_t{w} * 8u, row + size_t{w} * 8u);
+        }
+        interp.upload_rgba8(tex.Get(), rgba, w * 2u, h * 2u);
+        interp.push_frame(tex.Get());
+    };
+
+    Example e{};
+    uint32_t last = UINT32_MAX;
+    size_t count = 0;
+    std::vector<int16_t> packed;
+    while (list.read(reinterpret_cast<char*>(&e), sizeof(e))) {
+        if (e.first != last) push(e.first);
+        last = e.first + 2u;
+        push(last);
+        uint32_t fw = 0, fh = 0;
+        const auto flow = interp.download_flow_rg32f(&fw, &fh);
+        packed.resize(flow.size());
+        std::transform(flow.begin(), flow.end(), packed.begin(),
+                       [](float v) { return static_cast<int16_t>(std::lround(std::clamp(v * 32.0f, -32767.0f, 32767.0f))); });
+        out.write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(packed.size() * sizeof(int16_t)));
+        ++count;
+    }
+    std::cout << "ofg-bench dump-flow: " << count << " examples\n";
+    return out ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetDllDirectoryW(L"");
     SetConsoleOutputCP(CP_UTF8);
@@ -520,6 +587,8 @@ int wmain(int argc, wchar_t** argv) {
     std::filesystem::path frames_dir;
     std::filesystem::path eval_scenes_dir;
     std::filesystem::path eval_frames_dir;
+    std::filesystem::path eval_times;
+    std::filesystem::path dump_flow_part;
     std::filesystem::path timing_frames_dir;
     std::filesystem::path eval_csv;
     std::filesystem::path out_dir;
@@ -542,7 +611,8 @@ int wmain(int argc, wchar_t** argv) {
                 << "  ofg-bench [--width 2560 --height 1440 --target-fps 144 --input-fps 60 --iters 30 --gpu-stress 6 --game-load --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --timing-frames <dir> --adapter auto|idx|name --warp]\n"
                 << "  ofg-bench --frames-dir <dir> [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
                 << "  ofg-bench --eval-scenes <out_dir> [--width 960 --height 540 --input-fps 48 --backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
-                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-step 2] [--eval-csv <per_frame.csv>] [--save-diag-every 15] [--save-frames] [--min-score 0-95] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n";
+                << "  ofg-bench --eval-frames <in_dir> [--out-dir <dir>] [--eval-mode gt|double] [--eval-step 2] [--eval-csv <per_frame.csv>] [--eval-times <file>] [--save-diag-every 15] [--save-frames] [--min-score 0-95] [--neural] [--backend auto|nvof|hlsl --quality auto|quality|balanced|performance --warp]\n"
+                << "  ofg-bench --dump-flow <part>   (training data for tools/neural)\n";
             return 0;
         }
         else if (arg == L"--version" || arg == L"-v") {
@@ -565,6 +635,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
         else if (arg == L"--frames-dir" && i + 1 < argc) frames_dir = argv[++i];
         else if (arg == L"--eval-scenes" && i + 1 < argc) eval_scenes_dir = argv[++i];
+        else if (arg == L"--eval-times" && i + 1 < argc) eval_times = argv[++i];
+        else if (arg == L"--dump-flow" && i + 1 < argc) dump_flow_part = argv[++i];
         else if (arg == L"--eval-frames" && i + 1 < argc) eval_frames_dir = argv[++i];
         else if (arg == L"--timing-frames" && i + 1 < argc) timing_frames_dir = argv[++i];
         else if (arg == L"--eval-csv" && i + 1 < argc) eval_csv = argv[++i];
@@ -575,6 +647,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--save-frames") save_frames = true;
         else if (arg == L"--game-load") game_load = true;
         else if (arg == L"--gpu-stress" && i + 1 < argc) gpu_stress = std::max(0, std::stoi(argv[++i]));
+        else if (arg == L"--neural") shader_cfg.neural = true;
         else if (arg == L"--min-score" && i + 1 < argc) shader_cfg.min_frame_score = std::clamp(std::stof(argv[++i]), 0.0f, 95.0f);
         else if (arg == L"--warp") force_warp = true;
         else if (arg == L"--backend" && i + 1 < argc) {
@@ -611,6 +684,8 @@ int wmain(int argc, wchar_t** argv) {
 
     try {
         ofg::D3D11Context ctx(force_warp, adapter_index, adapter_filter);
+
+        if (!dump_flow_part.empty()) return dump_training_flow(ctx, shader_cfg, dump_flow_part, backend, quality);
 
         if (!eval_scenes_dir.empty()) {
             if (!width_explicit) width = 960;
@@ -854,6 +929,20 @@ int wmain(int argc, wchar_t** argv) {
                 csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct,score,repeated\n";
             }
 
+            // Better than guessing: a text file with "<file number, from 1> <phase>" per line says when each held-out frame
+            // really happened. Frames that are not listed keep the even spacing.
+            std::map<size_t, float> known_times;
+            if (!eval_times.empty()) {
+                std::ifstream list(eval_times);
+                size_t number = 0;
+                float at = 0.0f;
+                while (list >> number >> at) known_times[number] = std::clamp(at, 0.0f, 1.0f);
+                if (known_times.empty()) {
+                    std::cerr << "No times in " << wide_to_utf8(eval_times.wstring()) << "\n";
+                    return 1;
+                }
+            }
+
             interp.upload_rgba8(in_tex.Get(), first_img.rgba, width, height);
             interp.push_frame(in_tex.Get());
             first_img.rgba.clear();
@@ -873,7 +962,10 @@ int wmain(int argc, wchar_t** argv) {
                     ++cut_count;
                 }
                 for (size_t odd_num = idx - step + 1; odd_num < idx; ++odd_num) {
-                    const float phase = static_cast<float>(odd_num + step - idx) / static_cast<float>(step);
+                    const auto known = known_times.find(odd_num + 1u);
+                    const float phase = known != known_times.end()
+                        ? known->second
+                        : static_cast<float>(odd_num + step - idx) / static_cast<float>(step);
                     auto gt_odd = load_image_rgba_wic(wic.Get(), files[odd_num]);
                     if (gt_odd.width != width || gt_odd.height != height) {
                         std::cerr << "Frame dimensions mismatch near " << wide_to_utf8(files[odd_num].wstring()) << "\n";

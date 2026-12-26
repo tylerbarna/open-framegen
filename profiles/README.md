@@ -44,5 +44,7 @@ Bundled profiles in `profiles/community/*.json` are shipped with OpenFrameGen re
 | `occ_thresh` | number | No | Range `0.25..12.0` (default `3.0`) |
 | `hud_diff_thresh` | number | No | Range `0.0..0.25` (default `0.015`) |
 | `hud_edge_thresh` | number | No | Range `0.01..999.0` (default `0.12`) |
+| `min_frame_score` | number | No | Range `0..95` (default `0` = off): repeat the last frame when a generated one scores lower |
+| `neural` | boolean | No | Default `false`. Correct NVIDIA's motion with the experimental network (needs `NVOFA`) |
 | `notes` | string | No | Recommended in-game frame cap, window mode, or tuning advice |
 | `tested_hardware` | array | Yes | At least one `{ "gpu", "resolution", "source_fps" }` record from real testing |

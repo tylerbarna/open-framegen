@@ -100,6 +100,7 @@ void print_help() {
         << "  --capture <mode>        Capture backend: auto (default), wgc, or dxgi\n"
         << "  --hud <mode>            HUD protection: standard (default), strong, or off\n"
         << "  --min-score <0-95>      Repeat the last frame when a generated one scores lower (default 0 = never)\n"
+        << "  --neural                Correct NVIDIA's motion with a small network (experimental, costs more GPU time)\n"
         << "  --vrr-clamp             Apply -3 Hz VRR reflex ceiling clamp when display Hz is known\n"
         << "  --allow-tearing         Enable DXGI_PRESENT_ALLOW_TEARING (VRR / FreeSync / G-Sync)\n"
         << "  --show-fps              Draw compact on-screen FPS / backend / frame-time HUD\n"
@@ -294,6 +295,8 @@ int wmain(int argc, wchar_t** argv) {
                     throw std::runtime_error("Invalid --min-score value (0 to 95): " + v);
                 }
                 cfg.shader.min_frame_score = static_cast<float>(score);
+            } else if (arg == "--neural") {
+                cfg.shader.neural = true;
             } else {
                 throw std::runtime_error("Unknown or incomplete argument: " + arg);
             }

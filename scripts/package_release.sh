@@ -29,7 +29,7 @@ ZIP_PATH="${DIST_DIR}/${PKG_NAME}.zip"
 SHA_PATH="${DIST_DIR}/${PKG_NAME}-SHA256.txt"
 
 rm -rf "$STAGE_DIR"
-mkdir -p "${STAGE_DIR}/shaders" "${DIST_DIR}"
+mkdir -p "${STAGE_DIR}/shaders/neural" "${DIST_DIR}"
 
 cp -f "${BUILD_DIR}/OpenFrameGen.exe" "${STAGE_DIR}/OpenFrameGen.exe"
 cp -f "${BUILD_DIR}/open-framegen.exe" "${STAGE_DIR}/open-framegen.exe"
@@ -37,6 +37,7 @@ cp -f "${BUILD_DIR}/ofg-bench.exe" "${STAGE_DIR}/ofg-bench.exe"
 cp -f "${BUILD_DIR}/shaders/"*.cso "${STAGE_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsl "${STAGE_DIR}/shaders/"
 cp -f "${BUILD_DIR}/shaders/"*.hlsli "${STAGE_DIR}/shaders/"
+cp -f "${BUILD_DIR}/shaders/neural/"*.cso "${STAGE_DIR}/shaders/neural/"
 if [[ -d "${REPO_ROOT}/profiles/community" ]]; then
     mkdir -p "${STAGE_DIR}/profiles/community"
     cp -f "${REPO_ROOT}/profiles/community/"*.json "${STAGE_DIR}/profiles/community/"

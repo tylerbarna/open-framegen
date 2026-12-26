@@ -9,7 +9,12 @@ StructuredBuffer<uint> CutFlag : register(t5);
 StructuredBuffer<uint> FrameScore : register(t7);  // [0] = 1: repeat the last frame
 Texture2D<float4> RegionTex  : register(t6);  // xy / w = motion around a failing area, z = 1 where its own motion is noise, w = trust in xy
 
+Texture2DArray<float4> NeuralTex : register(t8);    // CSNeuralComposite only, see gpu/neural_flow.h
+
+Texture2D<float2> DoubtTex : register(t9);          // CSNeuralComposite only, from CSNeuralDoubt
+
 RWTexture2D<unorm float4> OutTex : register(u0);
+RWTexture2D<float2> OutDoubt : register(u1);
 
 // Texture-heavy paths below use [branch] and if/else on purpose: HLSL evaluates both sides of ?: and may
 // flatten a plain if, which would pay for every path on every pixel.
@@ -114,6 +119,32 @@ float OutsideStillHud(float2 p, float2 inv_full)
         edge = max(edge, HudMaskTex.SampleLevel(LinearClamp, (p + step) * inv_full, 0.0f));
     }
     return (edge > 0.2f && max(d.r, max(d.g, d.b)) < 0.03f) ? 0.0f : 1.0f;
+}
+
+// Writes a generated pixel, with the HUD on top.
+void WriteWithHud(uint2 px, float4 warped, float hud)
+{
+    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
+    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
+    // that last condition, open sky would hide whatever crosses it between the two frames.
+    float3 here = PrevTex.Load(int3(px, 0)).rgb;
+    float3 hd = abs(CurrTex.Load(int3(px, 0)).rgb - here);
+    float3 wd = abs(warped.rgb - here);
+    float wanted = max(wd.r, max(wd.g, wd.b));
+    float keep = 1.0f - saturate((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01f) - 0.15f) / 0.20f);
+    [branch]
+    if (keep > hud && wanted > 0.08f)
+        hud = IsInsideHud(int2(px)) ? keep : hud;
+
+    if (hud > 0.001f)
+    {
+        float4 ui_src = CompositeStationaryHud(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)));
+        OutTex[px] = lerp(warped, ui_src, hud);
+    }
+    else
+    {
+        OutTex[px] = warped;
+    }
 }
 
 // Group size must match kWarpGroup in frame_interpolator.cpp.
@@ -351,25 +382,120 @@ void CSWarpComposite(uint3 dtid : SV_DispatchThreadID)
         warped = lerp(warped, calm, region_bad);
     }
 
-    // The mask covers HUD edges. The inside of a larger icon stands still too, but the scenery moving behind it would be
-    // drawn over it. Keep a pixel that changed far less than the warp wants to change it, if HUD surrounds it. Without
-    // that last condition, open sky would hide whatever crosses it between the two frames.
-    float3 here = PrevTex.Load(int3(px, 0)).rgb;
-    float3 hd = abs(CurrTex.Load(int3(px, 0)).rgb - here);
-    float3 wd = abs(warped.rgb - here);
-    float wanted = max(wd.r, max(wd.g, wd.b));
-    float keep = 1.0f - saturate((max(hd.r, max(hd.g, hd.b)) / max(wanted, 0.01f) - 0.15f) / 0.20f);
-    [branch]
-    if (keep > hud && wanted > 0.08f)
-        hud = IsInsideHud(int2(px)) ? keep : hud;
+    WriteWithHud(px, warped, hud);
+}
 
-    if (hud > 0.001f)
+// Where a position of the frame lies in the network's texture. That one is up to one 1/4-size pixel larger than the frame.
+float2 NeuralUv(float2 pos)
+{
+    uint w, h, slices;
+    NeuralTex.GetDimensions(w, h, slices);
+    return pos * 0.25f / float2(w, h);
+}
+
+// Where to look in the frame before (xy) and after (zw), in pixels. The network was trained on moments from 1/3 to 2/3 and is
+// only asked about those (FrameInterpolator::render_phase). Closer to a real frame its motion is shortened in proportion,
+// so that the picture turns into that frame.
+float4 NeuralOffset(float2 pos)
+{
+    float asked = clamp(alpha, 1.0f / 3.0f, 2.0f / 3.0f);
+    float2 shorten = float2(alpha / asked, (1.0f - alpha) / (1.0f - asked));
+    return NeuralTex.SampleLevel(LinearClamp, float3(NeuralUv(pos), 0.0f), 0.0f) * 4.0f * shorten.xxyy;
+}
+
+// The network's share of the frame before at a pixel.
+float ShareBefore(float mix)
+{
+    return 1.0f / (1.0f + exp(-mix) * alpha / (1.0f - alpha));
+}
+
+// How badly the two frames disagree after the network has moved them, per 16x16 px. Judged over an area, because a decision
+// per pixel would punch holes into objects. Pixels that it takes from one frame only are hidden in the other: no doubt there.
+// y = 1: the hardware's motion fits far better. The network has lost its way, for example between lines of text.
+[numthreads(8, 8, 1)]
+void CSNeuralDoubt(uint3 dtid : SV_DispatchThreadID)
+{
+    if (any(dtid.xy >= dst_level_size))
+        return;
+    float2 inv_full = 1.0f / float2(full_size);
+    float sum = 0.0f, sum_hw = 0.0f;
+    [loop]
+    for (uint i = 0u; i < 16u; ++i)
     {
-        float4 ui_src = CompositeStationaryHud(PrevTex.Load(int3(px, 0)), CurrTex.Load(int3(px, 0)));
-        OutTex[px] = lerp(warped, ui_src, hud);
+        float2 pos = float2(dtid.xy * 16u) + float2(i & 3u, i >> 2u) * 4.0f + 2.0f;
+        float4 offset = NeuralOffset(pos);
+        float w0 = ShareBefore(NeuralTex.SampleLevel(LinearClamp, float3(NeuralUv(pos), 1.0f), 0.0f).x);
+        float3 d = abs(PrevTex.SampleLevel(LinearClamp, (pos + offset.xy) * inv_full, 0.0f).rgb
+                     - CurrTex.SampleLevel(LinearClamp, (pos + offset.zw) * inv_full, 0.0f).rgb);
+        sum += max(d.r, max(d.g, d.b)) * 4.0f * w0 * (1.0f - w0);
+        float2 v = FlowTex.SampleLevel(LinearClamp, pos * inv_full, 0.0f);
+        d = abs(PrevTex.SampleLevel(LinearClamp, (pos - alpha * v) * inv_full, 0.0f).rgb
+              - CurrTex.SampleLevel(LinearClamp, (pos + (1.0f - alpha) * v) * inv_full, 0.0f).rgb);
+        sum_hw += max(d.r, max(d.g, d.b));
     }
-    else
+    OutDoubt[dtid.xy] = float2(sum / 16.0f, saturate((sum - 2.0f * sum_hw) / 1.28f));
+}
+
+// The same with the motion of the small network (tools/neural) instead of the hardware's. It has its own place to look in
+// each frame, and its own share of each.
+[numthreads(8, 8, 1)]
+void CSNeuralComposite(uint3 dtid : SV_DispatchThreadID)
+{
+    uint2 px = dtid.xy;
+    if (any(px >= full_size))
+        return;
+
+    if (CutFlag[0] != 0u || FrameScore[0] != 0u)
     {
-        OutTex[px] = warped;
+        OutTex[px] = (CutFlag[0] != 0u) ? CurrTex.Load(int3(px, 0)) : PrevTex.Load(int3(px, 0));
+        return;
     }
+
+    float hud = HudMaskTex.Load(int3(px, 0));
+    float4 here0 = PrevTex.Load(int3(px, 0));
+    float4 here1 = CurrTex.Load(int3(px, 0));
+    if (hud >= 0.995f)
+    {
+        OutTex[px] = CompositeStationaryHud(here0, here1);
+        return;
+    }
+
+    float2 fsize = float2(full_size);
+    float2 inv_full = 1.0f / fsize;
+    float2 pos = float2(px) + 0.5f;
+    float2 uv = pos * inv_full;
+    float4 offset = NeuralOffset(pos);
+    float share = NeuralTex.SampleLevel(LinearClamp, float3(NeuralUv(pos), 1.0f), 0.0f).x;
+    float2 judged = DoubtTex.SampleLevel(LinearClamp, uv, 0.0f);
+    float noise = RegionTex.SampleLevel(LinearClamp, uv, 0.0f).z;
+    // Where the hardware's motion is noise, it often fits only the scenery behind a fast object, so the network decides.
+    [branch]
+    if (noise < 0.5f && judged.y > 0.25f)
+    {
+        float2 v = FlowTex.SampleLevel(LinearClamp, uv, 0.0f);
+        offset = float4(-alpha * v, (1.0f - alpha) * v);
+        share = 0.0f;
+    }
+    float2 p0 = pos + offset.xy;
+    float2 p1 = pos + offset.zw;
+
+    float w0 = ShareBefore(share);
+    float w1 = 1.0f - w0;
+    float4 c0 = SampleCatmullRom5Tap(PrevTex, p0, inv_full);
+    float4 c1 = SampleCatmullRom5Tap(CurrTex, p1, inv_full);
+
+    // Do not drag HUD pixels into the scenery: prefer the frame whose sample is clear of the HUD.
+    float clear0 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p0 * inv_full, 0.0f);
+    float clear1 = 1.0f - HudMaskTex.SampleLevel(LinearClamp, p1 * inv_full, 0.0f);
+    float moves = saturate(dot(offset, offset) * 0.25f);
+    float hud_only = saturate((0.7f - max(clear0, clear1)) / 0.5f) * moves;
+    w0 *= max(clear0, 0.02f);
+    w1 *= max(clear1, 0.02f);
+    float4 warped = (w0 * c0 + w1 * c1) / max(w0 + w1, 1e-5f);
+
+    // Where the hardware's motion is noise and the network has not found anything that fits either, a plain mix of both
+    // frames looks calmer than fragments.
+    float doubt = saturate((judged.x - 0.12f) / 0.12f);
+    warped = lerp(warped, lerp(here0, here1, alpha), max(hud_only, noise * doubt));
+    WriteWithHud(px, warped, hud);
 }

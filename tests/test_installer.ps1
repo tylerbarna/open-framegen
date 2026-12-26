@@ -34,6 +34,7 @@ try {
     Invoke-Script (Join-Path $PackageDir "Install.ps1") @("-InstallDir '$Own'", "-AddToPath:`$false")
     Assert (Test-Path (Join-Path $Own "OpenFrameGen.exe")) "installed the app"
     Assert (Test-Path (Join-Path $Own "shaders\CSFlowLevel.cso")) "installed the shaders"
+    Assert (Test-Path (Join-Path $Own "shaders\neural\CSNeuralPack.cso")) "installed the shaders of the motion network"
     Assert (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OpenFrameGen.lnk")) "created the shortcut"
     & (Join-Path $Own "open-framegen.exe") --version | Out-Host
     Assert ($LASTEXITCODE -eq 0) "installed CLI runs"

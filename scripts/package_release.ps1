@@ -28,7 +28,7 @@ if (-not (Test-Path (Join-Path $BuildDir "OpenFrameGen.exe"))) {
 }
 
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "shaders") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "shaders\neural") | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 foreach ($bin in @("OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe")) {
@@ -37,6 +37,7 @@ foreach ($bin in @("OpenFrameGen.exe", "open-framegen.exe", "ofg-bench.exe")) {
 Copy-Item (Join-Path $BuildDir "shaders\*.cso") (Join-Path $StageDir "shaders") -Force
 Copy-Item (Join-Path $BuildDir "shaders\*.hlsl") (Join-Path $StageDir "shaders") -Force
 Copy-Item (Join-Path $BuildDir "shaders\*.hlsli") (Join-Path $StageDir "shaders") -Force
+Copy-Item (Join-Path $BuildDir "shaders\neural\*.cso") (Join-Path $StageDir "shaders\neural") -Force
 $CommunityProfiles = Join-Path $RepoRoot "profiles\community"
 if (Test-Path $CommunityProfiles) {
     $StageProfDir = Join-Path $StageDir "profiles\community"
