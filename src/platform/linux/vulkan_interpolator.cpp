@@ -1116,8 +1116,9 @@ void VulkanFrameInterpolator::push_frame(const TextureHandle& input_tex) {
         impl_->transition(cmd, impl_->ring[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl_->transition(cmd, impl_->hud_seed, VK_IMAGE_LAYOUT_GENERAL);
         impl_->transition(cmd, impl_->hud_edges, VK_IMAGE_LAYOUT_GENERAL);
-        // The level slot carries the frame count: the edge average starts from the first frames, not from zero.
-        const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u));
+        // The level slot carries the frame count, capped for the edge average, which starts from the first frames and not from
+        // zero, and above that running on.
+        const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(frame_count_, 255u) | ((frame_count_ & 4095u) << 8u));
         auto cb = impl_->make_cb(width_, height_, width_, height_, width_, height_, frames, 0.5f, cfg_, active_quality_);
         impl_->bind_and_dispatch(cmd, impl_->pipe_hud_mask,
             {{false, prev2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, 0},

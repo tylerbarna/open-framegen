@@ -87,35 +87,106 @@ const float kEdgeMemorySteady = 0.90; // averaged edge against typical edge stre
 const float kEdgeMemoryMin = 0.20;    // of hud_edge_thresh
 const float kEdgeMemoryMargin = 0.03; // colour difference by which standing still must beat moving along
 const float kEdgeMemoryMatch = 0.6;   // the current edge must still hold this much of the average
+const float kProvenStep = 8.0;       // px of motion per step, at most one step per frame
+const uint kProvenSteps = 4u;          // of at most 7
+const float kProvenVisible = 0.06;   // colour difference from which moving along would have shown
+const float kScrollMatch = 0.16;      // colour difference up to which a pixel follows the motion
+const float kScrollChange = 0.20;     // colour difference from which a place clearly does not stand still
 
-// Average gradient (11 bits per axis) and average gradient length (10 bits).
-uint PackEdges(vec3 e) {
-    uint x = uint(round(clamp(e.x * 0.5 + 0.5, 0.0, 1.0) * 2046.0));
-    uint y = uint(round(clamp(e.y * 0.5 + 0.5, 0.0, 1.0) * 2046.0));
-    return x | (y << 11) | (uint(round(clamp(e.z / 1.4143, 0.0, 1.0) * 1023.0)) << 22);
+// Average gradient (10 bits per axis, up to half of black to white), average gradient length (9 bits), steps moved (3 bits).
+uint PackEdges(vec3 e, uint moved) {
+    uint x = uint(round(clamp(e.x + 0.5, 0.0, 1.0) * 1022.0));
+    uint y = uint(round(clamp(e.y + 0.5, 0.0, 1.0) * 1022.0));
+    return x | (y << 10) | (uint(round(clamp(e.z / 0.7072, 0.0, 1.0) * 511.0)) << 20) | (moved << 29);
 }
 
 vec3 UnpackEdges(uint p) {
-    return vec3(vec2(float(p & 2047u), float((p >> 11) & 2047u)) / 1023.0 - 1.0, float(p >> 22) * (1.4143 / 1023.0));
+    return vec3(vec2(float(p & 1023u), float((p >> 10) & 1023u)) / 1022.0 - 0.5, float((p >> 20) & 511u) * (0.7072 / 511.0));
 }
 
 // Averages the luma gradient over many frames. HUD edges stay put and add up; scenery moving behind them cancels out.
 // So HUD too faint or too busy for the three-frame test still shows. A pixel counts only while its current edge
 // agrees with the average, so a HUD that changes or disappears is let go at once.
-bool UpdateEdgeMemory(ivec2 px) {
-    uint frames = params.pyramid_level;  // counted from the start, capped at 255
-    vec2 g = LumaGrad(FCurrTex, px);
+//
+// Also keeps count of how far things moved while the pixel kept its colour. A letter only looks fixed until the text has
+// moved by its own length, a HUD holds out for as long as the camera turns. After four steps, about 32 px and at least
+// four frames, a pixel is proven, and the edge and motion checks that judge by a few frames no longer apply to it. Any change
+// of its colour starts the count again. Only motion that would have shown counts: a railing that slides along itself in a
+// level pan keeps its colour as well, and that proves nothing.
+// Empty paper between letters keeps its colour too, but has an edge only now and then, and loses count without one.
+bool UpdateEdgeMemory(ivec2 px, out bool proven) {
+    uint frames = params.pyramid_level & 255u;           // counted from the start, capped at 255
+    float tick = float(params.pyramid_level >> 8);       // counted on, to spread slow motion over several frames
+    vec3 here = texelFetch(FCurrTex, px, 0).rgb;
+    float yc = Rec709Luma(here);
+    float yl = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2(-1,  0), params.full_size), 0).rgb);
+    float yr = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 1,  0), params.full_size), 0).rgb);
+    float yu = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 0, -1), params.full_size), 0).rgb);
+    float yd = Rec709Luma(texelFetch(FCurrTex, ClampCoord(px + ivec2( 0,  1), params.full_size), 0).rgb);
+    vec2 g = clamp(vec2(yr - yl, yd - yu), -0.5, 0.5);
     vec3 e = vec3(g, length(g));
-    if (frames > 2u)
-        e = mix(UnpackEdges(imageLoad(EdgeMemory, px).r), e, max(kEdgeMemoryRate, 1.0 / float(frames)));
-    imageStore(EdgeMemory, px, uvec4(PackEdges(e)));
+    uint moved = 0u;
+    if (frames > 2u) {
+        uint last = imageLoad(EdgeMemory, px).r;
+        e = mix(UnpackEdges(last), e, max(kEdgeMemoryRate, 1.0 / float(frames)));
+        moved = last >> 29;
+    }
 
     float len2 = dot(e.xy, e.xy);
     float min_len = kEdgeMemoryMin * params.hud_edge_thresh;
-    return frames >= 6u
+    bool remembered = frames >= 6u
         && len2 > min_len * min_len
         && len2 > kEdgeMemorySteady * kEdgeMemorySteady * e.z * e.z
         && dot(g, e.xy) > kEdgeMemoryMatch * len2;
+
+    vec2 flow = textureLod(FlowQtrTex, (vec2(px) + 0.5) / vec2(params.full_size), 0.0).xy;
+    float v = length(flow);
+    float step = v > 1.25 ? min(v / kProvenStep, 1.0) : 0.0;
+    uint add = uint(floor((tick + 1.0) * step) - floor(tick * step));
+    bool visible = MaxChannelDiff(here, textureLod(FPrev1Tex, (vec2(px) + 0.5 - flow) / vec2(params.full_size), 0.0).rgb) >= kProvenVisible;
+    float contrast = max(max(abs(yc - yl), abs(yc - yr)), max(abs(yc - yu), abs(yc - yd)));
+    if (MaxChannelDiff(here, texelFetch(FPrev1Tex, px, 0).rgb) >= params.hud_diff_thresh)
+        moved = 0u;
+    else if (contrast > 0.5 * params.hud_edge_thresh)
+        moved = visible ? min(moved + add, 7u) : moved;
+    else
+        moved -= min(moved, add);
+    proven = moved >= kProvenSteps;
+    imageStore(EdgeMemory, px, uvec4(PackEdges(e, moved)));
+    return remembered;
+}
+
+// Scrolling text: letters often land on the pixels of other letters and look fixed for a few frames, above all where the
+// edge memory still holds the text from before it moved. The surroundings give them away: they all follow the motion, and
+// some of the ink or paper around was not there one frame ago. HUD in front of moving scenery does not follow it itself.
+bool IsScrollingContent(ivec2 px, vec3 here, vec2 v, bool only_remembered) {
+    const ivec2 near[16] = ivec2[16](
+        ivec2(4, 0), ivec2(-4, 0), ivec2(0, 4), ivec2(0, -4), ivec2(3, 3), ivec2(-3, 3), ivec2(3, -3), ivec2(-3, -3),
+        ivec2(9, 2), ivec2(-9, -2), ivec2(-2, 9), ivec2(2, -9), ivec2(6, 7), ivec2(-7, 6), ivec2(7, -6), ivec2(-6, -7));
+    vec2 inv_full = 1.0 / vec2(params.full_size);
+    // Remembered pixels are often the soft rim of a letter, which follows less exactly.
+    float match = only_remembered ? 0.40 : kScrollMatch;
+    int allowed = only_remembered ? 4 : 2;
+    if (MaxChannelDiff(here, textureLod(FPrev1Tex, (vec2(px) + 0.5 - v) * inv_full, 0.0).rgb) >= match)
+        return false;
+    // That alone is weak evidence: one arm of a crosshair lands on the other when the camera turns at the right speed. So
+    // the same colour must also be found one step further on. Two steps back would assume an even speed.
+    if (MaxChannelDiff(here, textureLod(FCurrTex, (vec2(px) + 0.5 + v) * inv_full, 0.0).rgb) >= 0.40)
+        return false;
+    float changed = 0.0;
+    int misses = 0;
+    for (int k = 0; k < 16 && misses <= allowed; ++k) {
+        ivec2 q = ClampCoord(px + near[k], params.full_size);
+        vec3 c = texelFetch(FCurrTex, q, 0).rgb;
+        vec3 moved = textureLod(FPrev1Tex, (vec2(q) + 0.5 - v) * inv_full, 0.0).rgb;
+        misses += (MaxChannelDiff(c, moved) < kScrollMatch) ? 0 : 1;
+        // Only places in the pixel's own colour count, now or one frame ago. Around scrolling text some paper turns into ink
+        // and some ink into paper, while a still HUD stays as it is. Scenery in its colour can still
+        // fool this.
+        vec3 was = texelFetch(FPrev1Tex, q, 0).rgb;
+        if (min(MaxChannelDiff(c, here), MaxChannelDiff(was, here)) < kScrollMatch) changed = max(changed, MaxChannelDiff(c, was));
+    }
+    return misses <= allowed && changed > kScrollChange;
 }
 
 void main() {
@@ -127,7 +198,8 @@ void main() {
     vec3 c2_rgb;
     bool see_through = false;
     bool only_remembered = false;
-    bool remembered = params.quality_mode < 2u && UpdateEdgeMemory(px);
+    bool proven = false;
+    bool remembered = params.quality_mode < 2u && UpdateEdgeMemory(px, proven);
     if (!IsTemporallyStatic(px, c2_rgb)) {
         see_through = params.quality_mode < 2u && IsSeeThroughHudEdge(px);
         only_remembered = remembered && !see_through;
@@ -159,13 +231,13 @@ void main() {
     );
     float edge = max(sobel, ridge);
 
-    if (!see_through && edge < params.hud_edge_thresh) {
+    if (!see_through && !proven && edge < params.hud_edge_thresh) {
         imageStore(OutHudMask, px, vec4(not_seed));
         return;
     }
 
     float prev_edge_min = min(AxialRidge4(FPrev2Tex, px), AxialRidge4(FPrev1Tex, px));
-    if (!see_through && prev_edge_min < params.hud_edge_thresh * 0.70) {
+    if (!see_through && !proven && prev_edge_min < params.hud_edge_thresh * 0.70) {
         imageStore(OutHudMask, px, vec4(not_seed));
         return;
     }
@@ -187,7 +259,11 @@ void main() {
             return;
         }
     }
-    if (v_loc_len > 1.25 && grad_len > 1e-4) {
+    if (!proven && v_loc_len > 1.25 && IsScrollingContent(px, c2_rgb, v_loc, only_remembered)) {
+        imageStore(OutHudMask, px, vec4(0.0));
+        return;
+    }
+    if (!proven && v_loc_len > 1.25 && grad_len > 1e-4) {
         vec2 g_dir = vec2(gx, gy) / grad_len;
         vec2 v_dir = v_loc / v_loc_len;
         float align = abs(dot(g_dir, v_dir));
