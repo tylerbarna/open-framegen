@@ -728,3 +728,38 @@ An independent review of the code before merging.
 - The gain is much smaller than the 0.31 dB of the normal test because the gaps are two and three times as long. **For a 30 fps game expect little.**
 - **Cost at higher rates,** full cycle at 60 -> 120 / 144 / 240 fps: 3.41 / 3.80 / 4.15 ms without, 5.12 / 6.05 / 10.76 ms with. Running the network once per real frame would fix that.
 - Windows whose size is not a multiple of 8 read the motion up to 7 px off. Fixed. 1080p, 1440p and 4K were not affected.
+
+## 2026-12-26: specks around scrolling text, and a score for small things
+
+**The specks come from the HUD detection, not from the motion.** On the scrolling menu, one frame had 253 specks without the network and 252 with it. Without HUD detection a selection of frames drops from 154 per frame to 38. (The table below counts all frames of the clip, hence 60.) Letters land on the pixels of other letters and look fixed for three frames, and the edge memory still holds the text from before it moved.
+
+**Fix:** a pixel that follows the motion, and whose surroundings follow it too, is no HUD if places nearby in its own colour have changed (`IsScrollingContent`). Measured at the exact frame times, 180 frames:
+
+| | Before | After | After, with the network |
+| :--- | :--- | :--- | :--- |
+| PSNR, all clips | 29.433 dB | 29.503 dB | 29.823 dB |
+| PSNR, scrolling menu | | +0.66 dB | +0.83 dB |
+| Specks per frame, scrolling menu | 60 | 37 | 35 |
+| Worst change of a clip, HUD score `ui_psnr` | | -0.02 dB | |
+
+- 4 frames clearly better, none worse. Time per cycle: 2.53 -> 2.49 ms in the menu, 3.40 -> 3.44 ms on a run through town.
+- **A HUD bar along the motion follows it as well.** A straight line that slides along itself looks the same either way, so the first version let go of still bars in a sideways camera turn. `test_hud_mask` caught it, and only on the RTX 2080, whose motion runs exactly along the line.
+- **Crosshairs and scales in a camera turn** broke next, found by the review; no clip shows it, since that game has neither. At the right speed one arm or tick lands on another, and the scenery around moves along. HUD of medium brightness suffered at almost any speed, because its colour matches the scenery by chance. One condition fixed all of this for bright HUD, bars included, and eased it for medium brightness: nearby places in the pixel's own colour must have changed. Around scrolling text paper turns into ink and ink into paper; everything in the colour of a still HUD stays as it is.
+- Test for that: eight kinds of still marks (crosshairs, boxes, cross, ticks, digits; five near white, three of medium brightness), 23 speeds, two sceneries, three directions. Counted as broken if more than 0.5% of its pixels are off by more than 30 of 255: none of the 690 near-white cases, before and after; of the 414 medium ones 126 before and 131 after.
+- That count hides how much the broken ones get worse. The review swept 10,350 cases per brightness; mean share of broken pixels before and after: near white 0.05 and 0.05%, 75% brightness 1.68 and 1.95%, grey close to the scenery 4.09 and 4.99%. Evenly repeating marks at one speed are worst: ticks 12 px apart at 12 px per frame go from 6.7 to 25.2% at 75% brightness. Over dark scenery nothing breaks.
+- An exception for straight lines became needless and cost some of the gain, so it is gone. A second look, whether the pixel's colour is also found one step further on, stays: it saves a few of the medium cases.
+- Looking only for new ink, not for ink that went away, cost half the gain on the clip (49 specks). Asking for a match two steps back cost a quarter, because a page speeds up when it starts to scroll.
+- Tried and dropped: comparing "moves along" with "stands still" over all neighbours loses faint HUD outlines (44% recognised, 60% needed). The check does cost some of them: 70% instead of 75%.
+- Slow scrolling keeps more of its text held (11% at 2 px per frame, 34% before), because letters overlap themselves.
+- Left over: text that slides in from under a border tears there.
+
+**The score** (`tools/ofg_bench/detail_score.h`, columns `damage` and `specks` in `--eval-csv`). PSNR rates a missing icon better than a whole picture that is 1 px off (28.0 against 26.6 dB in the test).
+
+- `damage`: broken spots of about 20x20 px or more. Shifts up to 4 px are forgiven and busy areas hide errors. Each spot counts by strength times width, and more where its surroundings are fine, but at least by its share of the picture. 0 is perfect. It agreed with 8 of 8 judgements by eye.
+- `specks`: dots of 2 to 150 px in a colour that the real frame does not have within 3 px, outside broken spots.
+- All clips, 296 frames: damage 38.6 without the network, 35.1 with it, lower on every clip. Specks 364 either way; most of them are broken effects in fights.
+- Read `damage` together with PSNR: a hole counts much less where everything around it is slightly off too.
+- **Only comparable at the exact frame times** (`--eval-times`). One frame of the menu has 593 "specks" only because the whole page is a few pixels off. An older bench ignores that option without a word, which cost me one round of measurements.
+- The limits were set by eye, on one game.
+
+The network now runs from 0.21 to 0.79 of the way instead of 1/5 to 4/5, so that frames at five times the rate do not switch back and forth.

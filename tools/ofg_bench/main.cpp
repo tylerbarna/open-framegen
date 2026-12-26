@@ -1,3 +1,5 @@
+#include "detail_score.h"
+
 #include "app/test_viewport.h"
 #include "core/config.h"
 #include "core/hr_check.h"
@@ -926,7 +928,7 @@ int wmain(int argc, wchar_t** argv) {
                     std::cerr << "Cannot write " << wide_to_utf8(eval_csv.wstring()) << "\n";
                     return 1;
                 }
-                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct,score,repeated\n";
+                csv << "file,cut,psnr,ssim,bad_pct,hud_psnr,psnr_third,psnr_two_thirds,ui_psnr,repeat_psnr,sharpness,torn_pct,damage,specks,score,repeated\n";
             }
 
             // Better than guessing: a text file with "<file number, from 1> <phase>" per line says when each held-out frame
@@ -996,6 +998,7 @@ int wmain(int argc, wchar_t** argv) {
                     const bool has_ui = !ui_mask.empty() && compute_hud_roi_psnr_rgb(pred, gt_odd.rgba, ui_mask, ui_psnr);
                     const double sharpness = csv.is_open() ? compute_sharpness_ratio(pred, gt_odd.rgba, width, height) : 0.0;
                     const double torn_pct = csv.is_open() ? compute_torn_pct(pred, gt_odd.rgba, width, height) : 0.0;
+                    const auto detail = csv.is_open() ? ofg::compute_detail_score(pred, gt_odd.rgba, width, height) : ofg::DetailScore{};
                     const std::vector<uint8_t> csv_curr = csv.is_open() ? curr_even.rgba : std::vector<uint8_t>{};
                     const std::vector<uint8_t> csv_gt = csv.is_open() ? gt_odd.rgba : std::vector<uint8_t>{};
                     if (!out_dir.empty()) {
@@ -1040,7 +1043,8 @@ int wmain(int argc, wchar_t** argv) {
                         csv << ',' << third << ',' << two_thirds << ',';
                         if (has_ui) csv << ui_psnr;
                         // Very high when the recording stored the same frame twice: nothing to interpolate, so skip those rows.
-                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << ',' << torn_pct;
+                        csv << ',' << std::max(compute_psnr_rgb(csv_prev, csv_gt), compute_psnr_rgb(csv_curr, csv_gt)) << ',' << sharpness << ',' << torn_pct
+                            << ',' << detail.damage << ',' << detail.specks;
                         bool repeating = false;
                         const double score = interp.read_frame_score(&repeating);
                         csv << ',' << score << ',' << (repeating ? 1 : 0) << '\n';
