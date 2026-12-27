@@ -63,6 +63,7 @@ constexpr int kIdTuneReset = 3033;
 constexpr int kIdTuneApply = 3034;
 constexpr int kIdSldMinScore = 3035;
 constexpr int kIdValMinScore = 3036;
+constexpr int kIdNeuralChk = 3037;
 
 constexpr int kIdTestStartStop = 3040;
 constexpr int kIdTestClose = 3041;
@@ -136,6 +137,7 @@ struct TestWindow::Impl {
 
     HWND cmb_hud = nullptr;
     HWND chk_cuts = nullptr;
+    HWND chk_neural = nullptr;
     HWND cmb_quality = nullptr;
     HWND sld_occ = nullptr;
     HWND sld_hud_diff = nullptr;
@@ -245,7 +247,26 @@ struct TestWindow::Impl {
         if (val_min_score) SetWindowTextW(val_min_score, shader_cfg.min_frame_score <= 0.0f ? L"Off" : fmt(shader_cfg.min_frame_score, 0).c_str());
     }
 
+    // The network corrects NVIDIA's motion, so it does nothing without it. The setting itself is kept.
+    void update_neural_toggle() {
+        set_toggle(kIdNeuralChk, chk_neural, shader_cfg.neural);
+        if (!chk_neural) return;
+        const wchar_t* text = L"Neural Motion (experimental)";
+        bool usable = true;
+        if (base_settings.backend == "hlsl") {
+            text = L"Neural Motion (needs the NVOFA engine)";
+            usable = false;
+        } else if (!check_running.load() && has_check_report && !last_check.nvof_available) {
+            text = L"Neural Motion (needs NVIDIA optical flow)";
+            usable = false;
+        }
+        SetWindowTextW(chk_neural, text);
+        EnableWindow(chk_neural, usable);
+        InvalidateRect(chk_neural, nullptr, FALSE);
+    }
+
     void set_sliders_from_shader_cfg() {
+        update_neural_toggle();
         suppress_events = true;
         auto clamp_pos = [](int v, int lo, int hi) { return std::clamp(v, lo, hi); };
         if (sld_occ) SendMessageW(sld_occ, TBM_SETPOS, TRUE, clamp_pos(static_cast<int>(std::lround(shader_cfg.occ_thresh * 10.0f)), 5, 80));
@@ -299,7 +320,7 @@ struct TestWindow::Impl {
             SendMessageW(it.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
             int y_pos = it.y;
             if (it.hwnd == btn_start_stop || it.hwnd == btn_close) {
-                y_pos = advanced_mode ? 627 : 384;
+                y_pos = advanced_mode ? 640 : 384;
             }
             MoveWindow(it.hwnd, S(it.x), S(y_pos), S(it.w), S(it.h), TRUE);
         }
@@ -318,12 +339,12 @@ struct TestWindow::Impl {
         for (HWND c : adv_controls) {
             if (c) ShowWindow(c, advanced_mode ? SW_SHOW : SW_HIDE);
         }
-        const int action_y = advanced_mode ? 627 : 384;
+        const int action_y = advanced_mode ? 640 : 384;
         if (btn_start_stop) MoveWindow(btn_start_stop, S(16), S(action_y), S(256), S(34), TRUE);
         if (btn_close) MoveWindow(btn_close, S(282), S(action_y), S(122), S(34), TRUE);
 
         const int cw = S(420);
-        const int ch = S(advanced_mode ? 671 : 428);
+        const int ch = S(advanced_mode ? 684 : 428);
         RECT adj{0, 0, cw, ch};
         const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
         AdjustWindowRectExForDpi(&adj, style, FALSE, 0, current_dpi);
@@ -641,6 +662,7 @@ struct TestWindow::Impl {
              << L" \u00B7 " << (r.nvof_available ? L"NVOFA + HLSL" : L"HLSL Compute")
              << (r.wgc_supported ? L" \u00B7 WGC" : L" \u00B7 DXGI");
         if (lbl_chk_gpu) SetWindowTextW(lbl_chk_gpu, goss.str().c_str());
+        update_neural_toggle();
 
         std::wostringstream coss;
         coss << L"CPU: " << utf8_to_wide(r.cpu_name)
@@ -881,8 +903,9 @@ void draw_test_toggle(const TestWindow::Impl* impl, const DRAWITEMSTRUCT* dis) {
     FillRect(mem, &local_rc, cbr);
     DeleteObject(cbr);
 
-    const bool checked = impl->get_toggle(id);
-    const bool hovered = (impl->hovered_ctrl_id == id);
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool checked = impl->get_toggle(id) && !disabled;
+    const bool hovered = (impl->hovered_ctrl_id == id) && !disabled;
 
     Gdiplus::Graphics g(mem);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -908,7 +931,7 @@ void draw_test_toggle(const TestWindow::Impl* impl, const DRAWITEMSTRUCT* dis) {
     RECT txt_rc = local_rc;
     txt_rc.left = static_cast<LONG>(track_w) + impl->S(8);
     SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, impl->theme.text_primary);
+    SetTextColor(mem, disabled ? impl->theme.text_muted : impl->theme.text_primary);
     HGDIOBJ old_font = SelectObject(mem, impl->ui_font);
     DrawTextW(mem, label.c_str(), static_cast<int>(label.size()), &txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(mem, old_font);
@@ -958,7 +981,7 @@ void paint_test_surface(const TestWindow::Impl* impl, HDC hdc, const RECT& clien
 
     // Card 3: Ghosting & HUD Tuning (Advanced)
     if (impl->advanced_mode) {
-        fill_rounded_rect(g, F(16), F(384), F(388), F(235), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
+        fill_rounded_rect(g, F(16), F(384), F(388), F(248), F(8), impl->theme.bg_card, impl->theme.border_card, 1.0f);
         RECT c3_hdr{I(28), I(390), I(340), I(412)};
         DrawTextW(mem, L"Ghosting & HUD Tuning", -1, &c3_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -1063,8 +1086,8 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         impl->lbl_live = mk(L"STATIC", L"Ready \u00B7 Start the test viewport to check motion and pacing.", SS_LEFT | SS_NOPREFIX, 28, 334, 364, 36, kIdTestLiveLbl, 3);
 
         // Card 3: Ghosting & HUD Tuning (Advanced)
-        mk(L"STATIC", L"HUD Overlay:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 416, 86, 24, 0, 0, true);
-        impl->cmb_hud = mk_cmb(118, 416, 274, 180, kIdHudCombo, true);
+        mk(L"STATIC", L"HUD Overlay:", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 414, 86, 24, 0, 0, true);
+        impl->cmb_hud = mk_cmb(118, 414, 274, 180, kIdHudCombo, true);
         for (const wchar_t* h : {
                  L"None",
                  L"Shooter \u2014 Static HUD",
@@ -1076,38 +1099,40 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SendMessageW(impl->cmb_hud, CB_SETCURSEL, 1, 0);
 
-        impl->chk_cuts = mk_btn(L"Simulate Scene Cuts", 28, 446, 184, 22, kIdCutsChk, 0, true);
-        impl->cmb_quality = mk_cmb(220, 444, 172, 140, kIdTestQualityCombo, true);
+        impl->chk_cuts = mk_btn(L"Simulate Scene Cuts", 28, 441, 184, 22, kIdCutsChk, 0, true);
+        impl->cmb_quality = mk_cmb(220, 440, 172, 140, kIdTestQualityCombo, true);
         for (const wchar_t* q : {L"Quality: Auto", L"Quality: High", L"Quality: Balanced", L"Quality: Performance"}) {
             SendMessageW(impl->cmb_quality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(q));
         }
 
-        mk(L"STATIC", L"Disocclusion", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 470, 92, 18, 0, 3, true);
-        impl->sld_occ = mk_sld(122, 470, 212, 18, kIdSldOcc, 5, 80);
-        impl->val_occ = mk(L"STATIC", L"3.00", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 470, 52, 18, kIdValOcc, 3, true);
+        mk(L"STATIC", L"Disocclusion", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 465, 92, 18, 0, 3, true);
+        impl->sld_occ = mk_sld(122, 465, 212, 18, kIdSldOcc, 5, 80);
+        impl->val_occ = mk(L"STATIC", L"3.00", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 465, 52, 18, kIdValOcc, 3, true);
 
-        mk(L"STATIC", L"HUD Diff", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 489, 92, 18, 0, 3, true);
-        impl->sld_hud_diff = mk_sld(122, 489, 212, 18, kIdSldHudDiff, 0, 30);
-        impl->val_hud_diff = mk(L"STATIC", L"0.015", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 489, 52, 18, kIdValHudDiff, 3, true);
+        mk(L"STATIC", L"HUD Diff", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 483, 92, 18, 0, 3, true);
+        impl->sld_hud_diff = mk_sld(122, 483, 212, 18, kIdSldHudDiff, 0, 30);
+        impl->val_hud_diff = mk(L"STATIC", L"0.015", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 483, 52, 18, kIdValHudDiff, 3, true);
 
-        mk(L"STATIC", L"HUD Edge", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 508, 92, 18, 0, 3, true);
-        impl->sld_hud_edge = mk_sld(122, 508, 212, 18, kIdSldHudEdge, 2, 30);
-        impl->val_hud_edge = mk(L"STATIC", L"0.12", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 508, 52, 18, kIdValHudEdge, 3, true);
+        mk(L"STATIC", L"HUD Edge", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 501, 92, 18, 0, 3, true);
+        impl->sld_hud_edge = mk_sld(122, 501, 212, 18, kIdSldHudEdge, 2, 30);
+        impl->val_hud_edge = mk(L"STATIC", L"0.12", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 501, 52, 18, kIdValHudEdge, 3, true);
 
-        mk(L"STATIC", L"Cut MAD", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 527, 92, 18, 0, 3, true);
-        impl->sld_cut_mad = mk_sld(122, 527, 212, 18, kIdSldCutMad, 8, 50);
-        impl->val_cut_mad = mk(L"STATIC", L"0.22", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 527, 52, 18, kIdValCutMad, 3, true);
+        mk(L"STATIC", L"Cut MAD", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 519, 92, 18, 0, 3, true);
+        impl->sld_cut_mad = mk_sld(122, 519, 212, 18, kIdSldCutMad, 8, 50);
+        impl->val_cut_mad = mk(L"STATIC", L"0.22", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 519, 52, 18, kIdValCutMad, 3, true);
 
-        mk(L"STATIC", L"Cut Hist", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 546, 92, 18, 0, 3, true);
-        impl->sld_cut_hist = mk_sld(122, 546, 212, 18, kIdSldCutHist, 10, 45);
-        impl->val_cut_hist = mk(L"STATIC", L"0.55", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 546, 52, 18, kIdValCutHist, 3, true);
+        mk(L"STATIC", L"Cut Hist", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 537, 92, 18, 0, 3, true);
+        impl->sld_cut_hist = mk_sld(122, 537, 212, 18, kIdSldCutHist, 10, 45);
+        impl->val_cut_hist = mk(L"STATIC", L"0.55", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 537, 52, 18, kIdValCutHist, 3, true);
 
-        mk(L"STATIC", L"Min. Score", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 565, 92, 18, 0, 3, true);
-        impl->sld_min_score = mk_sld(122, 565, 212, 18, kIdSldMinScore, 0, 95);
-        impl->val_min_score = mk(L"STATIC", L"Off", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 565, 52, 18, kIdValMinScore, 3, true);
+        mk(L"STATIC", L"Min. Score", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 28, 555, 92, 18, 0, 3, true);
+        impl->sld_min_score = mk_sld(122, 555, 212, 18, kIdSldMinScore, 0, 95);
+        impl->val_min_score = mk(L"STATIC", L"Off", SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, 340, 555, 52, 18, kIdValMinScore, 3, true);
 
-        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 587, 124, 24, kIdTuneReset, 0, true);
-        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 587, 232, 24, kIdTuneApply, 0, true);
+        impl->chk_neural = mk_btn(L"Neural Motion (experimental)", 28, 576, 364, 20, kIdNeuralChk, 0, true);
+
+        impl->btn_tune_reset = mk_btn(L"Reset Defaults", 28, 600, 124, 24, kIdTuneReset, 0, true);
+        impl->btn_tune_apply = mk_btn(L"Apply to Main Settings", 160, 600, 232, 24, kIdTuneApply, 0, true);
 
         // Action row
         impl->btn_start_stop = mk_btn(L"Start Test Viewport", 16, 384, 256, 34, kIdTestStartStop, 1);
@@ -1147,7 +1172,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (dis && dis->CtlType == ODT_BUTTON) {
             const int id = static_cast<int>(dis->CtlID);
             if (id == kIdTestVrrChk || id == kIdTestTearingChk || id == kIdTestFpsHudChk ||
-                id == kIdTestFullscreenChk || id == kIdTestBypassChk || id == kIdCutsChk) {
+                id == kIdTestFullscreenChk || id == kIdTestBypassChk || id == kIdCutsChk || id == kIdNeuralChk) {
                 draw_test_toggle(impl, dis);
             } else {
                 draw_test_button(impl, dis);
@@ -1229,9 +1254,12 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == kIdTestClose && code == BN_CLICKED) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if (id == kIdTuneReset && code == BN_CLICKED) {
+            const bool had_neural = impl->shader_cfg.neural;
             impl->shader_cfg = ofg::ShaderParamsConfig{};
             impl->set_sliders_from_shader_cfg();
-            if (impl->test_running.load()) {
+            if (had_neural) {
+                impl->restart_attachment_only();  // the network is only set up when a session starts
+            } else if (impl->test_running.load()) {
                 impl->controller.set_shader_params(impl->shader_cfg);
             }
             impl->notice_msg = L"Tuning parameters reset to defaults.";
@@ -1239,7 +1267,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == kIdTuneApply && code == BN_CLICKED) {
             impl->apply_current_settings();
         } else if ((id == kIdTestVrrChk || id == kIdTestTearingChk || id == kIdTestFpsHudChk ||
-                    id == kIdTestFullscreenChk || id == kIdTestBypassChk || id == kIdCutsChk) &&
+                    id == kIdTestFullscreenChk || id == kIdTestBypassChk || id == kIdCutsChk || id == kIdNeuralChk) &&
                    code == BN_CLICKED) {
             HWND ctrl = GetDlgItem(hwnd, id);
             const bool next_v = !impl->get_toggle(id);
@@ -1260,6 +1288,7 @@ LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     impl->viewport.update_config(impl->build_viewport_config());
                 }
             } else {
+                if (id == kIdNeuralChk) impl->shader_cfg.neural = next_v;
                 impl->restart_attachment_only();
             }
             impl->update_live_label();
@@ -1553,6 +1582,11 @@ void TestWindow::apply_to_main() {
     if (impl_->hwnd && IsWindow(impl_->hwnd)) {
         impl_->apply_current_settings();
     }
+}
+
+bool TestWindow::toggle_neural() {
+    SendMessageW(impl_->hwnd, WM_COMMAND, MAKEWPARAM(kIdNeuralChk, BN_CLICKED), 0);
+    return impl_->get_toggle(kIdNeuralChk);
 }
 
 bool TestWindow::verify_self_test_state() const {

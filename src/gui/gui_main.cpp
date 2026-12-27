@@ -2337,7 +2337,17 @@ LRESULT CALLBACK gui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     apply_settings_to_ui(st, st->settings);
                     st->test_window->sync_settings(st->settings);
 
-                    test_wnd_ok = adv_ok && custom_mult_ok && custom_hz_ok && auto_label_ok && st->test_window->verify_self_test_state();
+                    // The network's switch has to reach the main settings, survive the main window, and go off again.
+                    const bool neural_before = st->settings.shader_params.neural;
+                    bool neural_ok = st->test_window->toggle_neural() == !neural_before;
+                    st->test_window->apply_to_main();
+                    neural_ok = neural_ok && st->settings.shader_params.neural == !neural_before &&
+                                read_settings_from_ui(st).shader_params.neural == !neural_before;
+                    neural_ok = neural_ok && st->test_window->toggle_neural() == neural_before;
+                    st->test_window->apply_to_main();
+                    neural_ok = neural_ok && st->settings.shader_params.neural == neural_before;
+
+                    test_wnd_ok = neural_ok && adv_ok && custom_mult_ok && custom_hz_ok && auto_label_ok && st->test_window->verify_self_test_state();
                     st->test_window->close();
                 }
             }
